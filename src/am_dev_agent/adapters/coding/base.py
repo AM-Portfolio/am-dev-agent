@@ -139,7 +139,7 @@ def start_local_session(
         logs = [
             probe_note,
             "DEV_AGENT_CODING_DRY_RUN=1 — local dry session (no subprocess).",
-            f"Hub-only MCP: {hub_sse_url()}",
+            f"Hub-only MCP: {hub_sse_url() or 'disabled in this env'}",
             "Catalog: skills+rules only; secrets via Vault/Hub paths.",
             f"Task: {task}",
         ]
@@ -148,7 +148,7 @@ def start_local_session(
         logs = [
             probe_note,
             "Dry-run off — session queued for local spawn (operator).",
-            f"Hub-only MCP: {hub_sse_url()}",
+            f"Hub-only MCP: {hub_sse_url() or 'disabled in this env'}",
             f"Task: {task}",
         ]
     session = CodingSession(

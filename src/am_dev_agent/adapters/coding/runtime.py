@@ -171,7 +171,10 @@ class CodingRuntime:
 
         cwd = session.worktree_path or os.getcwd()
         env = os.environ.copy()
-        env["AM_MCP_HUB_SSE"] = hub_sse_url()
+        if hub_sse_url():  # prod has no Hub: do not hand the CLI a URL
+            env["AM_MCP_HUB_SSE"] = hub_sse_url()
+        else:
+            env.pop("AM_MCP_HUB_SSE", None)
         env["DEV_AGENT_SESSION_ID"] = session.id
         if session.context_seed:
             env["DEV_AGENT_CONTEXT_SEED"] = session.context_seed[:12000]

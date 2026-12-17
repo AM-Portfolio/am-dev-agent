@@ -1,4 +1,11 @@
+# dev: Temporal host/namespace/queue come from Vault (apps/data/dev/services/am-dev-agent).
+vault:
+  enabled: true
+  secretPaths:
+    temporal:
+      path: "apps/data/dev/services/am-dev-agent"
 env:
   DEV_AGENT_BYPASS_AUTH: "0"
   DEV_AGENT_MCP_HUB_SSE: "https://am-dev.asrax.in/hub/sse"
   DEV_AGENT_CODING_DRY_RUN: "1"
+  DEV_AGENT_TEMPORAL_ENABLED: "1"

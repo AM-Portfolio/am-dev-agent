@@ -1,5 +1,11 @@
-# Hub/key material only — no host MCP launcher secrets on disk.
-# When Temporal is enabled, map TEMPORAL_* from Vault (same pattern as qa-agent).
+# Vault key -> env var mappings (no secret values in git).
+# Path per env: values.<env>.yaml -> vault.secretPaths.temporal.path
+# Seeded from am-infra-automation apps-vault-seed catalog (services/am-dev-agent).
 vault:
   enabled: true
-  mappings: []
+  secretPaths:
+    temporal:
+      mappings:
+        TEMPORAL_HOST: "DEV_AGENT_TEMPORAL_TARGET"
+        TEMPORAL_NAMESPACE: "DEV_AGENT_TEMPORAL_NAMESPACE"
+        TEMPORAL_TASK_QUEUE: "DEV_AGENT_TEMPORAL_TASK_QUEUE"

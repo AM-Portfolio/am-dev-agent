@@ -129,7 +129,7 @@ class CodingBackendRegistry:
         if host_launchers:
             raise BadRequestError(
                 "host_launchers forbidden — in-dev agents use MCP Hub only "
-                f"({hub_sse_url()})"
+                f"({hub_sse_url() or 'Hub disabled in this env'})"
             )
         adapter = self._adapters.get(backend)
         if adapter is None:
