@@ -304,3 +304,47 @@ def lease_ttl_sec() -> int:
 
 def auto_resume_max() -> int:
     return _int_min("DEV_AGENT_AUTO_RESUME_MAX", 3, 0)
+
+
+def repo_source_mode() -> str:
+    """Where workers get a repo checkout: plain clone (default) or the VPS mirror."""
+    return _choice("DEV_AGENT_REPO_SOURCE", ("mirror", "clone"), "clone")
+
+
+def mirror_root() -> Path:
+    raw = env("DEV_AGENT_MIRROR_ROOT")
+    if raw:
+        return Path(raw).expanduser().resolve()
+    return (Path.home() / ".asrax" / "dev-agent" / "mirrors").resolve()
+
+
+def mirror_max_age_sec() -> int:
+    """A mirror older than this is refreshed once before prepare."""
+    return _int_min("DEV_AGENT_MIRROR_MAX_AGE_SEC", 300, 0)
+
+
+def prod_branches() -> list[str]:
+    """Production branch candidates in order; the first that exists on the remote wins."""
+    raw = env("DEV_AGENT_PROD_BRANCHES", "main,master") or "main,master"
+    names = [n.strip() for n in raw.split(",") if n.strip()]
+    return names or ["main", "master"]
+
+
+def git_base_url() -> str:
+    """Remote base, e.g. https://github.com/<org>; repo URL is <base>/<repo>.git. No credentials."""
+    return env("DEV_AGENT_GIT_BASE_URL").rstrip("/")
+
+
+def mirror_repos() -> list[str]:
+    """DEV_AGENT_MIRROR_REPOS: comma list, or @path to a file (commas/newlines, # comments)."""
+    raw = env("DEV_AGENT_MIRROR_REPOS")
+    if raw.startswith("@"):
+        path = Path(raw[1:]).expanduser()
+        lines = path.read_text(encoding="utf-8").splitlines()
+        raw = ",".join(line.split("#", 1)[0] for line in lines)
+    out: list[str] = []
+    for name in raw.split(","):
+        name = name.strip()
+        if name and name not in out:
+            out.append(name)
+    return out

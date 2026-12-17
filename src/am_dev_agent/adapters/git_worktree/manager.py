@@ -97,11 +97,16 @@ class GitWorktreeManager:
         session_id: str,
         task: str,
         slug: str | None = None,
+        repo_root: Path | str | None = None,
+        base_branch: str | None = None,
     ) -> WorktreeInfo:
         """Create or reuse the worktree for this work (feature/<slug> or fix/<slug>).
 
         Order: (1) a worktree already holds the branch -> reuse it; (2) branch exists
         without a worktree -> attach one without -b; (3) create branch + worktree.
+
+        `repo_root`/`base_branch` take a checkout prepared by a repo source
+        (PreparedRepo.repo_root / .base_branch) instead of the local clone under root.
         """
         kind = kind_for(task)
         work_slug = derive_slug(task, slug, kind=kind)
@@ -133,9 +138,14 @@ class GitWorktreeManager:
                 reused=reused,
             )
 
-        repo_root = self.resolve_repo_root(repo)
+        if repo_root is not None:
+            repo_root = Path(repo_root).resolve()
+            if not (repo_root / ".git").exists():
+                raise BadRequestError(f"not a git repo: {repo_root}")
+        else:
+            repo_root = self.resolve_repo_root(repo)
         wt_path = self.root / repo / dirname
-        base = self._resolve_base(repo_root)
+        base = self._resolve_base(repo_root, wanted=base_branch)
         _run(["git", "worktree", "prune"], cwd=repo_root)
 
         held_at = self._worktree_holding(repo_root, branch)
@@ -252,8 +262,8 @@ class GitWorktreeManager:
                 base,
             )
 
-    def _resolve_base(self, repo_root: Path) -> str:
-        wanted = self.base_branch
+    def _resolve_base(self, repo_root: Path, wanted: str | None = None) -> str:
+        wanted = wanted or self.base_branch
         # Prefer local branch, then origin/, then HEAD.
         for ref in (wanted, f"origin/{wanted}", "main", "origin/main", "HEAD"):
             proc = subprocess.run(
