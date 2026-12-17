@@ -1,0 +1,13 @@
+# preprod: Temporal host/namespace/queue come from Vault (apps/data/preprod/services/am-dev-agent).
+vault:
+  enabled: true
+  secretPaths:
+    temporal:
+      path: "apps/data/preprod/services/am-dev-agent"
+env:
+  DEV_AGENT_BYPASS_AUTH: "0"
+  DEV_AGENT_MCP_HUB_SSE: "https://am-preprod.asrax.in/hub/sse"
+  DEV_AGENT_CODING_DRY_RUN: "1"
+  DEV_AGENT_TEMPORAL_ENABLED: "1"
+  # Hub URL follows the dev pattern; not verified from outside (host serves the web app).
+  # No Temporal server exists on preprod yet.

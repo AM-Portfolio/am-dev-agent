@@ -11,7 +11,15 @@ def env(name: str, default: str = "") -> str:
     return os.environ.get(name, default).strip()
 
 
+def hub_enabled() -> bool:
+    """The MCP Hub exists in dev and preprod only; prod sets DEV_AGENT_MCP_HUB_ENABLED=0."""
+    return env("DEV_AGENT_MCP_HUB_ENABLED", "1").lower() not in {"0", "false", "no", "off"}
+
+
 def hub_sse_url() -> str:
+    """Hub SSE URL, or "" when the Hub is disabled (never falls back to dev in prod)."""
+    if not hub_enabled():
+        return ""
     return (
         env("DEV_AGENT_MCP_HUB_SSE")
         or env("ASRAX_MCP_URL")
@@ -22,7 +30,7 @@ def hub_sse_url() -> str:
 def catalog_policy() -> dict[str, Any]:
     return {
         "sync": "skills+rules",
-        "mcp": "hub-only",
+        "mcp": "hub-only" if hub_enabled() else "none",
         "secrets": "vault",
         "hubUrl": hub_sse_url(),
         "hostLaunchers": False,
