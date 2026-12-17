@@ -117,13 +117,7 @@ def test_two_consumers_never_get_same_item(redis_fixture):
     lock = threading.Lock()
 
     def consume():
-        import redis
-
-        own = redis.Redis.from_url(
-            _url(redis_fixture),
-            decode_responses=True,
-        )
-        q = RedisSpawnQueue(own, max_parallel=1000, max_depth=1000)
+        q = RedisSpawnQueue(_own_client(redis_fixture), max_parallel=1000, max_depth=1000)
         barrier.wait()
         while (item := q.dequeue_ready(repo_occupant_ok=ANY_REPO)) is not None:
             with lock:
@@ -139,7 +133,28 @@ def test_two_consumers_never_get_same_item(redis_fixture):
 
 def _url(client) -> str:
     kw = client.connection_pool.connection_kwargs
-    return f"redis://{kw['host']}:{kw['port']}/{kw.get('db', 0)}"
+    auth = ""
+    if kw.get("password"):
+        auth = f"{kw.get('username') or ''}:{kw['password']}@"
+    return f"redis://{auth}{kw['host']}:{kw['port']}/{kw.get('db', 0)}"
+
+
+def _dead_client():
+    """A client for a closed local port; no retries and short timeouts keep outage tests fast."""
+    import redis
+    from redis.backoff import NoBackoff
+    from redis.retry import Retry
+
+    return redis.Redis(
+        host="127.0.0.1", port=1, socket_connect_timeout=0.3, socket_timeout=0.3,
+        retry=Retry(NoBackoff(), 0),
+    )
+
+
+def _own_client(client):
+    import redis
+
+    return redis.Redis.from_url(_url(client), decode_responses=True)
 
 
 def test_expired_running_slot_is_reclaimed(redis_fixture):
@@ -169,8 +184,8 @@ def test_depth_cap_holds_across_two_clients(redis_fixture):
     from am_dev_agent.adapters.queue.redis_queue import RedisSpawnQueue
 
     queues = [
-        RedisSpawnQueue(redis_fixture, max_parallel=8, max_depth=5),
-        RedisSpawnQueue(redis_fixture, max_parallel=8, max_depth=5),
+        RedisSpawnQueue(_own_client(redis_fixture), max_parallel=8, max_depth=5)
+        for _ in range(2)
     ]
     barrier = threading.Barrier(10, timeout=10)
     results: list[bool] = []
@@ -198,7 +213,7 @@ def test_redis_down_behaviour():
     import redis
 
     q = _redis_queue(
-        redis.Redis(host="10.255.255.1", port=6379, socket_connect_timeout=1, socket_timeout=1),
+        _dead_client(),
         max_parallel=3,
         max_depth=10,
     )
@@ -207,3 +222,66 @@ def test_redis_down_behaviour():
     q.mark_done("a")  # swallowed
     assert q.renew_running("a") is False
     assert q.dequeue_ready(repo_occupant_ok=ANY_REPO) is None
+    assert q.stats()["error"] is True  # degrades instead of raising
+
+
+def test_stats_degrades_on_outage():
+    import redis
+
+    from am_dev_agent.adapters.queue.redis_queue import RedisSpawnQueue
+
+    q = RedisSpawnQueue(
+        _dead_client(),
+        max_parallel=3,
+        max_depth=10,
+    )
+    st = q.stats()
+    assert st["queued"] is None and st["running"] is None and st["diskOk"] is None
+    assert st["error"] is True
+    assert st["globalParallelMax"] == 3 and st["queueMax"] == 10
+
+
+def test_mark_done_cancels_a_waiting_session(redis_fixture):
+    q = _redis_queue(redis_fixture, max_parallel=8, max_depth=10)
+    q.admit("a", repo="r")
+    q.mark_done("a")
+    assert q.stats()["queued"] == 0
+    assert q.dequeue_ready(repo_occupant_ok=ANY_REPO) is None
+    assert redis_fixture.exists("dev-agent:queue:item:a") == 0
+
+
+def test_mark_running_removes_session_from_waiting(redis_fixture):
+    q = _redis_queue(redis_fixture, max_parallel=8, max_depth=10)
+    q.admit("a", repo="r")
+    q.mark_running("a")
+    other = _redis_queue(_own_client(redis_fixture), max_parallel=8, max_depth=10)
+    assert q.stats()["queued"] == 0 and q.stats()["running"] == 1
+    assert other.dequeue_ready(repo_occupant_ok=ANY_REPO) is None
+    assert redis_fixture.exists("dev-agent:queue:item:a") == 0
+
+
+def test_mark_running_without_admit_still_works(redis_fixture):
+    q = _redis_queue(redis_fixture, max_parallel=8, max_depth=10)
+    q.mark_running("solo")
+    assert q.stats()["running"] == 1
+    assert q.renew_running("solo") is True
+
+
+def test_expired_running_member_does_not_count_toward_depth(redis_fixture):
+    q = _redis_queue(redis_fixture, max_parallel=8, max_depth=1, ttl_sec=1)
+    q.mark_running("old")
+    with pytest.raises(BadRequestError):
+        q.admit("blocked", repo="r")
+    time.sleep(1.3)
+    assert q.admit("fresh", repo="r").session_id == "fresh"
+
+
+def test_item_with_missing_metadata_is_still_dequeued(redis_fixture):
+    q = _redis_queue(redis_fixture, max_parallel=8, max_depth=10)
+    q.admit("a", repo="r")
+    time.sleep(0.002)
+    q.admit("b", repo="r")
+    redis_fixture.delete("dev-agent:queue:item:a")
+    first = q.dequeue_ready(repo_occupant_ok=ANY_REPO)
+    assert first.session_id == "a" and first.repo is None and first.enqueued_at == 0.0
+    assert q.dequeue_ready(repo_occupant_ok=ANY_REPO).session_id == "b"

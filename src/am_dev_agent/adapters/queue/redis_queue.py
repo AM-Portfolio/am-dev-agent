@@ -6,7 +6,7 @@ from typing import Any, Callable
 
 from am_dev_agent.adapters.queue.global_queue import QueueItem
 from am_dev_agent.adapters.queue.redis_scripts import (
-    ADMIT, CLAIM, COUNTS, MARK_RUNNING, RENEW,
+    ADMIT, CLAIM, COUNTS, DONE, MARK_RUNNING, RENEW,
 )
 from am_dev_agent.shared.config import global_parallel_max, lease_ttl_sec, queue_max
 from am_dev_agent.shared.errors import BadRequestError
@@ -53,6 +53,7 @@ class RedisSpawnQueue:
         self._admit = client.register_script(ADMIT)
         self._claim = client.register_script(CLAIM)
         self._mark_running = client.register_script(MARK_RUNNING)
+        self._done = client.register_script(DONE)
         self._renew = client.register_script(RENEW)
         self._counts = client.register_script(COUNTS)
 
@@ -77,13 +78,15 @@ class RedisSpawnQueue:
 
     def mark_running(self, session_id: str) -> None:
         try:
-            self._mark_running(keys=[_WAITING, _RUNNING], args=[session_id, self._ttl])
+            self._mark_running(
+                keys=[_WAITING, _RUNNING, _item_key(session_id)], args=[session_id, self._ttl],
+            )
         except self._errors:
             log.warning("queue mark_running failed for %s", session_id)
 
     def mark_done(self, session_id: str) -> None:
         try:
-            self._client.zrem(_RUNNING, session_id)
+            self._done(keys=[_WAITING, _RUNNING, _item_key(session_id)], args=[session_id])
         except self._errors:
             log.warning("queue mark_done failed for %s; its slot will expire", session_id)
 
@@ -116,15 +119,24 @@ class RedisSpawnQueue:
             return None
 
     def stats(self) -> dict[str, Any]:
-        queued, running = (int(n) for n in self._counts(keys=[_WAITING, _RUNNING]))
+        try:
+            queued, running = (int(n) for n in self._counts(keys=[_WAITING, _RUNNING]))
+        except self._errors:
+            log.warning("queue stats unavailable; reporting degraded")
+            return self._stats(None, None) | {"error": True}
+        return self._stats(queued, running)
+
+    def _stats(self, queued: int | None, running: int | None) -> dict[str, Any]:
         eta_min = 0.0
-        if running or queued:
+        if queued is None:
+            eta_min = None
+        elif running or queued:
             eta_min = ((queued + running) / max(1, self._cap())) * 15.0
         return {
             "queued": queued,
             "running": running,
             "globalParallelMax": self._cap(),
             "queueMax": self._depth(),
-            "etaMinutes": round(eta_min, 1),
+            "etaMinutes": None if eta_min is None else round(eta_min, 1),
             "diskOk": None,  # the disk watermark is checked by the worker, not the queue
         }

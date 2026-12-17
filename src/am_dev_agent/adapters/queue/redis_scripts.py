@@ -39,9 +39,19 @@ redis.call('ZADD', KEYS[2], string.format('%.6f', now + tonumber(ARGV[2])), ARGV
 return {1, h[1] or '', h[2] or '0', h[3] or '0'}
 """
 
-# KEYS: waiting, running. ARGV: session, ttl.
+# KEYS: waiting, running, item. ARGV: session, ttl. A running session is not waiting.
 MARK_RUNNING = PRELUDE + """
+redis.call('ZREM', KEYS[1], ARGV[1])
+redis.call('DEL', KEYS[3])
 redis.call('ZADD', KEYS[2], string.format('%.6f', now + tonumber(ARGV[2])), ARGV[1])
+return 1
+"""
+
+# KEYS: waiting, running, item. ARGV: session. Leaves the queue wherever the session is.
+DONE = """
+redis.call('ZREM', KEYS[1], ARGV[1])
+redis.call('ZREM', KEYS[2], ARGV[1])
+redis.call('DEL', KEYS[3])
 return 1
 """
 
