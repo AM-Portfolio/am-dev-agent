@@ -27,7 +27,8 @@ from am_dev_agent.adapters.git_worktree.naming import (
     derive_slug,
     kind_for,
 )
-from am_dev_agent.adapters.queue.global_queue import GlobalSpawnQueue, get_spawn_queue
+from am_dev_agent.adapters.queue.factory import build_spawn_queue
+from am_dev_agent.adapters.queue.port import SpawnQueuePort
 from am_dev_agent.adapters.repo_lease.factory import build_repo_lease
 from am_dev_agent.adapters.repo_lease.memory import RepoLeasePort
 from am_dev_agent.adapters.research_cache.filesystem import (
@@ -79,7 +80,7 @@ class CodingBackendRegistry:
         research_cache: ResearchCache | None = None,
         context_seeder: SessionContextSeeder | None = None,
         runtime: CodingRuntime | None = None,
-        spawn_queue: GlobalSpawnQueue | None = None,
+        spawn_queue: SpawnQueuePort | None = None,
     ) -> None:
         self._store = store or build_session_store()
         self.lease = lease or build_repo_lease()
@@ -91,7 +92,7 @@ class CodingBackendRegistry:
             self.research_cache
         )
         self.runtime = runtime or get_runtime()
-        self.spawn_queue = spawn_queue or get_spawn_queue()
+        self.spawn_queue = spawn_queue or build_spawn_queue()
         self.runtime.on_ask = self._on_cli_ask
         self.runtime.on_exit = self._on_cli_exit
         self._adapters: dict[str, CodingBackendAdapter] = {}
