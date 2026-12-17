@@ -4,22 +4,20 @@ from __future__ import annotations
 
 from typing import Any
 
-import asyncio
-import json
-
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from am_dev_agent.adapters.coding.runtime import get_live_events
-from am_dev_agent.adapters.event_log.live import RedisLiveEvents
 from am_dev_agent.features.sessions import service
+from am_dev_agent.features.sessions.sse import sse_frames
 from am_dev_agent.features.sessions.models import (
     AnswerBody,
     StartCodingSessionBody,
     SubmitAskBody,
 )
 from am_dev_agent.shared.auth import UserContext, require_mutate, require_read
+from am_dev_agent.shared.config import sse_idle_sec, sse_keepalive_sec
 from am_dev_agent.shared.deps import AppDeps
 from am_dev_agent.shared.errors import BadRequestError, NotFoundError
 from am_dev_agent.shared.logging_setup import get_logger
@@ -197,28 +195,16 @@ async def session_events(
             "userId": _user.user_id,
         }
 
-    live = get_live_events()
-    wait_s = 15.0 if isinstance(live, RedisLiveEvents) else 0.5
-
-    async def _sse():
-        cursor = after
-        idle = 0
-        while idle < 120:
-            if await request.is_disconnected():
-                break
-            batch = service.events(coding, session_id, after=cursor)
-            if batch:
-                for ev in batch:
-                    yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
-                cursor += len(batch)
-                idle = 0
-            else:
-                yield ": keepalive\n\n"
-                idle += 1
-            # Wake early on a publish; the log stays the source of truth.
-            await asyncio.to_thread(live.wait, session_id, wait_s)
-
-    return StreamingResponse(_sse(), media_type="text/event-stream")
+    frames = sse_frames(
+        read=lambda cursor: service.events(coding, session_id, after=cursor),
+        live=get_live_events(),
+        session_id=session_id,
+        after=after,
+        disconnected=request.is_disconnected,
+        idle_sec=sse_idle_sec(),
+        keepalive_sec=sse_keepalive_sec(),
+    )
+    return StreamingResponse(frames, media_type="text/event-stream")
 
 
 @router.post("/api/v1/dev-agent/sessions/{session_id}/findings")

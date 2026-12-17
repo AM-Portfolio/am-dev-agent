@@ -264,6 +264,22 @@ def redis_url() -> str:
     return f"redis://{auth}{host_name}:{port}/{db}"
 
 
+def _float_min(name: str, default: float, minimum: float) -> float:
+    try:
+        return max(minimum, float(env(name) or default))
+    except ValueError:
+        return default
+
+
+def sse_idle_sec() -> float:
+    """Seconds without new events before an SSE stream ends."""
+    return _float_min("DEV_AGENT_SSE_IDLE_SEC", 60.0, 0.0)
+
+
+def sse_keepalive_sec() -> float:
+    return _float_min("DEV_AGENT_SSE_KEEPALIVE_SEC", 15.0, 0.0)
+
+
 def event_log_mode() -> str:
     return _choice("DEV_AGENT_EVENT_LOG", ("fs", "pg"), "fs")
 
