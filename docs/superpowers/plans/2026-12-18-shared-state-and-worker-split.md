@@ -10,6 +10,25 @@
 
 **Spec:** [docs/ADR-002-shared-state-and-workers.md](../../ADR-002-shared-state-and-workers.md)
 
+## Progress (updated 2026-12-18)
+
+| Task | Status |
+|---|---|
+| 1 Plumbing and test harness | ✅ done |
+| 2 Event log port | ✅ done |
+| 3 Redis live events and shared SSE | ✅ done |
+| 4 Redis repo lease | ✅ done |
+| 5 Spawn queue port | ✅ done |
+| 6 Postgres session store, checkpoints, idempotency | ✅ done |
+| 7 Repo source and VPS mirror | 🔄 in progress |
+| 8 Execution mode and dispatcher | ⏳ waiting |
+| 9 Detached worker | ⏳ waiting |
+| 10 Remote-safe cancel, changes, rebase | ⏳ waiting |
+| 11 Reaper and auto-resume | ⏳ waiting |
+| 12 Work item and code-enforced validators | ⏳ waiting |
+| 13 Workflow wiring and merge gate | ⏳ waiting |
+| 14 Deploy, docs and cleanup | ⏳ waiting |
+
 ## Global Constraints
 
 - `requires-python = ">=3.11"`; new deps only as optional extras: `pg = ["psycopg[binary,pool]>=3.2,<4"]`, `redis = ["redis>=5,<6"]`, `k8s = ["kubernetes>=29,<32"]`.
@@ -46,6 +65,8 @@
 
 ### Task 1: Contract test harness and shared-store plumbing
 
+**Status: ✅ DONE and reviewed** — commits cdea0c1, 5f63a9b, 26f9947 (2 fix rounds).
+
 **Files:**
 - Create: `src/am_dev_agent/shared/pg.py`, `src/am_dev_agent/shared/redis_client.py`
 - Create: `migrations/001_init.sql`, `src/am_dev_agent/shared/migrate.py`
@@ -58,13 +79,15 @@
 
 `001_init.sql` first runs `create schema if not exists dev_agent;` and every table below lives in it; `pg_pool()` sets `search_path=dev_agent` on each connection. Tables: `sessions(id text pk, status text, repo text, created_at double precision, updated_at double precision, data jsonb)` with indexes on `status` and `created_at desc`; `events(session_id text, idx integer, ts double precision, payload jsonb, primary key(session_id, idx))`; `checkpoints(session_id text pk, data jsonb)`; `idempotency(key text pk, session_id text, created_at double precision)`; `schema_migrations(name text pk)`.
 
-- [ ] **Step 1: Write failing test** `tests/shared/test_migrate.py::test_migrate_is_idempotent`: first `migrate(pool)` returns 1, second returns 0, and the five tables exist in schema `dev_agent` and not in `public` (uses `pg_pool_fixture`).
-- [ ] **Step 2: Run** `pytest tests/shared/test_migrate.py -v`. Expected: FAIL (module missing) or SKIP if no test Postgres.
-- [ ] **Step 3: Implement** the files above. `migrate` records each applied file in `schema_migrations` inside one transaction per file.
-- [ ] **Step 4: Run** with `DEV_AGENT_TEST_PG_URL` set. Expected: PASS. Also run `pytest -q` with it unset. Expected: all existing tests pass, new ones skip.
-- [ ] **Step 5: Commit** `feat(state): shared pg/redis plumbing and migrations`.
+- [x] **Step 1: Write failing test** `tests/shared/test_migrate.py::test_migrate_is_idempotent`: first `migrate(pool)` returns 1, second returns 0, and the five tables exist in schema `dev_agent` and not in `public` (uses `pg_pool_fixture`).
+- [x] **Step 2: Run** `pytest tests/shared/test_migrate.py -v`. Expected: FAIL (module missing) or SKIP if no test Postgres.
+- [x] **Step 3: Implement** the files above. `migrate` records each applied file in `schema_migrations` inside one transaction per file.
+- [x] **Step 4: Run** with `DEV_AGENT_TEST_PG_URL` set. Expected: PASS. Also run `pytest -q` with it unset. Expected: all existing tests pass, new ones skip.
+- [x] **Step 5: Commit** `feat(state): shared pg/redis plumbing and migrations`.
 
 ### Task 2: Event log port with fs and Postgres implementations
+
+**Status: ✅ DONE and reviewed** — commits d93ed65, 19b056b (1 fix round).
 
 **Files:**
 - Create: `src/am_dev_agent/adapters/event_log/{__init__,port,file,pg,factory}.py`
@@ -83,13 +106,15 @@
   `append_event/read_events/event_count` keep their current signatures and call `build_event_log()` once per `CodingRuntime`/registry (inject; no module global).
 - Row shape returned by `read`: the stored event plus `ts` (float) and, for rows that were non-JSON, `{"type": "raw", "line": ..., "index": idx}` exactly as today.
 
-- [ ] **Step 1: Write failing contract tests**, parametrized over `file` (tmp_path) and `pg` (skips without DB): `test_append_returns_sequential_idx` (0,1,2), `test_read_after_skips_first_n` (`read(sid, after=2)` returns events 2+), `test_count_matches_appends`, `test_concurrent_appenders_keep_unique_gapless_idx` (two threads x 50 appends -> idx set equals `range(100)`), `test_oversized_payload_is_clipped` (200 KB `line` -> stored payload <= 64 KB with `"truncated": True`).
-- [ ] **Step 2: Run** `pytest tests/contracts/test_event_log.py -v`. Expected: FAIL (import error).
-- [ ] **Step 3: Implement** `FileEventLog` by moving the current functions' bodies from `runtime.py` unchanged. `PgEventLog.append` allocates `idx` in one statement: `insert ... select coalesce(max(idx)+1, 0) ... returning idx`, retrying on unique violation up to 5 times.
-- [ ] **Step 4: Run** the contract tests plus `pytest tests/adapters/test_runtime_spawn.py tests/features/test_review_and_events.py -v`. Expected: PASS (existing event tests unchanged).
-- [ ] **Step 5: Commit** `feat(events): event log port with file and pg adapters`.
+- [x] **Step 1: Write failing contract tests**, parametrized over `file` (tmp_path) and `pg` (skips without DB): `test_append_returns_sequential_idx` (0,1,2), `test_read_after_skips_first_n` (`read(sid, after=2)` returns events 2+), `test_count_matches_appends`, `test_concurrent_appenders_keep_unique_gapless_idx` (two threads x 50 appends -> idx set equals `range(100)`), `test_oversized_payload_is_clipped` (200 KB `line` -> stored payload <= 64 KB with `"truncated": True`).
+- [x] **Step 2: Run** `pytest tests/contracts/test_event_log.py -v`. Expected: FAIL (import error).
+- [x] **Step 3: Implement** `FileEventLog` by moving the current functions' bodies from `runtime.py` unchanged. `PgEventLog.append` allocates `idx` in one statement: `insert ... select coalesce(max(idx)+1, 0) ... returning idx`, retrying on unique violation up to 5 times.
+- [x] **Step 4: Run** the contract tests plus `pytest tests/adapters/test_runtime_spawn.py tests/features/test_review_and_events.py -v`. Expected: PASS (existing event tests unchanged).
+- [x] **Step 5: Commit** `feat(events): event log port with file and pg adapters`.
 
 ### Task 3: Live event fan-out over Redis and shared SSE
+
+**Status: ✅ DONE and reviewed** — commits 09bf93b, 6f7c70e, 7174a7b, 4f8e2b1 (3 fix rounds).
 
 **Files:**
 - Create: `src/am_dev_agent/adapters/event_log/live.py`
@@ -100,13 +125,15 @@
 - Produces: `class LiveEvents(Protocol): def publish(self, session_id: str, idx: int) -> None; def wait(self, session_id: str, timeout: float) -> bool` and `RedisLiveEvents`, `PollingLiveEvents` (sleep-based fallback for fs).
 - Publish carries only `idx`, never the payload. Readers always fetch rows from the log, so Redis loss cannot lose or reorder events.
 
-- [ ] **Step 1: Write failing tests:** `test_reconnect_with_after_has_no_gap_or_duplicate` (append 5, read after=3, append 3 more while waiting, assert idx sequence 3..7 once each) and `test_wait_wakes_on_publish` (a thread publishes after 50 ms; `wait(sid, 1.0)` returns True in under 0.5 s).
-- [ ] **Step 2: Run** `pytest tests/contracts/test_event_live.py -v`. Expected: FAIL.
-- [ ] **Step 3: Implement** Redis pub/sub on channel `dev-agent:events:<session_id>`. The SSE handler loops: read rows after cursor, emit, `wait(timeout=15)`, repeat; it sends a keepalive comment on timeout.
-- [ ] **Step 4: Run** the test, then `pytest tests/features/test_review_and_events.py -v`. Expected: PASS.
-- [ ] **Step 5: Commit** `feat(events): redis wakeups for shared SSE`.
+- [x] **Step 1: Write failing tests:** `test_reconnect_with_after_has_no_gap_or_duplicate` (append 5, read after=3, append 3 more while waiting, assert idx sequence 3..7 once each) and `test_wait_wakes_on_publish` (a thread publishes after 50 ms; `wait(sid, 1.0)` returns True in under 0.5 s).
+- [x] **Step 2: Run** `pytest tests/contracts/test_event_live.py -v`. Expected: FAIL.
+- [x] **Step 3: Implement** Redis pub/sub on channel `dev-agent:events:<session_id>`. The SSE handler loops: read rows after cursor, emit, `wait(timeout=15)`, repeat; it sends a keepalive comment on timeout.
+- [x] **Step 4: Run** the test, then `pytest tests/features/test_review_and_events.py -v`. Expected: PASS.
+- [x] **Step 5: Commit** `feat(events): redis wakeups for shared SSE`.
 
 ### Task 4: Redis repo lease with TTL and renew
+
+**Status: ✅ DONE and reviewed** — commits ed61034 (clean first pass).
 
 **Files:**
 - Create: `src/am_dev_agent/adapters/repo_lease/redis.py`, `src/am_dev_agent/adapters/repo_lease/factory.py`
@@ -117,13 +144,15 @@
 - Extends: `RepoLeasePort.renew(self, repo: str, session_id: str) -> bool`, False when the lease was lost or expired.
 - Produces: `RedisRepoLease(client, *, ttl_sec: int, max_parallel: int | None)`. Key `dev-agent:lease:<repo>` is a ZSET of `session_id -> expiry`. `acquire` is one Lua script: drop expired members, return the existing record if present, raise `BadRequestError("repo lease full ...")` at the cap, else add. `occupants/all_occupants` ignore expired members.
 
-- [ ] **Step 1: Write failing contract tests** over memory and redis: `test_cap_is_enforced`, `test_acquire_is_idempotent_for_same_session`, `test_release_frees_slot`, `test_expired_lease_is_not_an_occupant` (redis only, `ttl_sec=1`, sleep 1.2), `test_renew_returns_false_after_expiry`, `test_two_clients_cannot_exceed_cap` (parallel acquires from 10 threads at cap 3 -> exactly 3 succeed).
-- [ ] **Step 2: Run.** Expected: FAIL.
-- [ ] **Step 3: Implement.** Memory `renew` returns whether the session still holds a slot.
-- [ ] **Step 4: Run** the contract tests and `pytest tests/features/test_coordination.py -v`. Expected: PASS.
-- [ ] **Step 5: Commit** `feat(lease): redis lease with ttl and renew`.
+- [x] **Step 1: Write failing contract tests** over memory and redis: `test_cap_is_enforced`, `test_acquire_is_idempotent_for_same_session`, `test_release_frees_slot`, `test_expired_lease_is_not_an_occupant` (redis only, `ttl_sec=1`, sleep 1.2), `test_renew_returns_false_after_expiry`, `test_two_clients_cannot_exceed_cap` (parallel acquires from 10 threads at cap 3 -> exactly 3 succeed).
+- [x] **Step 2: Run.** Expected: FAIL.
+- [x] **Step 3: Implement.** Memory `renew` returns whether the session still holds a slot.
+- [x] **Step 4: Run** the contract tests and `pytest tests/features/test_coordination.py -v`. Expected: PASS.
+- [x] **Step 5: Commit** `feat(lease): redis lease with ttl and renew`.
 
 ### Task 5: Spawn queue port with Redis implementation
+
+**Status: ✅ DONE and reviewed** — commits c3cd8ef, c70cbdc (1 fix round).
 
 **Files:**
 - Create: `src/am_dev_agent/adapters/queue/{port,redis_queue,factory}.py`
@@ -134,13 +163,15 @@
 - Produces `SpawnQueuePort(Protocol)` with the current public methods: `admit(session_id: str, *, repo: str | None = None, priority: int = 0) -> QueueItem`, `mark_running(session_id) -> None`, `mark_done(session_id) -> None`, `dequeue_ready(*, repo_occupant_ok: Callable[[str], bool]) -> QueueItem | None`, `stats() -> dict[str, Any]`.
 - `RedisSpawnQueue`: waiting items in a ZSET scored `-priority * 1e12 + enqueued_at` (higher priority first, FIFO inside a priority); running in a ZSET with expiry; `dequeue_ready` pops atomically via Lua so two orchestrators never hand out the same session. Disk watermark moves out of the queue into the worker (Task 9); the memory queue keeps it for `inprocess`.
 
-- [ ] **Step 1: Write failing contract tests** over memory and redis: `test_fifo_within_priority`, `test_priority_jumps_queue`, `test_global_cap_blocks_dequeue`, `test_repo_not_ok_is_skipped_not_lost`, `test_queue_full_rejects`, `test_two_consumers_never_get_same_item` (10 threads draining 20 items -> 20 unique session ids).
-- [ ] **Step 2: Run.** Expected: FAIL.
-- [ ] **Step 3: Implement** the port, move the current class unchanged behind it, add the Redis class.
-- [ ] **Step 4: Run** the contract tests and `pytest tests/features/test_coordination.py -v`. Expected: PASS.
-- [ ] **Step 5: Commit** `feat(queue): spawn queue port with redis adapter`.
+- [x] **Step 1: Write failing contract tests** over memory and redis: `test_fifo_within_priority`, `test_priority_jumps_queue`, `test_global_cap_blocks_dequeue`, `test_repo_not_ok_is_skipped_not_lost`, `test_queue_full_rejects`, `test_two_consumers_never_get_same_item` (10 threads draining 20 items -> 20 unique session ids).
+- [x] **Step 2: Run.** Expected: FAIL.
+- [x] **Step 3: Implement** the port, move the current class unchanged behind it, add the Redis class.
+- [x] **Step 4: Run** the contract tests and `pytest tests/features/test_coordination.py -v`. Expected: PASS.
+- [x] **Step 5: Commit** `feat(queue): spawn queue port with redis adapter`.
 
 ### Task 6: Postgres session store, checkpoints and idempotency
+
+**Status: ✅ DONE and reviewed** — commits f50666e, 3b8bdbf (1 fix round).
 
 **Files:**
 - Create: `src/am_dev_agent/adapters/session_store/pg.py`, `src/am_dev_agent/adapters/checkpoint_store/{port,file,pg,factory}.py`, `src/am_dev_agent/adapters/intake/idempotency_pg.py`
@@ -161,6 +192,8 @@
 - [ ] **Step 5: Commit** `feat(store): pg session, checkpoint and idempotency stores`.
 
 ### Task 7: Repo source port, VPS mirror and refresher
+
+**Status: 🔄 IN PROGRESS**
 
 **Files:**
 - Create: `src/am_dev_agent/adapters/repo_source/{__init__,port,mirror,clone,factory}.py`
@@ -200,6 +233,8 @@
 
 ### Task 8: Execution mode, dispatcher port and API-side queue-only start
 
+**Status: ⏳ waiting**
+
 **Files:**
 - Create: `src/am_dev_agent/adapters/dispatch/{port,inprocess,k8s_job,factory}.py`
 - Modify: `src/am_dev_agent/adapters/coding/registry.py` (`start_session`, `resume_session`: when `execution_mode() == "remote"` persist `queued`, admit, return without spawning)
@@ -218,6 +253,8 @@
 
 ### Task 9: The detached worker (`run_session`)
 
+**Status: ⏳ waiting**
+
 **Files:**
 - Create: `src/am_dev_agent/worker/run_session.py` (entry + orchestration only), `src/am_dev_agent/worker/heartbeat.py`, `src/am_dev_agent/worker/event_spool.py`, `src/am_dev_agent/worker/workspace.py`
 - Test: `tests/worker/test_run_session.py`
@@ -233,6 +270,8 @@
 - [ ] **Step 5: Commit** `feat(worker): detached single-session worker`.
 
 ### Task 10: Remote-safe cancel, changes and rebase
+
+**Status: ⏳ waiting**
 
 **Files:**
 - Modify: `src/am_dev_agent/adapters/coding/registry.py:689-720` (`cancel_session`), `src/am_dev_agent/adapters/merge/manager.py` (`refresh_changes`, `rebase`, cleanup paths that use `session.worktree_path`)
@@ -253,6 +292,8 @@
 
 ### Task 11: Reaper and automatic resume
 
+**Status: ⏳ waiting**
+
 **Files:**
 - Create: `src/am_dev_agent/features/coordination/reaper.py`
 - Modify: `src/am_dev_agent/adapters/coding/registry.py:671-687` (`recover_orphans` delegates to the reaper) and `:600-669` (`resume_session`: in `remote` mode skip the `worktree is gone` check, because the new worker rebuilds the workspace from the pushed branch)
@@ -268,6 +309,8 @@
 - [ ] **Step 5: Commit** `feat(reaper): lease-driven recovery with bounded auto-resume`.
 
 ### Task 12: Work item, stage definitions and code-enforced validators
+
+**Status: ⏳ waiting**
 
 **Files:**
 - Create: `src/am_dev_agent/adapters/workflow/{__init__,model,stages,validators,engine}.py`, `src/am_dev_agent/adapters/work_store/{__init__,port,memory,pg,factory}.py`, `migrations/002_work_items.sql`
@@ -319,6 +362,8 @@
 
 ### Task 13: Wire the workflow into sessions, the worker and the merge gate
 
+**Status: ⏳ waiting**
+
 **Files:**
 - Create: `src/am_dev_agent/adapters/workflow/evidence.py` (collect `Evidence` from a worktree), `src/am_dev_agent/features/work/{__init__,api}.py`
 - Modify: `src/am_dev_agent/adapters/coding/registry.py` (`start_session`: get or create the work item for `(repo, slug)` and store `work_id` on the session; on session finish call the engine), `src/am_dev_agent/adapters/coding/base.py` (`work_id: str | None = None` plus serialization), `src/am_dev_agent/worker/run_session.py` (collect evidence at the end of a session, since the worktree lives there), `src/am_dev_agent/adapters/merge/manager.py:175-198` (replace the soft `skip_review_gate` flag by the work item's stage status), `src/am_dev_agent/app.py` (mount the router)
@@ -337,6 +382,8 @@
 - [ ] **Step 5: Commit** `feat(workflow): code-enforced phases wired into sessions and merge gate`.
 
 ### Task 14: Deploy, docs and cleanup
+
+**Status: ⏳ waiting**
 
 **Files:**
 - Modify: `helm/values.yaml`, `helm/values.preprod.yaml`, `helm/vault-mappings.yaml` (add secret paths `postgres` -> `apps/data/preprod/infra/postgres` mapping `DEV_AGENT_PG_URL: url`; `redis` -> `apps/data/preprod/infra/redis` mapping host/port/password to `DEV_AGENT_REDIS_HOST/PORT/PASSWORD`; the existing service path gains `GIT_TOKEN` and the CLI credential keys; worker Jobs get the same env through the dispatcher, `DEV_AGENT_EXECUTION=remote`, `DEV_AGENT_SESSION_STORE=pg`, `DEV_AGENT_EVENT_LOG=pg`, `DEV_AGENT_QUEUE=redis`, `DEV_AGENT_LEASE=redis`)
