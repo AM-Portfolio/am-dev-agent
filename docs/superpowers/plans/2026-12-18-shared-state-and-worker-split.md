@@ -20,8 +20,8 @@
 | 4 Redis repo lease | ✅ done |
 | 5 Spawn queue port | ✅ done |
 | 6 Postgres session store, checkpoints, idempotency | ✅ done |
-| 7 Repo source and VPS mirror | 🔄 in progress |
-| 8 Execution mode and dispatcher | ⏳ waiting |
+| 7 Repo source and VPS mirror | ✅ done |
+| 8 Execution mode and dispatcher | 🔄 in progress |
 | 9 Detached worker | ⏳ waiting |
 | 10 Remote-safe cancel, changes, rebase | ⏳ waiting |
 | 11 Reaper and auto-resume | ⏳ waiting |
@@ -193,7 +193,7 @@
 
 ### Task 7: Repo source port, VPS mirror and refresher
 
-**Status: 🔄 IN PROGRESS**
+**Status: ✅ DONE and reviewed** — commits 566ab01, 9a5046f (1 fix round).
 
 **Files:**
 - Create: `src/am_dev_agent/adapters/repo_source/{__init__,port,mirror,clone,factory}.py`
@@ -233,7 +233,7 @@
 
 ### Task 8: Execution mode, dispatcher port and API-side queue-only start
 
-**Status: ⏳ waiting**
+**Status: 🔄 IN PROGRESS**
 
 **Files:**
 - Create: `src/am_dev_agent/adapters/dispatch/{port,inprocess,k8s_job,factory}.py`
