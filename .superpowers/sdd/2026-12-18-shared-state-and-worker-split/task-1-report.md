@@ -22,3 +22,8 @@ Status: DONE_WITH_CONCERNS
 1. Fixtures pg_pool_fixture / redis_fixture are in tests/conftest.py, not tests/contracts/conftest.py, because tests/shared/test_migrate.py (required location) could not see fixtures from tests/contracts. tests/contracts/conftest.py is a docstring-only stub.
 2. Dockerfile copies only pyproject.toml, README.md, src/; migrations/ is not in the image. migrate() reads repo_root()/migrations, so a later task must add `COPY migrations/ migrations/`.
 3. Pool fixture drops/recreates schema dev_agent, so tests relying on tables must call migrate() first.
+
+## Fix report (review round)
+1. migrate(): takes `pg_advisory_lock(7204118001)` on the single connection before bootstrap and reads, releases in `finally`. Test: tests/shared/test_migrate.py::test_concurrent_migrate_does_not_race (two threads, sum of counts == number of files).
+2. Fixture guards in tests/store_guards.py (pg DB name must contain "test"; redis host must be loopback), called from tests/conftest.py; they pytest.fail loudly. Test: tests/shared/test_store_guards.py (pure unit, no DB touched).
+Commands: `DEV_AGENT_TEST_PG_URL=postgresql://postgres:sdd-test-only@127.0.0.1:55432/devagent_test DEV_AGENT_TEST_REDIS_URL=redis://127.0.0.1:56379/0 python -m pytest tests/shared tests/contracts -q` -> 14 passed. Full suite both set -> 85 passed. Both unset -> see commit run (skips only DB-backed tests).

@@ -11,12 +11,15 @@ import os
 
 import pytest
 
+from store_guards import check_pg_test_url, check_redis_test_url
+
 
 @pytest.fixture
 def pg_pool_fixture(monkeypatch):
     url = os.environ.get("DEV_AGENT_TEST_PG_URL", "").strip()
     if not url:
         pytest.skip("DEV_AGENT_TEST_PG_URL not set")
+    check_pg_test_url(url)  # destructive: database name must contain "test"
     from am_dev_agent.shared import pg
 
     monkeypatch.setenv("DEV_AGENT_PG_URL", url)
@@ -35,6 +38,7 @@ def redis_fixture():
     url = os.environ.get("DEV_AGENT_TEST_REDIS_URL", "").strip()
     if not url:
         pytest.skip("DEV_AGENT_TEST_REDIS_URL not set")
+    check_redis_test_url(url)  # destructive (flushdb): host must be loopback
     import redis
 
     client = redis.Redis.from_url(url, decode_responses=True)

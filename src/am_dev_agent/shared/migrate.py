@@ -12,6 +12,9 @@ _BOOTSTRAP = (
 )
 
 
+_LOCK_KEY = 7_204_118_001  # arbitrary constant; serialises concurrent migrate() runs
+
+
 def migrations_dir() -> Path:
     return repo_root() / "migrations"
 
@@ -20,17 +23,26 @@ def migrate(pool, directory: Path | None = None) -> int:
     """Run unapplied migrations and return how many were applied."""
     files = sorted((directory or migrations_dir()).glob("*.sql"))
     with pool.connection() as conn:
-        for stmt in _BOOTSTRAP:
-            conn.execute(stmt)
-        applied = {r[0] for r in conn.execute("select name from dev_agent.schema_migrations")}
-        count = 0
-        for path in files:
-            if path.name in applied:
-                continue
-            with conn.transaction():
-                conn.execute(path.read_text(encoding="utf-8"))
-                conn.execute(
-                    "insert into dev_agent.schema_migrations (name) values (%s)", (path.name,)
-                )
-            count += 1
+        # Session-level lock: held on this one connection for the whole run.
+        conn.execute("select pg_advisory_lock(%s)", (_LOCK_KEY,))
+        try:
+            return _apply(conn, files)
+        finally:
+            conn.execute("select pg_advisory_unlock(%s)", (_LOCK_KEY,))
+
+
+def _apply(conn, files: list[Path]) -> int:
+    for stmt in _BOOTSTRAP:
+        conn.execute(stmt)
+    applied = {r[0] for r in conn.execute("select name from dev_agent.schema_migrations")}
+    count = 0
+    for path in files:
+        if path.name in applied:
+            continue
+        with conn.transaction():
+            conn.execute(path.read_text(encoding="utf-8"))
+            conn.execute(
+                "insert into dev_agent.schema_migrations (name) values (%s)", (path.name,)
+            )
+        count += 1
     return count
