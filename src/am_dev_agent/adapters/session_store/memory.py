@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 import uuid
 from dataclasses import dataclass, field
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 from am_dev_agent.adapters.session_store.patching import (
@@ -44,6 +45,7 @@ class MemorySessionStore:
         fields: dict[str, Any],
         *,
         expect_status: frozenset[str] | None = None,
+        append_logs: Sequence[str] = (),
     ) -> CodingSession:
         values = prepare_fields(fields)
         with self._lock:
@@ -51,7 +53,7 @@ class MemorySessionStore:
             if stored is None:
                 raise NotFoundError("not found")
             check_status(stored.status, expect_status)
-            return apply_fields(stored, values)
+            return apply_fields(stored, values, append_logs)
 
     def claim(self, session_id: str, *, from_status: str, to_status: str) -> bool:
         with self._lock:

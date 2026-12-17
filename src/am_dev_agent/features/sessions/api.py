@@ -19,7 +19,7 @@ from am_dev_agent.features.sessions.models import (
 from am_dev_agent.shared.auth import UserContext, require_mutate, require_read
 from am_dev_agent.shared.config import sse_idle_sec, sse_keepalive_sec
 from am_dev_agent.shared.deps import AppDeps
-from am_dev_agent.shared.errors import BadRequestError, NotFoundError
+from am_dev_agent.shared.errors import BadRequestError, ConflictError, NotFoundError
 from am_dev_agent.shared.logging_setup import get_logger
 
 router = APIRouter(tags=["sessions"])
@@ -151,6 +151,11 @@ def cancel_session(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)
         ) from exc
+    except ConflictError as exc:
+        log.warning("session write conflict session_id=%s: %s", session_id, exc)
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail=str(exc)
+        ) from exc
     log.info("cancel_session session_id=%s status=%s", session_id, session.status)
     return {"item": session.to_dict(), "userId": _user.user_id}
 
@@ -271,6 +276,11 @@ def submit_ask(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
         ) from exc
+    except ConflictError as exc:
+        log.warning("session write conflict session_id=%s: %s", session_id, exc)
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail=str(exc)
+        ) from exc
     log.info(
         "submit_ask session_id=%s status=%s phase=%s options=%s",
         session_id,
@@ -302,6 +312,11 @@ def answer(
     except BadRequestError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+    except ConflictError as exc:
+        log.warning("session write conflict session_id=%s: %s", session_id, exc)
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail=str(exc)
         ) from exc
     log.info(
         "answer session_id=%s status=%s use_recommended=%s",

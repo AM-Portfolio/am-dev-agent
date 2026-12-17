@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import time
 import uuid
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 from am_dev_agent.adapters.session_store.codec import session_from_dict, session_to_dict
@@ -25,9 +26,11 @@ _CAS = (
     "update sessions set data = %s, status = %s, repo = %s, created_at = %s, updated_at = %s, "
     "version = version + 1 where id = %s and version = %s returning version"
 )
-# One statement: merge only the named keys; status / repo follow the merged document.
+# One statement: merge only the named keys (never "logs"), append new log lines to the
+# current list, and keep status / repo in step with the merged document.
 _PATCH = (
-    "update sessions set data = data || %(f)s, "
+    "update sessions set data = jsonb_set(data || %(f)s, '{logs}', "
+    "coalesce(data -> 'logs', '[]'::jsonb) || %(l)s), "
     "status = (data || %(f)s) ->> 'status', repo = (data || %(f)s) ->> 'repo', "
     "updated_at = %(ts)s, version = version + 1 "
     "where id = %(id)s and (%(st)s::text[] is null or status = any(%(st)s::text[])) "
@@ -57,7 +60,7 @@ class PgSessionStore:
         doc.pop("version", None)
         cols = (session.status, session.repo, session.created_at, session.updated_at)
         with self._pool.connection() as conn:
-            row = conn.execute(_INSERT, (session.id, *cols, session.version, Jsonb(doc))).fetchone()
+            row = conn.execute(_INSERT, (session.id, *cols, session.version + 1, Jsonb(doc))).fetchone()
             if row is None:
                 row = conn.execute(_CAS, (Jsonb(doc), *cols, session.id, session.version)).fetchone()
         if row is None:
@@ -81,12 +84,14 @@ class PgSessionStore:
         fields: dict[str, Any],
         *,
         expect_status: frozenset[str] | None = None,
+        append_logs: Sequence[str] = (),
     ) -> CodingSession:
         from psycopg.types.json import Jsonb
 
         values = prepare_fields(fields)
         params = {
             "f": Jsonb(values),
+            "l": Jsonb([str(line) for line in append_logs]),
             "ts": float(values["updated_at"]),
             "id": session_id,
             "st": sorted(expect_status) if expect_status is not None else None,

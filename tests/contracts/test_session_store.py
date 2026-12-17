@@ -78,8 +78,8 @@ def test_concurrent_patches_to_different_fields_both_survive(store):
 
 def test_patch_returns_updated_session_and_keeps_other_fields(store):
     store.put(rich_session("code-p1"))
-    out = store.patch("code-p1", {"status": "running", "repo": "am-y", "logs": ["z"]})
-    assert (out.status, out.repo, out.logs) == ("running", "am-y", ["z"])
+    out = store.patch("code-p1", {"status": "running", "repo": "am-y"}, append_logs=["z"])
+    assert (out.status, out.repo, out.logs) == ("running", "am-y", ["a", "b", "z"])
     got = store.get("code-p1")
     assert (got.status, got.repo, got.vendor_session_id) == ("running", "am-y", "v-1")
     assert got.pending_prompt is not None and got.session_policy.phase == "review"
@@ -115,7 +115,8 @@ def test_patch_unknown_id_raises_not_found(store):
 
 def test_patch_rejects_unknown_or_identity_keys(store):
     store.put(make_session("code-k1"))
-    for bad in ({"nope": 1}, {"id": "other"}, {"version": 9}):
+    for bad in ({"nope": 1}, {"id": "other"}, {"version": 9}, {"logs": ["x"]},
+                {"created_at": 1.0}):
         with pytest.raises(ValueError):
             store.patch("code-k1", bad)
 
@@ -150,3 +151,39 @@ def test_stale_put_raises_conflict(store, request):
     fresh.task = "fresh write"
     store.put(fresh)
     assert store.get("code-s1").task == "fresh write"
+
+
+def test_concurrent_log_appends_keep_both_sets(store):
+    for r in range(ROUNDS):
+        sid = f"code-g{r}"
+        store.put(make_session(sid, logs=["start"]))
+        a = lambda: store.patch(sid, {"error": "e"}, append_logs=["a1", "a2"])  # noqa: E731
+        b = lambda: store.patch(sid, {"flags": ["f"]}, append_logs=["b1"])  # noqa: E731
+        run_together(a, b)
+        got = store.get(sid)
+        assert got.logs[0] == "start" and sorted(got.logs[1:]) == ["a1", "a2", "b1"], (r, got.logs)
+        assert got.logs.index("a1") + 1 == got.logs.index("a2")
+        assert (got.error, got.flags) == ("e", ["f"])
+
+
+def test_append_logs_only(store):
+    store.put(make_session("code-g1", logs=["x"]))
+    out = store.patch("code-g1", {}, append_logs=["y"])
+    assert out.logs == ["x", "y"] and store.get("code-g1").logs == ["x", "y"]
+
+
+def test_first_put_bumps_version(store):
+    s = make_session("code-f1")
+    v_before = s.version
+    store.put(s)
+    assert s.version == v_before + 1 == store.get("code-f1").version
+
+
+def test_duplicate_first_put_conflicts_on_pg(store, request):
+    store.put(make_session("code-d1"))
+    dup = make_session("code-d1")  # a second "new" object with the same id (version 0)
+    if "pg" not in request.node.callspec.id:
+        store.put(dup)  # memory / fs never raise on put
+        return
+    with pytest.raises(ConflictError):
+        store.put(dup)

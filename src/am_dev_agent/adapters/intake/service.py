@@ -90,16 +90,8 @@ class WorkIntake:
         self.coding.store.put(session)
 
         if key and self.idempotency is not None:
-            winner = self.idempotency.put_if_absent(key, session.id)
-            reused = self._reuse(winner, req) if winner != session.id else None
+            reused = self._claim_key(key, session.id, req)
             if reused is not None:
-                # Lost a race with a concurrent accept of the same key: drop our duplicate.
-                log.warning(
-                    "accept idempotency race key_owner=%s duplicate=%s cancelled",
-                    winner,
-                    session.id,
-                )
-                self.coding.cancel_session(session.id)
                 return reused
 
         with self._lock:
@@ -119,6 +111,28 @@ class WorkIntake:
             item=session.to_dict(),
             queue=self.coding.spawn_queue.stats(),
         )
+
+    def _claim_key(self, key: str, session_id: str, req: WorkRequest) -> WorkAcceptResult | None:
+        """Bind key to our new session; if another live session owns it, drop ours and reuse it.
+
+        An owner whose session no longer exists (e.g. memory store after a restart) is
+        replaced conditionally, so concurrent accepts still agree on one winner.
+        """
+        assert self.idempotency is not None
+        winner = self.idempotency.put_if_absent(key, session_id)
+        if winner != session_id and self.coding.get_session(winner) is None:
+            log.info("accept idempotency stale owner=%s replaced_by=%s", winner, session_id)
+            winner = self.idempotency.replace_if(key, winner, session_id)
+        if winner == session_id:
+            return None
+        reused = self._reuse(winner, req)
+        if reused is not None:
+            # Lost a race with a concurrent accept of the same key: drop our duplicate.
+            log.warning(
+                "accept idempotency race key_owner=%s duplicate=%s cancelled", winner, session_id
+            )
+            self.coding.cancel_session(session_id)
+        return reused
 
     def _reuse(self, session_id: str, req: WorkRequest) -> WorkAcceptResult | None:
         session = self.coding.get_session(session_id)

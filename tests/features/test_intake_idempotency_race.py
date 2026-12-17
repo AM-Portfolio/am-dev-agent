@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+
 import pytest
 
 from am_dev_agent.adapters.change_tracker.tracker import ChangeTracker
@@ -70,3 +72,48 @@ def test_same_key_twice_reuses_session(tmp_path):
     a = intake.accept(_req("k2"))
     b = intake.accept(_req("k2"))
     assert b.session_id == a.session_id and b.reused is True
+
+
+def test_stale_mapping_is_replaced_and_then_reused(tmp_path):
+    idem = IdempotencyStore(path=tmp_path / "i.json")
+    idem.put_if_absent("k3", "code-gone")  # survived a restart; the session did not
+    intake = WorkIntake(coding=_coding(tmp_path), idempotency=idem)
+    first = intake.accept(_req("k3"))
+    assert first.reused is False and idem.get("k3") == first.session_id
+    again = intake.accept(_req("k3"))
+    assert again.session_id == first.session_id and again.reused is True
+
+
+def test_concurrent_accepts_over_stale_mapping_have_one_winner(tmp_path):
+    for r in range(5):
+        key = f"k-stale-{r}"
+        idem = IdempotencyStore(path=tmp_path / f"i{r}.json")
+        idem.put_if_absent(key, "code-gone")
+        coding = _coding(tmp_path)
+        intake = WorkIntake(coding=coding, idempotency=idem)
+        a, b = _together(lambda: intake.accept(_req(key)), lambda: intake.accept(_req(key)))
+        assert a.session_id == b.session_id == idem.get(key), r
+        live = [s for s in coding.list_sessions() if s.status != "cancelled"]
+        assert [s.id for s in live] == [a.session_id], r
+
+
+def _together(*fns):
+    barrier = threading.Barrier(len(fns), timeout=10)
+    out: list = [None] * len(fns)
+    errors: list = []
+
+    def run(i, fn):
+        try:
+            barrier.wait()
+            out[i] = fn()
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=run, args=(i, f)) for i, f in enumerate(fns)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(30)
+    if errors:
+        raise errors[0]
+    return out

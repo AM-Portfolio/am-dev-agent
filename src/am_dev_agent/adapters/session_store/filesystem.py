@@ -7,6 +7,7 @@ import threading
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 from am_dev_agent.adapters.session_store.codec import session_from_dict, session_to_dict
@@ -99,6 +100,7 @@ class FilesystemSessionStore:
         fields: dict[str, Any],
         *,
         expect_status: frozenset[str] | None = None,
+        append_logs: Sequence[str] = (),
     ) -> CodingSession:
         values = prepare_fields(fields)
         with self._lock:
@@ -106,7 +108,7 @@ class FilesystemSessionStore:
             if stored is None:
                 raise NotFoundError("not found")
             check_status(stored.status, expect_status)
-            apply_fields(stored, values)
+            apply_fields(stored, values, append_logs)
             self._write(stored)
             return stored
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 from dataclasses import fields as dc_fields
 from functools import lru_cache
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 from am_dev_agent.shared.errors import ConflictError
@@ -17,11 +18,18 @@ if TYPE_CHECKING:
 def patchable_keys() -> frozenset[str]:
     from am_dev_agent.adapters.coding.base import CodingSession  # base imports the memory store
 
-    return frozenset(f.name for f in dc_fields(CodingSession)) - {"id", "version"}
+    # logs only grow, through append_logs; id / version / created_at never change.
+    return frozenset(f.name for f in dc_fields(CodingSession)) - {
+        "id", "version", "created_at", "logs"
+    }
 
 
 def prepare_fields(fields: dict[str, Any]) -> dict[str, Any]:
-    """Validate keys (snake_case, as session_to_dict writes them); always stamp updated_at."""
+    """Validate keys (snake_case, as session_to_dict writes them); always stamp updated_at.
+
+    "logs" is rejected: send new lines through patch(append_logs=...) so concurrent
+    writers never overwrite each other's lines.
+    """
     bad = sorted(set(fields) - patchable_keys())
     if bad:
         raise ValueError(f"cannot patch session keys: {bad}")
@@ -35,13 +43,16 @@ def check_status(current: str, expect_status: frozenset[str] | None) -> None:
         raise ConflictError(f"session status is {current}, expected one of {sorted(expect_status)}")
 
 
-def apply_fields(stored: CodingSession, fields: dict[str, Any]) -> CodingSession:
-    """Set only the named keys on the stored object (in place) and bump its version."""
+def apply_fields(
+    stored: CodingSession, fields: dict[str, Any], append_logs: Sequence[str] = ()
+) -> CodingSession:
+    """Set only the named keys on the stored object (in place), extend logs, bump version."""
     from am_dev_agent.adapters.session_store.codec import session_from_dict, session_to_dict
 
     fresh = session_from_dict({**session_to_dict(stored), **fields})
     for key in fields:
         setattr(stored, key, getattr(fresh, key))
+    stored.logs.extend(str(line) for line in append_logs)  # in place: keeps pump appends
     stored.version += 1
     return stored
 

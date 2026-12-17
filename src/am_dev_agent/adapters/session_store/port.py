@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:
@@ -10,10 +11,11 @@ if TYPE_CHECKING:
 
 class SessionStorePort(Protocol):
     def put(self, session: CodingSession) -> CodingSession:
-        """Write the whole record and bump its version.
+        """Write the whole record and bump its version (also on the first write).
 
         On pg an existing row is compare-and-swap on `version` and raises
-        ConflictError when stale; memory and fs never raise it.
+        ConflictError when stale (including a second "new" object with a used id);
+        memory and fs never raise it.
         """
         ...
 
@@ -27,14 +29,18 @@ class SessionStorePort(Protocol):
         fields: dict[str, Any],
         *,
         expect_status: frozenset[str] | None = None,
+        append_logs: Sequence[str] = (),
     ) -> CodingSession:
         """Atomically set only the named top-level keys and return the updated session.
+
+        append_logs is added to the end of the current logs in the same atomic step;
+        "logs" itself (and id, version, created_at) cannot be set through fields.
 
         Keys and values are in session_to_dict form (snake_case; nested objects such as
         pending_prompt and session_policy as their serialized dicts). updated_at is
         stamped when absent. Raises NotFoundError for an unknown id, ConflictError when
         expect_status is given and the current status is not in it, ValueError for
-        unknown keys or id/version.
+        unknown or immutable keys.
         """
         ...
 

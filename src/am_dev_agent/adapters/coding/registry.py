@@ -14,7 +14,7 @@ from am_dev_agent.adapters.coding.codex import CodexAdapter
 from am_dev_agent.adapters.coding.hermes import HermesAdapter
 from am_dev_agent.adapters.coding.openhands import OpenHandsAdapter
 from am_dev_agent.adapters.coding.checkpoint import build_handoff, read_checkpoint
-from am_dev_agent.adapters.coding.session_fields import changes, draft
+from am_dev_agent.adapters.coding.session_fields import delta, draft
 from am_dev_agent.adapters.coding.runtime import (
     CodingRuntime,
     append_event,
@@ -458,7 +458,19 @@ class CodingBackendRegistry:
     def invalidate_cache(self, *, repo: str | None = None) -> int:
         return self.research_cache.invalidate(repo=repo)
 
-    def submit_ask(
+    def submit_ask(self, session_id: str, **ask: Any) -> CodingSession:
+        """CLI/adapter reports a user ask. May auto-resolve or park waiting_for_user.
+
+        Retried once on ConflictError with a fresh read: the CLI ask bridge only logs a
+        failure, so a lost race would otherwise drop the ask.
+        """
+        try:
+            return self._submit_ask_once(session_id, **ask)
+        except ConflictError as exc:
+            log.info("ask conflict, retrying session_id=%s: %s", session_id, exc)
+            return self._submit_ask_once(session_id, **ask)
+
+    def _submit_ask_once(
         self,
         session_id: str,
         *,
@@ -468,7 +480,6 @@ class CodingBackendRegistry:
         phase: str | None = None,
         skill: str | None = None,
     ) -> CodingSession:
-        """CLI/adapter reports a user ask. May auto-resolve or park waiting_for_user."""
         session = self._store.get(session_id)
         if session is None:
             raise NotFoundError("not found")
@@ -498,7 +509,8 @@ class CodingBackendRegistry:
             options=opts,
             recommended=rec,
         )
-        session = draft(stored)  # edit a copy; the store applies the changed keys atomically
+        # Edit a copy; the store applies only what changed since the snapshot, atomically.
+        session, snap = draft(stored)
         if resolution.wait:
             session.pending_prompt = PendingPrompt(
                 question=q,
@@ -537,9 +549,7 @@ class CodingBackendRegistry:
             )
         session.session_policy.phase = ph  # type: ignore[assignment]
         session.updated_at = time.time()
-        return self._store.patch(
-            session_id, changes(stored, session), expect_status=frozenset({stored.status})
-        )
+        return self._patch_delta(session_id, snap, session, frozenset({snap["status"]}))
 
     def answer(
         self,
@@ -552,7 +562,7 @@ class CodingBackendRegistry:
         if stored is None:
             raise NotFoundError("not found")
         stored = self._expire_if_needed(stored)
-        session = draft(stored)
+        session, snap = draft(stored)
         if session.status != "waiting_for_user" or session.pending_prompt is None:
             raise BadRequestError("session is not waiting for a user answer")
         pending = session.pending_prompt
@@ -576,9 +586,7 @@ class CodingBackendRegistry:
             f"user_answered phase={pending.phase} choice={selected!r}"
         )
         session.updated_at = time.time()
-        return self._store.patch(
-            session_id, changes(stored, session), expect_status=_WAITING
-        )
+        return self._patch_delta(session_id, snap, session, _WAITING)
 
     def _expire_if_needed(self, stored: CodingSession) -> CodingSession:
         """Apply the recommended answer to an expired ask; returns the current session."""
@@ -590,7 +598,7 @@ class CodingBackendRegistry:
         ):
             return stored
         # Timeout: apply recommended so analysis/code does not hang forever
-        session = draft(stored)
+        session, snap = draft(stored)
         session.last_answer = pending.recommended
         session.pending_prompt = None
         session.status = "running"
@@ -600,7 +608,7 @@ class CodingBackendRegistry:
         )
         session.updated_at = time.time()
         try:
-            return self._store.patch(stored.id, changes(stored, session), expect_status=_WAITING)
+            return self._patch_delta(stored.id, snap, session, _WAITING)
         except ConflictError:  # answered or expired by someone else meanwhile
             return self._store.get(stored.id) or stored
 
@@ -733,11 +741,22 @@ class CodingBackendRegistry:
             clear_worktree = True
         if not notes and not clear_worktree:
             return session
-        current = self._store.get(session_id) or session
-        fields: dict[str, Any] = {"logs": [*current.logs, *notes]}
-        if clear_worktree:
-            fields["worktree_path"] = None
-        return self._store.patch(session_id, fields, expect_status=frozenset({"cancelled"}))
+        fields: dict[str, Any] = {"worktree_path": None} if clear_worktree else {}
+        return self._store.patch(
+            session_id, fields, expect_status=frozenset({"cancelled"}), append_logs=notes
+        )
+
+    def _patch_delta(
+        self,
+        session_id: str,
+        snap: dict[str, Any],
+        edited: CodingSession,
+        expect_status: frozenset[str],
+    ) -> CodingSession:
+        fields, lines = delta(snap, edited)
+        return self._store.patch(
+            session_id, fields, expect_status=expect_status, append_logs=lines
+        )
 
     def _mark_cancelled(self, session_id: str) -> tuple[CodingSession | None, bool]:
         """Set status cancelled atomically; (session, whether this call cancelled it)."""
@@ -745,13 +764,15 @@ class CodingBackendRegistry:
             stored = self._store.get(session_id)
             if stored is None or stored.status in {"completed", "cancelled"}:
                 return stored, False
-            edit = draft(stored)
+            edit, snap = draft(stored)
+            if snap["status"] in {"completed", "cancelled"}:
+                return stored, False
             edit.status = "cancelled"
             edit.updated_at = time.time()
             edit.logs.append("cancelled by operator")
             try:
-                return self._store.patch(
-                    session_id, changes(stored, edit), expect_status=frozenset({stored.status})
+                return self._patch_delta(
+                    session_id, snap, edit, frozenset({snap["status"]})
                 ), True
             except ConflictError:
                 continue  # status moved under us; look again

@@ -53,3 +53,22 @@ def test_file_store_persists_across_instances(tmp_path):
 
     IdempotencyStore(path=tmp_path / "i.json").put_if_absent("k", "code-a")
     assert IdempotencyStore(path=tmp_path / "i.json").get("k") == "code-a"
+
+
+def test_replace_if_swaps_only_matching_owner(idem):
+    idem.put_if_absent("k", "code-dead")
+    assert idem.replace_if("k", "code-other", "code-new") == "code-dead"
+    assert idem.replace_if("k", "code-dead", "code-new") == "code-new"
+    assert idem.get("k") == "code-new"
+    assert idem.replace_if("fresh", "code-dead", "code-x") == "code-x"  # absent key: take it
+
+
+def test_concurrent_replace_if_has_one_winner(idem):
+    for r in range(20):
+        key = f"stale-{r}"
+        idem.put_if_absent(key, "code-dead")
+        a = lambda: idem.replace_if(key, "code-dead", "code-a")  # noqa: E731
+        b = lambda: idem.replace_if(key, "code-dead", "code-b")  # noqa: E731
+        results = run_together(a, b)
+        assert results[0] == results[1] and results[0] in {"code-a", "code-b"}, (r, results)
+        assert idem.get(key) == results[0]
