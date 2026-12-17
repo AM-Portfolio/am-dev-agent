@@ -19,12 +19,24 @@ def test_migrate_is_idempotent(pg_pool_fixture):
     assert not (_tables(pg_pool_fixture, "public") & TABLES)
 
 
-def test_concurrent_migrate_does_not_race(pg_pool_fixture):
+def test_concurrent_migrate_does_not_race(pg_pool_fixture, monkeypatch):
+    import threading
+    import time
     from concurrent.futures import ThreadPoolExecutor
 
-    from am_dev_agent.shared.migrate import migrations_dir
+    from am_dev_agent.shared import migrate as migrate_mod
 
-    total = len(list(migrations_dir().glob("*.sql")))
+    # Hold each run between reading `applied` and applying, so without the lock
+    # both threads read the same set and the second insert hits the primary key.
+    monkeypatch.setattr(migrate_mod, "_after_read_hook", lambda: time.sleep(0.5))
+    total = len(list(migrate_mod.migrations_dir().glob("*.sql")))
+    barrier = threading.Barrier(2)
+
+    def run():
+        barrier.wait(timeout=10)
+        return migrate_mod.migrate(pg_pool_fixture)
+
     with ThreadPoolExecutor(max_workers=2) as ex:
-        results = [f.result() for f in [ex.submit(migrate, pg_pool_fixture) for _ in range(2)]]
-    assert sum(results) == total
+        futures = [ex.submit(run) for _ in range(2)]
+        results = [f.result() for f in futures]  # re-raises any thread exception
+    assert sorted(results) == [0, total]

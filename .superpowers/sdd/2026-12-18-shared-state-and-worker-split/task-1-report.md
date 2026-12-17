@@ -27,3 +27,9 @@ Status: DONE_WITH_CONCERNS
 1. migrate(): takes `pg_advisory_lock(7204118001)` on the single connection before bootstrap and reads, releases in `finally`. Test: tests/shared/test_migrate.py::test_concurrent_migrate_does_not_race (two threads, sum of counts == number of files).
 2. Fixture guards in tests/store_guards.py (pg DB name must contain "test"; redis host must be loopback), called from tests/conftest.py; they pytest.fail loudly. Test: tests/shared/test_store_guards.py (pure unit, no DB touched).
 Commands: `DEV_AGENT_TEST_PG_URL=postgresql://postgres:sdd-test-only@127.0.0.1:55432/devagent_test DEV_AGENT_TEST_REDIS_URL=redis://127.0.0.1:56379/0 python -m pytest tests/shared tests/contracts -q` -> 14 passed. Full suite both set -> 85 passed. Both unset -> see commit run (skips only DB-backed tests).
+
+## Fix report round 2
+Test made deterministic: Barrier(2) start, `migrate._after_read_hook` seam (module-level, sleeps 0.5s after reading `applied`), `f.result()` re-raises thread errors, asserts sorted(results) == [0, total].
+Command: `DEV_AGENT_TEST_PG_URL=... DEV_AGENT_TEST_REDIS_URL=... python -m pytest tests/shared/test_migrate.py::test_concurrent_migrate_does_not_race -q`
+- Mutation (lock/unlock lines commented out, not committed): FAILED, `psycopg.errors.UniqueViolation ... Key (typname, typnamespace)=(sessions, ...) already exists` (1 failed in 0.85s).
+- Restored: `1 passed in 1.21s`.

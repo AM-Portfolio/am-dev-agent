@@ -15,6 +15,10 @@ _BOOTSTRAP = (
 _LOCK_KEY = 7_204_118_001  # arbitrary constant; serialises concurrent migrate() runs
 
 
+# Test seam: called after the applied set is read, before any file runs (widens race windows).
+_after_read_hook = None
+
+
 def migrations_dir() -> Path:
     return repo_root() / "migrations"
 
@@ -35,6 +39,8 @@ def _apply(conn, files: list[Path]) -> int:
     for stmt in _BOOTSTRAP:
         conn.execute(stmt)
     applied = {r[0] for r in conn.execute("select name from dev_agent.schema_migrations")}
+    if _after_read_hook:
+        _after_read_hook()
     count = 0
     for path in files:
         if path.name in applied:
