@@ -41,7 +41,7 @@ spec:
             - {name: PATH, value: "/home/node/.npm-global/bin:/home/node/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}
             - {name: DEV_AGENT_ENABLED_BACKENDS, value: "antigravity"}
             - {name: DEV_AGENT_ANTIGRAVITY_BIN, value: /home/node/.local/bin/agy}
-            - {name: DEV_AGENT_MCP_HUB_SSE, value: "https://am-preprod.asrax.in/hub/sse"}
+            - {name: DEV_AGENT_MCP_HUB_ENABLED, value: "0"}
           command: ["/bin/sh", "-c"]
           args:
             - |

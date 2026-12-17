@@ -28,7 +28,7 @@ def backend_enabled(backend_id: str) -> bool:
 
 
 def hub_enabled() -> bool:
-    """The MCP Hub exists in dev and preprod only; prod sets DEV_AGENT_MCP_HUB_ENABLED=0."""
+    """The MCP Hub is wired for dev only; preprod and prod set DEV_AGENT_MCP_HUB_ENABLED=0."""
     return env("DEV_AGENT_MCP_HUB_ENABLED", "1").lower() not in {"0", "false", "no", "off"}
 
 

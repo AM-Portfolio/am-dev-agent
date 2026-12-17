@@ -8,8 +8,8 @@ def test_hub_default_and_override(monkeypatch) -> None:
     monkeypatch.delenv("DEV_AGENT_MCP_HUB_SSE", raising=False)
     monkeypatch.delenv("ASRAX_MCP_URL", raising=False)
     assert hub_sse_url().startswith("https://am-dev.asrax.in")
-    monkeypatch.setenv("DEV_AGENT_MCP_HUB_SSE", "https://am-preprod.asrax.in/hub/sse")
-    assert hub_sse_url() == "https://am-preprod.asrax.in/hub/sse"
+    monkeypatch.setenv("DEV_AGENT_MCP_HUB_SSE", "https://hub.example.test/hub/sse")
+    assert hub_sse_url() == "https://hub.example.test/hub/sse"
 
 
 def test_hub_disabled_never_falls_back_to_dev(monkeypatch) -> None:
