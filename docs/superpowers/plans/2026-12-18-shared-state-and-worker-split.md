@@ -21,8 +21,8 @@
 | 5 Spawn queue port | ✅ done |
 | 6 Postgres session store, checkpoints, idempotency | ✅ done |
 | 7 Repo source and VPS mirror | ✅ done |
-| 8 Execution mode and dispatcher | 🔄 in progress |
-| 9 Detached worker | ⏳ waiting |
+| 8 Execution mode and dispatcher | ✅ done |
+| 9 Detached worker | 🔄 in progress |
 | 10 Remote-safe cancel, changes, rebase | ⏳ waiting |
 | 11 Reaper and auto-resume | ⏳ waiting |
 | 12 Work item and code-enforced validators | ⏳ waiting |
@@ -233,7 +233,7 @@
 
 ### Task 8: Execution mode, dispatcher port and API-side queue-only start
 
-**Status: 🔄 IN PROGRESS**
+**Status: ✅ DONE and reviewed** — commits 2bd5cd9, f3187cb (1 fix round).
 
 **Files:**
 - Create: `src/am_dev_agent/adapters/dispatch/{port,inprocess,k8s_job,factory}.py`
@@ -253,7 +253,7 @@
 
 ### Task 9: The detached worker (`run_session`)
 
-**Status: ⏳ waiting**
+**Status: 🔄 IN PROGRESS**
 
 **Files:**
 - Create: `src/am_dev_agent/worker/run_session.py` (entry + orchestration only), `src/am_dev_agent/worker/heartbeat.py`, `src/am_dev_agent/worker/event_spool.py`, `src/am_dev_agent/worker/workspace.py`
