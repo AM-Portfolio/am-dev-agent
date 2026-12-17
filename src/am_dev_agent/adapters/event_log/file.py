@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 from pathlib import Path
@@ -16,6 +17,8 @@ class FileEventLog:
     def __init__(self, root: Path | None = None) -> None:
         self._root = root
         self._lock = threading.Lock()
+        # path -> (next idx, file size after our last write); re-seeded if size differs
+        self._state: dict[Path, tuple[int, int]] = {}
 
     def _path(self, session_id: str) -> Path:
         return (self._root or cache_dir()) / "sessions" / session_id / "events.ndjson"
@@ -25,9 +28,12 @@ class FileEventLog:
         row = {"ts": time.time(), **clip_event(event)}
         with self._lock:
             path.parent.mkdir(parents=True, exist_ok=True)
-            idx = self._count(path)
+            size = path.stat().st_size if path.is_file() else 0
+            cached = self._state.get(path)
+            idx = cached[0] if cached and cached[1] == size else self._count(path)
             with path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+            self._state[path] = (idx + 1, os.path.getsize(path))
         return idx
 
     def read(self, session_id: str, *, after: int = 0) -> list[dict[str, Any]]:

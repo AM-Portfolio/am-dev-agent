@@ -88,3 +88,31 @@ def test_file_raw_line_and_blank_positions(tmp_path):
     assert rows[1] == {"type": "raw", "line": "not json", "index": 1}
     assert [r.get("n") for r in rows if "n" in r] == [0, 3]
     assert log.count("s1") == 3
+
+
+def test_nul_is_stripped_and_does_not_raise(log):
+    idx = log.append("s1", {"line": "a\x00b", "n": {"x": ["c\x00d"]}})
+    row = log.read("s1")[idx]
+    assert row["line"] == "ab"
+    assert row["n"] == {"x": ["cd"]}
+
+
+def test_file_append_does_not_rescan_file(tmp_path, monkeypatch):
+    log = FileEventLog(root=tmp_path)
+    calls = []
+    orig = FileEventLog._count
+    monkeypatch.setattr(FileEventLog, "_count", staticmethod(lambda p: calls.append(p) or orig(p)))
+    for i in range(2000):
+        assert log.append("s1", {"n": i}) == i
+    assert len(calls) <= 2
+
+
+def test_file_two_instances_same_root_stay_gapless(tmp_path):
+    a, b = FileEventLog(root=tmp_path), FileEventLog(root=tmp_path)
+    got = [(a if i % 2 == 0 else b).append("s1", {"n": i}) for i in range(20)]
+    assert got == list(range(20))
+
+
+def test_file_seeds_from_existing_lines(tmp_path):
+    FileEventLog(root=tmp_path).append("s1", {"n": 0})
+    assert FileEventLog(root=tmp_path).append("s1", {"n": 1}) == 1
