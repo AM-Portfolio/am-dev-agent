@@ -14,6 +14,7 @@ from typing import Any
 from am_dev_agent.adapters.coding.ask_bridge import parse_ask_payload
 from am_dev_agent.adapters.coding.base import CodingSession, which_any
 from am_dev_agent.adapters.coding.limits import detect_limit
+from am_dev_agent.adapters.event_log import EventLogPort, build_event_log
 from am_dev_agent.adapters.session_policy import output_contract
 from am_dev_agent.shared.config import cache_dir, file_log_enabled, hub_sse_url
 from am_dev_agent.shared.logging_setup import get_logger
@@ -25,39 +26,35 @@ def session_events_path(session_id: str) -> Path:
     return cache_dir() / "sessions" / session_id / "events.ndjson"
 
 
+_event_log: EventLogPort | None = None
+_event_log_lock = threading.Lock()
+
+
+def configure_event_log(log: EventLogPort | None) -> None:
+    """Install the event log (tests, worker); None resets to the lazy default."""
+    global _event_log
+    with _event_log_lock:
+        _event_log = log
+
+
+def _default_log() -> EventLogPort:
+    global _event_log
+    with _event_log_lock:
+        if _event_log is None:
+            _event_log = build_event_log()
+        return _event_log
+
+
 def append_event(session_id: str, event: dict[str, Any]) -> None:
-    path = session_events_path(session_id)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    row = {"ts": time.time(), **event}
-    with path.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+    _default_log().append(session_id, event)
 
 
 def read_events(session_id: str, *, after: int = 0) -> list[dict[str, Any]]:
-    path = session_events_path(session_id)
-    if not path.is_file():
-        return []
-    out: list[dict[str, Any]] = []
-    with path.open(encoding="utf-8") as fh:
-        for idx, line in enumerate(fh):
-            if idx < after:
-                continue
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                out.append(json.loads(line))
-            except json.JSONDecodeError:
-                out.append({"type": "raw", "line": line, "index": idx})
-    return out
+    return _default_log().read(session_id, after=after)
 
 
 def event_count(session_id: str) -> int:
-    path = session_events_path(session_id)
-    if not path.is_file():
-        return 0
-    with path.open(encoding="utf-8") as fh:
-        return sum(1 for line in fh if line.strip())
+    return _default_log().count(session_id)
 
 
 _SPAWNABLE = frozenset({"claude-code", "codex", "antigravity"})

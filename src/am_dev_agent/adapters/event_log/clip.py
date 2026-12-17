@@ -1,0 +1,32 @@
+"""Size cap shared by every event log implementation."""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+MAX_EVENT_BYTES = 64 * 1024
+_RESERVE = 64  # room for the "ts" key added when the row is stored or read
+
+
+def _size(event: dict[str, Any]) -> int:
+    return len(json.dumps(event, ensure_ascii=False).encode("utf-8"))
+
+
+def clip_event(event: dict[str, Any], limit: int = MAX_EVENT_BYTES) -> dict[str, Any]:
+    """Return the event unchanged if it fits, else a copy with the longest strings
+    truncated and "truncated": True. Keys are always kept."""
+    budget = limit - _RESERVE
+    if _size(event) <= budget:
+        return event
+    out = dict(event)
+    out["truncated"] = True
+    while (excess := _size(out) - budget) > 0:
+        key = max(out, key=lambda k: len(out[k]) if isinstance(out[k], str) else -1, default=None)
+        if key is None or not isinstance(out[key], str):
+            key = max(out, key=lambda k: _size({k: out[k]}))
+            if key == "truncated":
+                break
+            out[key] = json.dumps(out[key], ensure_ascii=False)
+        out[key] = out[key][: max(0, len(out[key]) - excess)]
+    return out
