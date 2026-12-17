@@ -11,6 +11,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from am_dev_agent.adapters.coding.runtime import get_live_events
+from am_dev_agent.adapters.event_log.live import RedisLiveEvents
 from am_dev_agent.features.sessions import service
 from am_dev_agent.features.sessions.models import (
     AnswerBody,
@@ -195,6 +197,9 @@ async def session_events(
             "userId": _user.user_id,
         }
 
+    live = get_live_events()
+    wait_s = 15.0 if isinstance(live, RedisLiveEvents) else 0.5
+
     async def _sse():
         cursor = after
         idle = 0
@@ -210,7 +215,8 @@ async def session_events(
             else:
                 yield ": keepalive\n\n"
                 idle += 1
-            await asyncio.sleep(0.5)
+            # Wake early on a publish; the log stays the source of truth.
+            await asyncio.to_thread(live.wait, session_id, wait_s)
 
     return StreamingResponse(_sse(), media_type="text/event-stream")
 

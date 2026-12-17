@@ -15,6 +15,8 @@ from am_dev_agent.adapters.coding.ask_bridge import parse_ask_payload
 from am_dev_agent.adapters.coding.base import CodingSession, which_any
 from am_dev_agent.adapters.coding.limits import detect_limit
 from am_dev_agent.adapters.event_log import EventLogPort, build_event_log
+from am_dev_agent.adapters.event_log.factory import build_live_events
+from am_dev_agent.adapters.event_log.live import LiveEvents
 from am_dev_agent.adapters.session_policy import output_contract
 from am_dev_agent.shared.config import cache_dir, file_log_enabled, hub_sse_url
 from am_dev_agent.shared.logging_setup import get_logger
@@ -27,22 +29,37 @@ def session_events_path(session_id: str) -> Path:
 
 
 _event_log: EventLogPort | None = None
+_live_events: LiveEvents | None = None
 _event_log_lock = threading.Lock()
 
 
-def configure_event_log(log: EventLogPort | None) -> None:
+def configure_event_log(log: EventLogPort | None, live: LiveEvents | None = None) -> None:
     """Install the event log (tests, worker); None resets to the lazy default."""
-    global _event_log
+    global _event_log, _live_events
     with _event_log_lock:
         _event_log = log
+        _live_events = live
+
+
+def _ensure_default() -> None:
+    global _event_log, _live_events
+    if _live_events is None:
+        _live_events = build_live_events()
+    if _event_log is None:
+        _event_log = build_event_log(_live_events)
 
 
 def _default_log() -> EventLogPort:
-    global _event_log
     with _event_log_lock:
-        if _event_log is None:
-            _event_log = build_event_log()
-        return _event_log
+        _ensure_default()
+        return _event_log  # type: ignore[return-value]
+
+
+def get_live_events() -> LiveEvents:
+    """The wakeup channel matching the default event log."""
+    with _event_log_lock:
+        _ensure_default()
+        return _live_events  # type: ignore[return-value]
 
 
 def append_event(session_id: str, event: dict[str, Any]) -> None:

@@ -114,3 +114,35 @@ def test_queue_rejects_when_full(tmp_path) -> None:
     q.admit("a")
     with pytest.raises(BadRequestError):
         q.admit("b")
+
+
+def test_sse_stream_emits_events_and_keepalive_in_fs_mode(tmp_path, monkeypatch) -> None:
+    from am_dev_agent.adapters.coding.runtime import append_event, configure_event_log
+
+    monkeypatch.delenv("DEV_AGENT_EVENT_LOG", raising=False)
+    configure_event_log(None)
+    client, _coding = _client(tmp_path)
+    t1 = client.post(
+        "/api/v1/dev-agent/sessions",
+        headers=_hdr("u1", "jarvis-operator"),
+        json={"backend": "openhands", "task": "sse", "repo": "demo-repo"},
+    ).json()["item"]
+    sid = t1["id"]
+    append_event(sid, {"type": "marker", "text": "hello-sse"})
+    seen: list[str] = []
+    with client.stream(
+        "GET",
+        f"/api/v1/dev-agent/sessions/{sid}/events?stream=1",
+        headers=_hdr("u1", "jarvis-viewer"),
+    ) as resp:
+        assert resp.headers["content-type"].startswith("text/event-stream")
+        for line in resp.iter_lines():
+            if line:
+                seen.append(line)
+            if any("hello-sse" in s for s in seen) and ": keepalive" in seen:
+                break
+            if len(seen) > 50:
+                break
+    configure_event_log(None)
+    assert any(s.startswith("data: ") and "hello-sse" in s for s in seen)
+    assert ": keepalive" in seen
