@@ -1,8 +1,77 @@
-replicaCount: 1
+# Base Helm values for am-dev-agent (am-pipelines universal chart)
+global:
+  image:
+    registry: ghcr.io/am-portfolio
+    pullPolicy: Always
+    imagePullSecrets:
+      - name: regcred
+  vault:
+    enabled: true
+    role: "am-backend-role"
+    authPath: "auth/kubernetes"
+    serviceAccountName: "am-backend-sa"
+    # Contabo/Kind VPS uses Vault Agent inject (no Secrets Store CSI CRD).
+    csi:
+      enabled: false
+
 image:
-  repository: ghcr.io/am-portfolio/am-dev-agent
-  tag: latest
+  # Contabo publish: <git-repo>/<image_name>
+  repository: am-dev-agent/am-dev-agent
+
+replicaCount: 1
+language: python
+port: 8095
 service:
   port: 8095
+entrypoint: "exec uvicorn am_dev_agent.app:app --host 0.0.0.0 --port 8095"
+
+security:
+  automountServiceAccountToken: true
+
+# Empty stub — universal-chart templates require config to exist
+config: {}
+
+# Vault key→env mappings live here so base+env values alone are enough for CI.
+# Env files only set the Vault path (no secret values in git).
+vault:
+  secretPaths:
+    temporal:
+      mappings:
+        TEMPORAL_HOST: "DEV_AGENT_TEMPORAL_TARGET"
+        TEMPORAL_NAMESPACE: "DEV_AGENT_TEMPORAL_NAMESPACE"
+        TEMPORAL_TASK_QUEUE: "DEV_AGENT_TEMPORAL_TASK_QUEUE"
+
 env:
   DEV_AGENT_CODING_DRY_RUN: "1"
+  DEV_AGENT_BYPASS_AUTH: "0"
+  # Pod stdout/stderr is shipped to Loki by Alloy; keep file logging off in k8s.
+  DEV_AGENT_FILE_LOG: "0"
+  TZ: Asia/Kolkata
+
+probes:
+  port: 8095
+  startup:
+    path: /api/v1/dev-agent/health
+    failureThreshold: 30
+    periodSeconds: 10
+  liveness:
+    path: /api/v1/dev-agent/health
+  readiness:
+    path: /api/v1/dev-agent/health
+
+resources:
+  limits:
+    cpu: 500m
+    memory: 512Mi
+  requests:
+    cpu: 100m
+    memory: 256Mi
+
+# Host list is environment-specific — see values.<env>.yaml
+ingress:
+  enabled: false
+  className: "traefik"
+  annotations:
+    kubernetes.io/ingress.class: "traefik"
+    traefik.ingress.kubernetes.io/router.entrypoints: web,websecure
+  hosts: []

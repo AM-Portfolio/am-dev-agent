@@ -1,0 +1,50 @@
+# Manual deploy of an existing image (am deploy --via actions): service / environment / image_tag.
+name: Direct Deploy (Existing Container)
+
+on:
+  workflow_dispatch:
+    inputs:
+      service:
+        description: "Service to deploy"
+        required: true
+        type: choice
+        options:
+          - am-dev-agent
+      environment:
+        description: "Target environment"
+        required: true
+        type: choice
+        options:
+          - dev
+          - preprod
+          - prod
+      image_tag:
+        description: "Docker image tag (e.g. local-abc1234 or CI run id)"
+        required: true
+        default: "latest"
+        type: string
+      git_ref:
+        description: "Service repo branch/tag (empty = workflow branch)"
+        required: false
+        default: ""
+        type: string
+      force_helm:
+        description: "Preprod: allow Helm when Argo auto on main (may revert)"
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  deploy:
+    name: Deploy ${{ github.event.inputs.service }} to ${{ github.event.inputs.environment }}
+    uses: AM-Portfolio/am-pipelines/.github/workflows/central-deploy.yml@main
+    with:
+      service_name: ${{ github.event.inputs.service }}
+      working_directory: "."
+      language: "python"
+      environment: ${{ github.event.inputs.environment }}
+      image_tag: ${{ github.event.inputs.image_tag }}
+      namespace: ${{ format('am-apps-{0}', github.event.inputs.environment) }}
+      git_ref: ${{ github.event.inputs.git_ref }}
+      force_helm: ${{ github.event.inputs.force_helm == 'true' }}
+    secrets: inherit

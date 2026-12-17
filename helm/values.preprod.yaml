@@ -1,3 +1,6 @@
+environment: preprod
+replicaCount: 1
+
 # preprod: Temporal host/namespace/queue come from Vault (apps/data/preprod/services/am-dev-agent).
 vault:
   enabled: true
@@ -11,3 +14,18 @@ env:
   DEV_AGENT_CODING_DRY_RUN: "1"
   DEV_AGENT_TEMPORAL_ENABLED: "1"
   # No Temporal server exists on preprod yet.
+
+# API stays under /api/v1/dev-agent (no prefix strip needed).
+ingress:
+  enabled: true
+  className: "traefik"
+  annotations:
+    kubernetes.io/ingress.class: "traefik"
+    traefik.ingress.kubernetes.io/router.entrypoints: web,websecure
+    traefik.ingress.kubernetes.io/router.middlewares: >-
+      am-apps-preprod-global-cors@kubernetescrd
+  hosts:
+    - host: am-preprod.asrax.in
+      paths:
+        - path: /api/v1/dev-agent
+          pathType: Prefix
