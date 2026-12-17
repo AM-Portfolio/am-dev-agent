@@ -4,7 +4,9 @@ Safe in several API replicas: dequeue_ready hands each item to exactly one calle
 the session is re-checked with patch(expect_status={"queued"}) before launching. The
 session stays `queued` until the worker claims it (queued -> running, Task 9). Any
 failure after dequeue puts the item back in the queue (or pauses the session when even
-that fails), so nothing is lost and nothing is launched twice.
+that fails), so nothing is lost and nothing is launched twice. A session whose launch
+keeps failing is paused (dispatch_failed) after DEV_AGENT_DISPATCH_MAX_ATTEMPTS tries,
+counted in the caller-owned `attempts` dict (per process, reset on success).
 """
 
 from __future__ import annotations
@@ -13,7 +15,7 @@ from enum import Enum
 from typing import Any
 
 from am_dev_agent.adapters.queue.global_queue import QueueItem
-from am_dev_agent.shared.config import repo_parallel_max
+from am_dev_agent.shared.config import dispatch_max_attempts, repo_parallel_max
 from am_dev_agent.shared.errors import ConflictError, NotFoundError
 from am_dev_agent.shared.logging_setup import get_logger
 
@@ -28,25 +30,34 @@ class _Outcome(Enum):
     RETRY = "retry"  # put back; stop this pass and try again next tick
 
 
-def run_once(queue: Any, leases: Any, store: Any, dispatcher: Any, repo_source: Any) -> int:
+def run_once(
+    queue: Any,
+    leases: Any,
+    store: Any,
+    dispatcher: Any,
+    repo_source: Any,
+    *,
+    attempts: dict[str, int] | None = None,
+) -> int:
     """Launch while the global cap and repo occupancy allow; returns how many launched."""
     cap = repo_parallel_max()
-    mirrored: dict[str, bool] = {}
+    attempts = {} if attempts is None else attempts
+    mirrored: dict[str, bool | None] = {}  # None: the check itself failed
 
     def repo_occupant_ok(repo: str) -> bool:
         if repo not in mirrored:
             mirrored[repo] = _has(repo_source, repo)
-        return mirrored[repo] and len(leases.occupants(repo)) < cap
+        return bool(mirrored[repo]) and len(leases.occupants(repo)) < cap
 
     launched = 0
     while (item := queue.dequeue_ready(repo_occupant_ok=repo_occupant_ok)) is not None:
-        outcome = _launch(item, queue, leases, store, dispatcher)
+        outcome = _launch(item, queue, leases, store, dispatcher, attempts)
         if outcome is _Outcome.LAUNCHED:
             launched += 1
         elif outcome is _Outcome.RETRY:
             break
     # Side effects outside dequeue_ready (it may hold a lock while asking about repos).
-    for repo in sorted(r for r, ok in mirrored.items() if not ok):
+    for repo in sorted(r for r, ok in mirrored.items() if ok is False):
         try:
             dispatcher.launch_mirror(repo)
         except Exception:
@@ -54,15 +65,18 @@ def run_once(queue: Any, leases: Any, store: Any, dispatcher: Any, repo_source: 
     return launched
 
 
-def _has(repo_source: Any, repo: str) -> bool:
+def _has(repo_source: Any, repo: str) -> bool | None:
+    """False only when the source answered "not there"; None when asking failed."""
     try:
         return bool(repo_source.has(repo))
     except Exception:
         log.exception("repo source check failed repo=%s; session stays queued", repo)
-        return False
+        return None
 
 
-def _launch(item: QueueItem, queue: Any, leases: Any, store: Any, dispatcher: Any) -> _Outcome:
+def _launch(
+    item: QueueItem, queue: Any, leases: Any, store: Any, dispatcher: Any, attempts: dict[str, int]
+) -> _Outcome:
     sid = item.session_id
     session = store.get(sid)
     if session is None or session.status != "queued":
@@ -93,10 +107,19 @@ def _launch(item: QueueItem, queue: Any, leases: Any, store: Any, dispatcher: An
     try:
         dispatcher.launch(session)
     except Exception as exc:
-        log.exception("dispatch launch failed session_id=%s; requeued", sid)
         _release(leases, item)
-        _requeue(item, queue, store, note=f"dispatch: launch failed, requeued: {exc}")
+        tries = attempts.get(sid, 0) + 1
+        if tries >= dispatch_max_attempts():
+            log.error("dispatch launch failed session_id=%s attempt=%s; pausing: %s", sid, tries, exc)
+            attempts.pop(sid, None)
+            queue.mark_done(sid)
+            _pause(store, sid, f"dispatch: launch failed {tries} times; paused (resume to retry)")
+        else:
+            log.warning("dispatch launch failed session_id=%s attempt=%s; requeued: %s", sid, tries, exc)
+            attempts[sid] = tries
+            _requeue(item, queue, store, note=f"dispatch: launch failed (attempt {tries}), requeued")
         return _Outcome.RETRY
+    attempts.pop(sid, None)
     log.info("dispatch launched session_id=%s repo=%s", sid, item.repo or "-")
     return _Outcome.LAUNCHED
 
@@ -118,7 +141,7 @@ def _requeue(item: QueueItem, queue: Any, store: Any, *, note: str | None = None
         queue.admit(sid, repo=item.repo, priority=item.priority)
     except Exception:
         log.exception("requeue failed session_id=%s; pausing it", sid)
-        _pause(store, sid)
+        _pause(store, sid, "dispatch: could not requeue; paused (resume to retry)")
         return
     if note:
         try:
@@ -127,13 +150,13 @@ def _requeue(item: QueueItem, queue: Any, store: Any, *, note: str | None = None
             log.warning("could not log requeue note session_id=%s", sid)
 
 
-def _pause(store: Any, sid: str) -> None:
+def _pause(store: Any, sid: str, note: str) -> None:
     try:
         store.patch(
             sid,
             {"status": "paused", "pause_reason": "dispatch_failed"},
             expect_status=_QUEUED,
-            append_logs=["dispatch: could not requeue; paused (resume to retry)"],
+            append_logs=[note],
         )
     except Exception:
         log.exception("could not pause session_id=%s after failed requeue", sid)

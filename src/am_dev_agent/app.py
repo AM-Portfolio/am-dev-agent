@@ -11,6 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from am_dev_agent.adapters.coding import default_registry
 from am_dev_agent.adapters.coding.registry import CodingBackendRegistry
+from am_dev_agent.adapters.dispatch.remote_config import check_remote_config
 from am_dev_agent.adapters.intake.service import WorkIntake
 from am_dev_agent.adapters.merge.manager import MergeManager, StubPrOpener
 from am_dev_agent.features import (
@@ -57,6 +58,7 @@ def create_app(
     merge_mgr: MergeManager | None = None,
     intake: WorkIntake | None = None,
 ) -> FastAPI:
+    check_remote_config()  # remote mode with local-only state must not start at all
     app = FastAPI(title="AM Dev Agent", version="0.2.0", lifespan=_lifespan)
     app.add_middleware(
         CORSMiddleware,

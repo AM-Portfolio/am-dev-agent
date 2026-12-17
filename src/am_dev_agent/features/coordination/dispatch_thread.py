@@ -53,15 +53,23 @@ class DispatchThread:
 def build_dispatch_thread(registry: Any) -> DispatchThread:
     """Wire the loop to the registry's queue, lease and store (remote execution)."""
     from am_dev_agent.adapters.dispatch.factory import build_dispatcher
+    from am_dev_agent.adapters.dispatch.remote_config import check_remote_config
     from am_dev_agent.adapters.repo_source.factory import build_repo_source
     from am_dev_agent.features.coordination.dispatch_loop import run_once
 
+    check_remote_config()
     dispatcher = build_dispatcher(runtime=registry.runtime)
     repo_source = build_repo_source()
+    attempts: dict[str, int] = {}  # failed launches per session, across passes
 
     def tick() -> int:
         return run_once(
-            registry.spawn_queue, registry.lease, registry.store, dispatcher, repo_source
+            registry.spawn_queue,
+            registry.lease,
+            registry.store,
+            dispatcher,
+            repo_source,
+            attempts=attempts,
         )
 
     return DispatchThread(tick)

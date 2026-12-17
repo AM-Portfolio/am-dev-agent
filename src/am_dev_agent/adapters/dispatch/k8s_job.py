@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from am_dev_agent.adapters.coding.base import CodingSession
 
 __all__ = [
+    "JobLaunchError",
     "K8sJobDispatcher",
     "job_name",
     "mirror_job_manifest",
@@ -32,6 +33,16 @@ __all__ = [
 log = get_logger("dispatch.k8s")
 
 CreateJob = Callable[[str, dict[str, Any]], Any]  # (namespace, manifest)
+
+
+class JobLaunchError(RuntimeError):
+    """Job creation failed. Carries only status and reason: an ApiException body can
+    echo the submitted manifest or server details, so it is never logged or chained."""
+
+    def __init__(self, name: str, status: Any, reason: Any) -> None:
+        super().__init__(f"job create failed name={name} status={status} reason={reason}")
+        self.status = status
+        self.reason = reason
 
 
 def _kubernetes_create_job() -> CreateJob:
@@ -69,9 +80,11 @@ class K8sJobDispatcher:
         try:
             self._create_job(meta["namespace"], manifest)
         except Exception as exc:
-            if getattr(exc, "status", None) == 409:
+            status = getattr(exc, "status", None)
+            if status == 409:
                 log.info("job already exists name=%s; treating as launched", meta["name"])
                 return
-            log.error("job create failed name=%s err=%s", meta["name"], exc)
-            raise
+            reason = getattr(exc, "reason", None) or type(exc).__name__
+            log.error("job create failed name=%s status=%s reason=%s", meta["name"], status, reason)
+            raise JobLaunchError(meta["name"], status, reason) from None
         log.info("job created name=%s namespace=%s", meta["name"], meta["namespace"])

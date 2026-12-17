@@ -13,6 +13,7 @@ from am_dev_agent.adapters.coding.base import CodingSession
 from am_dev_agent.adapters.coding.registry import CodingBackendRegistry
 from am_dev_agent.adapters.dispatch.inprocess import InProcessDispatcher
 from am_dev_agent.adapters.dispatch.k8s_job import (
+    JobLaunchError,
     K8sJobDispatcher,
     job_name,
     mirror_job_manifest,
@@ -178,6 +179,14 @@ def test_app_starts_dispatch_thread_only_in_remote_mode(tmp_path, monkeypatch) -
 
     from am_dev_agent.app import create_app
 
+    import am_dev_agent.app as app_module
+    from am_dev_agent.adapters.dispatch import remote_config
+
+    # Shared-state config is checked in test_remote_dispatch_hardening; here the
+    # injected in-memory registry runs, so the fail-fast check is bypassed.
+    monkeypatch.setattr(app_module, "check_remote_config", lambda: None)
+    monkeypatch.setattr(remote_config, "check_remote_config", lambda: None)
+
     def app_for(mode: str):
         monkeypatch.setenv("DEV_AGENT_EXECUTION", mode)
         reg = _registry(tmp_path, FakeRuntime(), MemorySessionStore(), GlobalSpawnQueue(), MemoryRepoLease())
@@ -329,7 +338,9 @@ def test_k8s_job_manifest_has_expected_shape(monkeypatch) -> None:
     for name in _SECRETS:
         assert name not in env
     refs = _secret_refs(m)
-    assert set(refs) == {"DEV_AGENT_PG_URL", "DEV_AGENT_REDIS_PASSWORD", "GIT_TOKEN"}
+    assert set(refs) == {
+        "DEV_AGENT_PG_URL", "DEV_AGENT_REDIS_URL", "DEV_AGENT_REDIS_PASSWORD", "GIT_TOKEN",
+    }
     assert {r["name"] for r in refs.values()} == {"am-dev-agent-worker-env"}
     assert all(r["key"] == name for name, r in refs.items())
 
@@ -395,8 +406,9 @@ def test_k8s_launch_raises_other_api_errors(monkeypatch) -> None:
     def create(namespace: str, body: dict) -> None:
         raise _ApiError(403)
 
-    with pytest.raises(_ApiError):
+    with pytest.raises(JobLaunchError) as info:
         K8sJobDispatcher(create_job=create).launch(_session("code-abc123"))
+    assert info.value.status == 403
 
 
 def test_inprocess_dispatcher_spawns_mirrors_and_runs_ops() -> None:

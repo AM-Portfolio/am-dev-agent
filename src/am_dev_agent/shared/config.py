@@ -303,6 +303,11 @@ def dispatch_interval_sec() -> float:
     return _float_min("DEV_AGENT_DISPATCH_INTERVAL_SEC", 2.0, 0.1)
 
 
+def dispatch_max_attempts() -> int:
+    """Failed launches of one session before it is paused with dispatch_failed."""
+    return _int_min("DEV_AGENT_DISPATCH_MAX_ATTEMPTS", 5, 1)
+
+
 def worker_image() -> str:
     """Image of the Job-launched worker (remote mode); no default, deploy must set it."""
     return env("DEV_AGENT_WORKER_IMAGE")

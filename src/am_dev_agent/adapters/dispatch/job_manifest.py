@@ -1,7 +1,8 @@
 """Pure builders for worker / mirror / op Job manifests (plain dicts, no kubernetes import).
 
 Secrets never appear as literal values: they reach the pod through secretKeyRef on the
-Secret named by DEV_AGENT_WORKER_SECRET. Only non-secret DEV_AGENT_* config is copied.
+Secret named by DEV_AGENT_WORKER_SECRET. Only WORKER_ENV_ALLOWLIST names are copied, and
+only when their value carries no credential.
 """
 
 from __future__ import annotations
@@ -19,6 +20,9 @@ from am_dev_agent.shared.config import (
     worker_secret_name,
     worker_service_account,
 )
+from am_dev_agent.shared.logging_setup import get_logger
+
+log = get_logger("dispatch.manifest")
 
 WORKER_APP = "am-dev-agent-worker"
 MIRROR_APP = "am-dev-agent-mirror"
@@ -27,15 +31,50 @@ TTL_AFTER_FINISHED_SEC = 3600
 # Delivered only via secretKeyRef: (env name, optional?)
 SECRET_KEYS: tuple[tuple[str, bool], ...] = (
     ("DEV_AGENT_PG_URL", False),
+    ("DEV_AGENT_REDIS_URL", True),
     ("DEV_AGENT_REDIS_PASSWORD", True),
     ("GIT_TOKEN", False),
 )
-_SECRET_NAME = re.compile(r"(?i)(SECRET|TOKEN|PASSW|CREDENTIAL|PRIVATE|API_?KEY|_KEY$|AUTH)")
-_SECRET_VALUE = re.compile(r"(://[^/\s@]*:[^/\s@]*@|ghp_|gho_|ghs_|github_pat_|sk-[A-Za-z0-9])")
-# API-only settings the worker must not inherit, or that the manifest sets itself.
-_NOT_COPIED = frozenset({
-    "DEV_AGENT_HOST", "DEV_AGENT_PORT", "DEV_AGENT_CORS_ORIGINS", "DEV_AGENT_WORKSPACE_ROOT",
+# The only config copied as literal values: non-secret settings the worker reads. A new
+# setting is NOT copied until it is added here (secrets go in SECRET_KEYS instead).
+WORKER_ENV_ALLOWLIST: frozenset[str] = frozenset({
+    # state backends and execution
+    "DEV_AGENT_EXECUTION", "DEV_AGENT_SESSION_STORE", "DEV_AGENT_EVENT_LOG",
+    "DEV_AGENT_QUEUE", "DEV_AGENT_LEASE", "DEV_AGENT_LEASE_TTL_SEC",
+    "DEV_AGENT_AUTO_RESUME_MAX", "DEV_AGENT_AUTOSAVE_SEC",
+    "DEV_AGENT_REDIS_HOST", "DEV_AGENT_REDIS_PORT", "DEV_AGENT_REDIS_DB",
+    # caps
+    "DEV_AGENT_GLOBAL_PARALLEL_MAX", "DEV_AGENT_REPO_PARALLEL_MAX", "DEV_AGENT_QUEUE_MAX",
+    "DEV_AGENT_DISK_WATERMARK_MB",
+    # repo source and git
+    "DEV_AGENT_REPO_SOURCE", "DEV_AGENT_MIRROR_ROOT", "DEV_AGENT_MIRROR_MAX_AGE_SEC",
+    "DEV_AGENT_PROD_BRANCHES", "DEV_AGENT_GIT_BASE_URL", "DEV_AGENT_BASE_BRANCH",
+    "DEV_AGENT_WORKTREE_ENABLED",
+    # coding backends
+    "DEV_AGENT_CODING_DRY_RUN", "DEV_AGENT_ENABLED_BACKENDS",
+    "DEV_AGENT_CLAUDE_BIN", "DEV_AGENT_CLAUDE_SKIP_PERMISSIONS", "DEV_AGENT_CLAUDE_STREAM_JSON",
+    "DEV_AGENT_CODEX_BIN", "DEV_AGENT_ANTIGRAVITY_BIN", "DEV_AGENT_ANTIGRAVITY_SKIP_PERMISSIONS",
+    "DEV_AGENT_OPENHANDS_LOCAL", "DEV_AGENT_OPENHANDS_URL",
+    "DEV_AGENT_HERMES_LOCAL", "DEV_AGENT_HERMES_URL",
+    # session policy, context and catalog
+    "DEV_AGENT_AUTONOMY", "DEV_AGENT_ASK_TIMEOUT_SEC", "DEV_AGENT_CONTEXT_SEED",
+    "DEV_AGENT_CACHE_DIR", "DEV_AGENT_CACHE_TTL_SEC", "DEV_AGENT_SKILLS_ROOT",
+    "DEV_AGENT_CHAT_MEMORY_SEED", "DEV_AGENT_CHAT_MEMORY_MAX_TOKENS",
+    "DEV_AGENT_MCP_HUB_ENABLED", "DEV_AGENT_MCP_HUB_SSE",
+    # temporal and logging
+    "DEV_AGENT_TEMPORAL_ENABLED", "DEV_AGENT_TEMPORAL_TARGET", "DEV_AGENT_TEMPORAL_NAMESPACE",
+    "DEV_AGENT_TEMPORAL_TASK_QUEUE", "DEV_AGENT_TEMPORAL_CONNECT_TIMEOUT_SEC",
+    "DEV_AGENT_LOG_LEVEL", "DEV_AGENT_FILE_LOG",
 })
+# Defense in depth on allowlisted values: URL userinfo, credential query keys, known
+# token shapes (GitHub, GitLab, Slack, AWS, JWT, OpenAI/Stripe-style keys).
+_SECRET_VALUE = re.compile(
+    r"://[^/\s?#]*@"
+    r"|(?i:[?&;](?:access_?token|api_?key|apikey|auth|key|password|passwd|pwd|secret"
+    r"|sig|signature|token|x-amz-[a-z-]+)=)"
+    r"|ghp_|gho_|ghs_|ghu_|ghr_|github_pat_|glpat-|xox[abposr]-|AKIA[0-9A-Z]{8}"
+    r"|eyJ[A-Za-z0-9_-]{8,}|sk_live_|rk_live_|sk-[A-Za-z0-9]"
+)
 _MAX_NAME = 63
 
 
@@ -55,19 +94,14 @@ def label_value(value: str) -> str:
 
 
 def worker_env() -> list[dict[str, Any]]:
-    """Non-secret DEV_AGENT_* config from this process, then the secret refs."""
-    secret_names = {name for name, _ in SECRET_KEYS}
+    """Allowlisted, credential-free config from this process, then the secret refs."""
     out: list[dict[str, Any]] = []
-    for name in sorted(os.environ):
-        value = os.environ[name]
-        if (
-            not name.startswith("DEV_AGENT_")
-            or name.startswith("DEV_AGENT_WORKER_")
-            or name in secret_names
-            or name in _NOT_COPIED
-            or _SECRET_NAME.search(name)
-            or _SECRET_VALUE.search(value)
-        ):
+    for name in sorted(WORKER_ENV_ALLOWLIST):
+        value = os.environ.get(name)
+        if value is None:
+            continue
+        if _SECRET_VALUE.search(value):
+            log.warning("worker env %s looks like it holds a credential; not copied", name)
             continue
         out.append({"name": name, "value": value})
     out.append({"name": "DEV_AGENT_WORKSPACE_ROOT", "value": WORKSPACE})
