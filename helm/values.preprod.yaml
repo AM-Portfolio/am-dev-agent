@@ -9,5 +9,6 @@ env:
   DEV_AGENT_MCP_HUB_SSE: "https://am-preprod.asrax.in/hub/sse"
   DEV_AGENT_CODING_DRY_RUN: "1"
   DEV_AGENT_TEMPORAL_ENABLED: "1"
-  # Hub URL follows the dev pattern; not verified from outside (host serves the web app).
+  # Preprod Hub URL: UNVERIFIED. Confirm against the deployed Hub before relying on it
+  # (from outside, /hub/sse returns the web app HTML, not an event stream).
   # No Temporal server exists on preprod yet.
