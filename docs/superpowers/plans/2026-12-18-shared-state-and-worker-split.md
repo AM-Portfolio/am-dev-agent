@@ -21,6 +21,7 @@
 - Repo source: workers never clone from scratch. They borrow objects from a VPS mirror of each repo's production branch through `RepoSourcePort`; the provider behind the port is replaceable by env (`DEV_AGENT_REPO_SOURCE=mirror|clone`). Production branches are `DEV_AGENT_PROD_BRANCHES` (default `main,master`), first one that exists wins.
 - Shared infra is reused, not deployed: Postgres from Vault `apps/data/<env>/infra/postgres` (key `url`) and Redis from `apps/data/<env>/infra/redis` (keys `host`, `port`, `password`; password-only auth). am-dev-agent owns Postgres schema `dev_agent` and Redis DB number `DEV_AGENT_REDIS_DB` (default 5; the gateway uses 3) and key prefix `dev-agent:`; it must not touch other schemas or DBs.
 - Service secrets live at `apps/data/<env>/services/am-dev-agent` (already holds the Temporal keys): `GIT_TOKEN` (GitHub), plus the coding-CLI credentials. Nothing is read from a developer's `~/.asrax` at runtime in a cluster.
+- Phase completion is decided by code, never by what the model says: each stage has a deterministic validator over evidence (git state, files, a check command's exit code, normalized result envelopes). A model's "done" is a claim, not evidence.
 - Session writes from the API and from a worker are field patches guarded by a version number, never whole-record overwrites.
 - Env keys: `DEV_AGENT_PG_URL`, `DEV_AGENT_REDIS_URL`, `DEV_AGENT_EVENT_LOG` (`fs|pg`), `DEV_AGENT_QUEUE` (`memory|redis`), `DEV_AGENT_LEASE` (`memory|redis`), `DEV_AGENT_EXECUTION` (`inprocess|remote`), `DEV_AGENT_LEASE_TTL_SEC` (default 60), `DEV_AGENT_AUTO_RESUME_MAX` (default 3), `DEV_AGENT_REPO_SOURCE`, `DEV_AGENT_MIRROR_ROOT` (default `/mirror`), `DEV_AGENT_MIRROR_MAX_AGE_SEC` (default 900), `DEV_AGENT_AUTOSAVE_SEC` (default 120).
 
@@ -36,6 +37,9 @@
 - **Repo uses `master`, or has neither `main` nor `master`:** the first existing production branch is used; a clear error otherwise (Task 7).
 - **Operator cancels while the worker runs:** the CLI stops within one heartbeat and no further events are appended (Task 10).
 - **Worker pod dies between checkpoints:** at most `DEV_AGENT_AUTOSAVE_SEC` of work is lost, and the resumed worker rebuilds from the pushed branch, not from a local worktree (Task 9, Task 11).
+- **Model says "done" but nothing was committed, or the check command fails:** the stage fails validation and is re-triggered with the specific failures, capped by `max_attempts`, then `blocked` for a human (Task 12).
+- **A required stage is skipped:** only a human can waive it, with a reason, and the waiver is recorded; an optional stage can be bypassed by anyone with a reason (Task 12).
+- **The same completion arrives twice (webhook retry or double exit):** the stage result is recorded once and no second follow-up session is launched (Task 13).
 - **SSE client reconnects with `after=N`:** no duplicates and no gaps across the history to live handoff (Task 3).
 
 ---
@@ -263,7 +267,76 @@
 - [ ] **Step 4: Run** `pytest tests/features/test_reaper.py tests/adapters/test_resume.py -v`. Expected: PASS.
 - [ ] **Step 5: Commit** `feat(reaper): lease-driven recovery with bounded auto-resume`.
 
-### Task 12: Deploy, docs and cleanup
+### Task 12: Work item, stage definitions and code-enforced validators
+
+**Files:**
+- Create: `src/am_dev_agent/adapters/workflow/{__init__,model,stages,validators,engine}.py`, `src/am_dev_agent/adapters/work_store/{__init__,port,memory,pg,factory}.py`, `migrations/002_work_items.sql`
+- Test: `tests/workflow/test_validators.py`, `tests/workflow/test_engine.py`, `tests/contracts/test_work_store.py`
+
+**Interfaces:**
+- Consumes: compare-and-swap on `version` and `ConflictError` (Task 6), the normalized plan and review result envelopes from `adapters/session_policy/output_contract.py`.
+- Produces (pure data and functions, no I/O in `validators.py` or `engine.py`):
+  ```python
+  Stage = Literal["plan", "implement", "test", "review", "pr"]
+  @dataclass(frozen=True) class Failure: code: str; message: str
+  @dataclass(frozen=True) class Evidence:
+      commits_ahead: int; changed_files: tuple[str, ...]; todo_open: tuple[str, ...]
+      plan_result: dict | None; review_result: dict | None
+      check_exit: int | None; check_configured: bool; pr_url: str | None
+  @dataclass(frozen=True) class StageSpec:
+      name: Stage; required: bool; max_attempts: int; validate: Callable[[Evidence], list[Failure]]
+  @dataclass class StageState:
+      status: Literal["pending","running","passed","failed","skipped","blocked"]
+      attempts: int; failures: list[Failure]; session_ids: list[str]
+      skip_reason: str | None; skipped_by: str | None
+  @dataclass class WorkItem:
+      id: str; repo: str; slug: str; branch: str; stages: dict[Stage, StageState]
+      pr_url: str | None; version: int; created_at: float; updated_at: float
+  Action = Launch(stage, failures) | Wait(stage) | Done | Blocked(stage, reason)
+  class WorkflowEngine:
+      def __init__(self, specs: Sequence[StageSpec]): ...
+      def new_item(self, *, repo: str, slug: str, branch: str, optional: frozenset[Stage] = frozenset()) -> WorkItem
+      def record(self, item: WorkItem, stage: Stage, evidence: Evidence, *, session_id: str) -> WorkItem
+      def next_action(self, item: WorkItem) -> Action
+      def skip(self, item: WorkItem, stage: Stage, *, reason: str, by: str) -> WorkItem
+        # by == "human" may waive a required stage; anyone may skip an optional one;
+        # raises BadRequestError otherwise or when reason is blank
+  class WorkItemStorePort(Protocol):
+      def get(self, work_id: str) -> WorkItem | None
+      def get_by_key(self, repo: str, slug: str) -> WorkItem | None
+      def put(self, item: WorkItem) -> WorkItem      # compare-and-swap on version, raises ConflictError when stale
+      def list(self, *, limit: int = 50) -> list[WorkItem]
+  ```
+- Default stages and validators (each returns a list of failures; empty means passed). `plan`: `no_plan_file` when `plan_result` is None, `no_todo` when it lists no task items. `implement`: `no_commits` when `commits_ahead == 0`, `no_changes` when `changed_files` is empty, `todo_open` when `todo_open` is non-empty. `test`: when `check_configured` is False the stage is auto-skipped as optional with reason `no check command configured`; otherwise `check_failed` when `check_exit != 0` (None counts as failed). `review`: `no_review` when `review_result` is None, `blocking_findings` when it lists any blocker. `pr`: `no_pr` when `pr_url` is empty. Required by default: plan, implement, test, review, pr. `max_attempts` default 2.
+- `next_action` takes the first stage in pipeline order whose status is not `passed` or `skipped`: `pending` gives Launch; `running` gives Wait; `failed` with attempts below `max_attempts` gives Launch carrying that stage's failures; `failed` with attempts at the cap, or `blocked`, gives Blocked; nothing left gives Done.
+- `migrations/002_work_items.sql`: `dev_agent.work_items(id text primary key, repo text, slug text, branch text, version integer not null default 0, data jsonb, created_at double precision, updated_at double precision, unique(repo, slug))`.
+
+- [ ] **Step 1: Write failing tests** with fixed `Evidence` values, one per rule. Validators: `test_plan_fails_without_todo`, `test_implement_fails_with_no_commits_even_if_files_listed`, `test_implement_fails_with_open_todo`, `test_test_stage_auto_skips_without_check_command`, `test_test_stage_fails_on_nonzero_or_missing_exit`, `test_review_fails_with_blocking_findings`, `test_pr_fails_without_url`. Engine: `test_next_action_launches_first_unfinished_stage`, `test_failed_stage_relaunches_with_its_failures`, `test_attempts_exhausted_blocks`, `test_all_passed_is_done`, `test_agent_cannot_skip_required_stage`, `test_human_waiver_of_required_stage_is_recorded_with_reason_and_user`, `test_skip_without_reason_raises`, `test_optional_stage_skip_by_anyone`, `test_record_is_idempotent_for_same_session_id` (recording the same `session_id` twice does not double-count attempts). Store contract over memory and pg: `test_put_get_roundtrip`, `test_get_by_key`, `test_stale_put_raises_conflict`, `test_unique_repo_slug`.
+- [ ] **Step 2: Run** `pytest tests/workflow tests/contracts/test_work_store.py -v`. Expected: FAIL (modules missing).
+- [ ] **Step 3: Implement** the model, validators and engine as pure code and the stores behind the port.
+- [ ] **Step 4: Run** the same command with both test env vars set. Expected: PASS; with them unset the pg cases skip.
+- [ ] **Step 5: Commit** `feat(workflow): work item, stages and code-enforced validators`.
+
+### Task 13: Wire the workflow into sessions, the worker and the merge gate
+
+**Files:**
+- Create: `src/am_dev_agent/adapters/workflow/evidence.py` (collect `Evidence` from a worktree), `src/am_dev_agent/features/work/{__init__,api}.py`
+- Modify: `src/am_dev_agent/adapters/coding/registry.py` (`start_session`: get or create the work item for `(repo, slug)` and store `work_id` on the session; on session finish call the engine), `src/am_dev_agent/adapters/coding/base.py` (`work_id: str | None = None` plus serialization), `src/am_dev_agent/worker/run_session.py` (collect evidence at the end of a session, since the worktree lives there), `src/am_dev_agent/adapters/merge/manager.py:175-198` (replace the soft `skip_review_gate` flag by the work item's stage status), `src/am_dev_agent/app.py` (mount the router)
+- Test: `tests/workflow/test_evidence.py`, `tests/features/test_work_api.py`, `tests/features/test_workflow_wiring.py`
+
+**Interfaces:**
+- Consumes: `WorkflowEngine`, `WorkItemStorePort` (Task 12), `DispatcherPort`, `SessionStorePort.patch` (Tasks 6, 8).
+- Produces: `collect_evidence(worktree: Path, *, base_sha: str, slug: str, check_command: str | None) -> Evidence` (runs `git rev-list --count base..HEAD`, `git diff --name-only`, parses open items from `docs/<slug>/TODO.md`, runs the check command with a timeout and records its exit code, reads the normalized plan and review envelopes), and `advance(work_id: str, finished_session_id: str) -> Action`, which records the evidence, asks the engine for `next_action`, and for `Launch` starts a new session for that stage on the same work item (the stage name becomes the session phase; the failures become an addendum to the prompt) when autonomy allows. The plan to implement step still honours the existing `plan: require_approval` gate: the work item waits as `awaiting_approval`.
+- API: `GET /api/v1/dev-agent/work/{id}` (stages, attempts, failures, linked session ids, PR URL); `GET /api/v1/dev-agent/work?repo=&slug=`; `POST /api/v1/dev-agent/work/{id}/retrigger` body `{"stage": "..."}` (resets a failed or blocked stage's attempts and launches it); `POST /api/v1/dev-agent/work/{id}/skip` body `{"stage": "...", "reason": "..."}` (`by` comes from the authenticated user; a non-human caller cannot waive a required stage).
+- Merge gate: enqueue is allowed only when `test` and `review` are `passed` or `skipped`; the old `skip_review_gate` flag is replaced by a recorded human waiver on the work item.
+
+- [ ] **Step 1: Write failing tests:** `test_collect_evidence_counts_commits_and_open_todos` (temp git repo with two commits, one open and one done TODO line), `test_collect_evidence_records_check_exit_code`, `test_check_command_timeout_counts_as_failed`, `test_finished_session_with_no_commits_relaunches_implement` (fake dispatcher receives a Launch for `implement` whose prompt lists `no_commits`), `test_plan_to_implement_waits_for_approval`, `test_duplicate_finish_launches_once` (calling `advance` twice for the same session id records once and launches once), `test_merge_enqueue_blocked_until_test_and_review_pass`, `test_api_skip_required_stage_as_agent_is_forbidden`, `test_api_retrigger_resets_attempts_and_launches`, `test_session_start_reuses_work_item_for_same_repo_and_slug`.
+- [ ] **Step 2: Run** `pytest tests/workflow tests/features -v`. Expected: FAIL.
+- [ ] **Step 3: Implement.** `inprocess` mode keeps working: the same `advance` runs when the CLI exits locally.
+- [ ] **Step 4: Run** `pytest -q` with both test env vars set. Expected: all PASS.
+- [ ] **Step 5: Commit** `feat(workflow): code-enforced phases wired into sessions and merge gate`.
+
+### Task 14: Deploy, docs and cleanup
 
 **Files:**
 - Modify: `helm/values.yaml`, `helm/values.preprod.yaml`, `helm/vault-mappings.yaml` (add secret paths `postgres` -> `apps/data/preprod/infra/postgres` mapping `DEV_AGENT_PG_URL: url`; `redis` -> `apps/data/preprod/infra/redis` mapping host/port/password to `DEV_AGENT_REDIS_HOST/PORT/PASSWORD`; the existing service path gains `GIT_TOKEN` and the CLI credential keys; worker Jobs get the same env through the dispatcher, `DEV_AGENT_EXECUTION=remote`, `DEV_AGENT_SESSION_STORE=pg`, `DEV_AGENT_EVENT_LOG=pg`, `DEV_AGENT_QUEUE=redis`, `DEV_AGENT_LEASE=redis`)
@@ -282,9 +355,9 @@
 
 ## Self-review
 
-- **Spec coverage:** control plane vs worker (T8, T9), Postgres durable state (T1, T2, T6), Redis lease/queue/live fan-out (T3, T4, T5), git remote as durable code (T8), local-first defaults (Global Constraints, each factory), auto-resume (T11), fast repo access from a replaceable VPS mirror (T7), remote-safe cancel and rebase (T10), deploy (T12).
+- **Spec coverage:** control plane vs worker (T8, T9), Postgres durable state (T1, T2, T6), Redis lease/queue/live fan-out (T3, T4, T5), git remote as durable code (T8), local-first defaults (Global Constraints, each factory), auto-resume (T11), fast repo access from a replaceable VPS mirror (T7), remote-safe cancel and rebase (T10), feature-level work item with code-enforced phases (T12, T13), deploy (T14).
 - **Type consistency:** `EventLogPort.append -> int`; `SessionStorePort.claim` and `patch` (T6) are used in T9, T10 and T11; `RepoLeasePort.renew` (T4) is used in T9 and T11; `SpawnQueuePort` (T5) is used in T8; `RepoSourcePort` (T7) is used in T8, T9 and T10; `DispatcherPort.launch`, `launch_mirror` and `launch_op` (T8, T10) are used in `dispatch_loop` and the registry.
-- **Proportion:** twelve tasks; each is one port or one behavior with its own test.
+- **Proportion:** fourteen tasks; each is one port or one behavior with its own test.
 
 ## Decisions (confirmed by the owner, 2026-12-18)
 
