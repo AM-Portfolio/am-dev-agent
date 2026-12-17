@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 
 def env(name: str, default: str = "") -> str:
@@ -230,3 +231,58 @@ def log_dir() -> Path:
     if raw:
         return Path(raw).expanduser().resolve()
     return (repo_root() / "logs").resolve()
+
+
+def _choice(name: str, allowed: tuple[str, ...], default: str) -> str:
+    raw = env(name, default).lower()
+    return raw if raw in allowed else default
+
+
+def _int_min(name: str, default: int, minimum: int) -> int:
+    try:
+        return max(minimum, int(env(name, str(default))))
+    except ValueError:
+        return default
+
+
+def pg_url() -> str:
+    return env("DEV_AGENT_PG_URL")
+
+
+def redis_url() -> str:
+    """DEV_AGENT_REDIS_URL, else built from HOST/PORT/PASSWORD/DB (password-only auth)."""
+    direct = env("DEV_AGENT_REDIS_URL")
+    if direct:
+        return direct
+    host_name = env("DEV_AGENT_REDIS_HOST")
+    if not host_name:
+        return ""
+    port = _int_min("DEV_AGENT_REDIS_PORT", 6379, 1)
+    db = _int_min("DEV_AGENT_REDIS_DB", 5, 0)
+    password = env("DEV_AGENT_REDIS_PASSWORD")
+    auth = f":{quote(password, safe='')}@" if password else ""
+    return f"redis://{auth}{host_name}:{port}/{db}"
+
+
+def event_log_mode() -> str:
+    return _choice("DEV_AGENT_EVENT_LOG", ("fs", "pg"), "fs")
+
+
+def queue_mode() -> str:
+    return _choice("DEV_AGENT_QUEUE", ("memory", "redis"), "memory")
+
+
+def lease_mode() -> str:
+    return _choice("DEV_AGENT_LEASE", ("memory", "redis"), "memory")
+
+
+def execution_mode() -> str:
+    return _choice("DEV_AGENT_EXECUTION", ("inprocess", "remote"), "inprocess")
+
+
+def lease_ttl_sec() -> int:
+    return _int_min("DEV_AGENT_LEASE_TTL_SEC", 60, 5)
+
+
+def auto_resume_max() -> int:
+    return _int_min("DEV_AGENT_AUTO_RESUME_MAX", 3, 0)
