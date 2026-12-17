@@ -27,6 +27,14 @@ class RepoLeasePort(Protocol):
 
     def all_occupants(self) -> list[LeaseRecord]: ...
 
+    def renew(self, repo: str, session_id: str) -> bool:
+        """True when the session still holds a slot and its expiry was extended."""
+        ...
+
+
+def lease_full_error(repo: str, held: int, cap: int) -> BadRequestError:
+    return BadRequestError(f"repo lease full for {repo}: {held}/{cap} sessions")
+
 
 @dataclass
 class MemoryRepoLease:
@@ -44,9 +52,7 @@ class MemoryRepoLease:
             if session_id in bucket:
                 return bucket[session_id]
             if len(bucket) >= cap:
-                raise BadRequestError(
-                    f"repo lease full for {key}: {len(bucket)}/{cap} sessions"
-                )
+                raise lease_full_error(key, len(bucket), cap)
             rec = LeaseRecord(repo=key, session_id=session_id, acquired_at=time.time())
             bucket[session_id] = rec
             return rec
@@ -72,3 +78,8 @@ class MemoryRepoLease:
             for bucket in self._by_repo.values():
                 out.extend(bucket.values())
             return out
+
+    def renew(self, repo: str, session_id: str) -> bool:
+        """No expiry in memory: renewed means the session currently holds a slot."""
+        with self._lock:
+            return session_id in self._by_repo.get((repo or "").strip(), {})

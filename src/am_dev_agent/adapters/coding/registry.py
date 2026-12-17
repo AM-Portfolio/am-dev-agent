@@ -28,7 +28,8 @@ from am_dev_agent.adapters.git_worktree.naming import (
     kind_for,
 )
 from am_dev_agent.adapters.queue.global_queue import GlobalSpawnQueue, get_spawn_queue
-from am_dev_agent.adapters.repo_lease.memory import MemoryRepoLease, RepoLeasePort
+from am_dev_agent.adapters.repo_lease.factory import build_repo_lease
+from am_dev_agent.adapters.repo_lease.memory import RepoLeasePort
 from am_dev_agent.adapters.research_cache.filesystem import (
     FilesystemResearchCache,
     ResearchCache,
@@ -81,7 +82,7 @@ class CodingBackendRegistry:
         spawn_queue: GlobalSpawnQueue | None = None,
     ) -> None:
         self._store = store or build_session_store()
-        self.lease = lease or MemoryRepoLease()
+        self.lease = lease or build_repo_lease()
         self.worktrees = worktrees or GitWorktreeManager()
         self.tracker = tracker or ChangeTracker()
         self.temporal = temporal or build_coordinator()
