@@ -298,6 +298,34 @@ def execution_mode() -> str:
     return _choice("DEV_AGENT_EXECUTION", ("inprocess", "remote"), "inprocess")
 
 
+def dispatch_interval_sec() -> float:
+    """Seconds between dispatch-loop passes in remote execution mode."""
+    return _float_min("DEV_AGENT_DISPATCH_INTERVAL_SEC", 2.0, 0.1)
+
+
+def worker_image() -> str:
+    """Image of the Job-launched worker (remote mode); no default, deploy must set it."""
+    return env("DEV_AGENT_WORKER_IMAGE")
+
+
+def worker_namespace() -> str:
+    return env("DEV_AGENT_WORKER_NAMESPACE", "am-dev-agent") or "am-dev-agent"
+
+
+def worker_service_account() -> str:
+    return env("DEV_AGENT_WORKER_SERVICE_ACCOUNT", "am-dev-agent-worker") or "am-dev-agent-worker"
+
+
+def worker_secret_name() -> str:
+    """Kubernetes Secret the worker reads its credentials from (secretKeyRef only)."""
+    return env("DEV_AGENT_WORKER_SECRET", "am-dev-agent-worker-env") or "am-dev-agent-worker-env"
+
+
+def mirror_pvc() -> str:
+    """PVC holding the repo mirrors, mounted into worker and mirror Jobs; "" = none."""
+    return env("DEV_AGENT_MIRROR_PVC")
+
+
 def lease_ttl_sec() -> int:
     return _int_min("DEV_AGENT_LEASE_TTL_SEC", 60, 5)
 

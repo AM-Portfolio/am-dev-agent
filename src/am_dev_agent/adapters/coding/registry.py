@@ -14,6 +14,7 @@ from am_dev_agent.adapters.coding.codex import CodexAdapter
 from am_dev_agent.adapters.coding.hermes import HermesAdapter
 from am_dev_agent.adapters.coding.openhands import OpenHandsAdapter
 from am_dev_agent.adapters.coding.checkpoint import build_handoff, read_checkpoint
+from am_dev_agent.adapters.coding.remote_session import new_remote_session
 from am_dev_agent.adapters.coding.session_fields import delta, draft
 from am_dev_agent.adapters.coding.runtime import (
     CodingRuntime,
@@ -58,6 +59,7 @@ from am_dev_agent.shared.config import (
     default_autonomy,
     backend_enabled,
     enabled_backends,
+    execution_mode,
     hub_sse_url,
 )
 from am_dev_agent.shared.errors import BadRequestError, ConflictError, NotFoundError
@@ -222,6 +224,17 @@ class CodingBackendRegistry:
                 repo=repo_name, task=task_clean, slug=slug
             )
 
+        if execution_mode() == "remote":
+            session = new_remote_session(
+                session_id=session_id,
+                backend=backend,
+                task=task_clean,
+                requester=requester,
+                repo=repo_name,
+                slug=slug,
+            )
+            return self._queue_remote(session, task_clean, interaction, priority)
+
         # Phase F: admit into global FIFO first (fail closed on disk/queue max).
         # Lease still acquired at start today for worktree isolation; dequeue
         # spawn respects global parallel via spawn_queue.mark_running.
@@ -304,8 +317,44 @@ class CodingBackendRegistry:
                         "worktree collision — sessions must not share a working directory"
                     )
 
+        self._seed_and_start_workflow(session, task_clean, interaction)
+        if (
+            not coding_dry_run()
+            and session.available
+            and session.status in {"queued", "running"}
+            and self.runtime.can_spawn(session.backend)
+        ):
+            self.spawn_queue.mark_running(session.id)
+            log.info(
+                "start_session spawning session_id=%s backend=%s",
+                session.id,
+                session.backend,
+            )
+            self.runtime.spawn(session)
+        elif not coding_dry_run() and session.available and session.status == "queued":
+            session.logs.append(
+                "queued — backend not spawnable locally (use Temporal worker / Phase F)"
+            )
+            log.info(
+                "start_session queued (not spawnable) session_id=%s backend=%s",
+                session.id,
+                session.backend,
+            )
+        else:
+            log.info(
+                "start_session ready session_id=%s status=%s dry_run=%s",
+                session.id,
+                session.status,
+                coding_dry_run(),
+            )
+        session.updated_at = time.time()
+        return self._store.put(session)
+
+    def _seed_and_start_workflow(
+        self, session: CodingSession, task_clean: str, interaction: Any
+    ) -> None:
         seed = self.context_seeder.seed(
-            repo=repo_name,
+            repo=session.repo,
             task=task_clean,
             skill_instruction=interaction.skill_instruction,
             suggested_skills=interaction.suggested_skills,
@@ -344,12 +393,11 @@ class CodingBackendRegistry:
             seed.cache_hits,
             seed.notes,
         )
-
         self.temporal.start_coding_session(
             session.id,
             {
-                "repo": repo_name,
-                "backend": backend,
+                "repo": session.repo,
+                "backend": session.backend,
                 "task": task_clean,
                 "worktreePath": session.worktree_path,
                 "branch": session.branch,
@@ -358,37 +406,36 @@ class CodingBackendRegistry:
                 "phase": interaction.phase,
             },
         )
-        if (
-            not coding_dry_run()
-            and session.available
-            and session.status in {"queued", "running"}
-            and self.runtime.can_spawn(session.backend)
-        ):
-            self.spawn_queue.mark_running(session.id)
-            log.info(
-                "start_session spawning session_id=%s backend=%s",
-                session.id,
-                session.backend,
-            )
-            self.runtime.spawn(session)
-        elif not coding_dry_run() and session.available and session.status == "queued":
-            session.logs.append(
-                "queued — backend not spawnable locally (use Temporal worker / Phase F)"
-            )
-            log.info(
-                "start_session queued (not spawnable) session_id=%s backend=%s",
-                session.id,
-                session.backend,
-            )
-        else:
-            log.info(
-                "start_session ready session_id=%s status=%s dry_run=%s",
-                session.id,
-                session.status,
-                coding_dry_run(),
-            )
+
+    def _queue_remote(
+        self,
+        session: CodingSession,
+        task_clean: str,
+        interaction: Any,
+        priority: int,
+    ) -> CodingSession:
+        """Remote execution: persist `queued`, then admit; a worker Job runs the CLI."""
+        self._seed_and_start_workflow(session, task_clean, interaction)
+        session.logs.append("queued for a remote worker (DEV_AGENT_EXECUTION=remote)")
         session.updated_at = time.time()
-        return self._store.put(session)
+        # Persist before admitting: a dispatcher in another replica must find the row.
+        stored = self._store.put(session)
+        try:
+            self.spawn_queue.admit(
+                session.id, repo=session.repo, priority=max(0, int(priority or 0))
+            )
+        except Exception as exc:
+            self._store.patch(
+                session.id,
+                {"status": "failed", "error": "queue_admit_failed"},
+                append_logs=[f"queue admit failed: {exc}"],
+            )
+            raise
+        log.info(
+            "start_session queued remote session_id=%s repo=%s branch=%s",
+            session.id, session.repo or "-", session.branch,
+        )
+        return stored
 
     def _reject_if_same_work_live(
         self, *, repo: str, task: str, slug: str | None
@@ -683,6 +730,8 @@ class CodingBackendRegistry:
             session.id, prev_backend, target, same_native, len((cp or {}).get("todoOpen") or []),
         )
         session.updated_at = time.time()
+        if execution_mode() == "remote":
+            return self._requeue_remote_resume(session)
         if not coding_dry_run() and self.runtime.can_spawn(target):
             self.spawn_queue.admit(session.id, repo=session.repo, priority=0)
             self.spawn_queue.mark_running(session.id)
@@ -693,12 +742,32 @@ class CodingBackendRegistry:
             )
         return self._store.put(session)
 
+    def _requeue_remote_resume(self, session: CodingSession) -> CodingSession:
+        """Remote resume: back to `queued`; the worker builds its own handoff from the checkpoint."""
+        reason = session.pause_reason
+        session.status = "queued"
+        session.logs.append("queued for a remote worker (resume)")
+        stored = self._store.put(session)
+        try:
+            self.spawn_queue.admit(session.id, repo=session.repo, priority=0)
+        except Exception as exc:
+            self._store.patch(
+                session.id,
+                {"status": "paused", "pause_reason": reason},
+                expect_status=frozenset({"queued"}),
+                append_logs=[f"resume not queued: {exc}"],
+            )
+            raise
+        return stored
+
     def recover_orphans(self) -> list[str]:
         """After a restart, sessions marked running with no live process become paused.
 
-        Dry-run sessions have no process by design and are left alone.
+        Dry-run sessions have no process by design and are left alone. In remote
+        execution the CLI runs in worker pods, never in this process, so a missing local
+        process says nothing; the lease-driven reaper (Task 11) handles lost workers.
         """
-        if coding_dry_run():
+        if coding_dry_run() or execution_mode() == "remote":
             return []
         paused: list[str] = []
         for s in self._store.list(limit=500):

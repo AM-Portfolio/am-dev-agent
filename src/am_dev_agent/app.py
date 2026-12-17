@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -22,6 +24,7 @@ from am_dev_agent.features import (
 )
 from am_dev_agent.shared.config import (
     coding_dry_run,
+    execution_mode,
     host,
     temporal_enabled,
     workspace_root,
@@ -35,13 +38,26 @@ configure_logging("app")
 log = get_logger("app")
 
 
+@asynccontextmanager
+async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
+    """Runs the remote-mode dispatch thread (if any) for the life of the server."""
+    thread = getattr(app.state, "dispatch_thread", None)
+    if thread is not None:
+        thread.start()
+    try:
+        yield
+    finally:
+        if thread is not None:
+            thread.stop()
+
+
 def create_app(
     *,
     coding: CodingBackendRegistry | None = None,
     merge_mgr: MergeManager | None = None,
     intake: WorkIntake | None = None,
 ) -> FastAPI:
-    app = FastAPI(title="AM Dev Agent", version="0.2.0")
+    app = FastAPI(title="AM Dev Agent", version="0.2.0", lifespan=_lifespan)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=os.environ.get(
@@ -76,6 +92,12 @@ def create_app(
     except Exception:  # noqa: BLE001 - never block startup
         pass
     app.state.deps = deps
+    app.state.dispatch_thread = None
+    if execution_mode() == "remote":
+        from am_dev_agent.features.coordination.dispatch_thread import build_dispatch_thread
+
+        dispatch_thread = build_dispatch_thread(registry)
+        app.state.dispatch_thread = dispatch_thread  # started/stopped by _lifespan
     for feature in (
         health,
         backends,
@@ -90,8 +112,9 @@ def create_app(
 
     maybe_mount_mcp(app, deps)
     log.info(
-        "app ready dry_run=%s temporal=%s workspace=%s",
+        "app ready dry_run=%s execution=%s temporal=%s workspace=%s",
         coding_dry_run(),
+        execution_mode(),
         temporal_enabled(),
         workspace_root(),
     )
