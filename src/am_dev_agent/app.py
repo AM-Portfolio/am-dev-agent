@@ -71,6 +71,10 @@ def create_app(
 
     work_intake = intake or WorkIntake(coding=registry)
     deps = AppDeps(coding=registry, merge=merge_mgr, intake=work_intake)
+    try:
+        registry.recover_orphans()  # running sessions with no live process -> paused
+    except Exception:  # noqa: BLE001 - never block startup
+        pass
     app.state.deps = deps
     for feature in (
         health,

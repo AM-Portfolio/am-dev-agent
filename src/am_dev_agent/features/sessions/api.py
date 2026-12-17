@@ -318,3 +318,33 @@ def answer(
         body.use_recommended,
     )
     return {"item": session.to_dict(), "userId": _user.user_id}
+
+
+class ResumeBody(BaseModel):
+    backend: str | None = None  # omit to resume on the same backend
+
+
+@router.post("/api/v1/dev-agent/sessions/{session_id}/resume")
+def resume_session(
+    session_id: str,
+    request: Request,
+    body: ResumeBody | None = None,
+    _user: UserContext = Depends(require_mutate),
+) -> dict[str, Any]:
+    """Continue a paused session (limit hit or worker lost), optionally on another backend."""
+    try:
+        session = service.resume(
+            _deps(request).coding,
+            session_id,
+            backend=(body.backend if body else None),
+        )
+    except NotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)
+        ) from exc
+    except BadRequestError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+    log.info("resume session_id=%s status=%s backend=%s", session_id, session.status, session.backend)
+    return {"item": session.to_dict(), "userId": _user.user_id}

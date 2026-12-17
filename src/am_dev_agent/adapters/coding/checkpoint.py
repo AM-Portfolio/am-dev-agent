@@ -1,0 +1,152 @@
+"""Vendor-neutral checkpoint so a stopped session can resume on any coding CLI.
+
+Source of truth is git (the worktree and a WIP commit), `docs/<slug>/TODO.md`, and the
+event ledger. `resume.json` only adds what git cannot hold: the vendor session id, the
+last event index and why the session stopped.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import time
+from pathlib import Path
+from typing import Any
+
+from am_dev_agent.adapters.coding.base import CodingSession
+from am_dev_agent.adapters.coding.runtime import event_count, session_events_path
+from am_dev_agent.shared.logging_setup import get_logger
+
+log = get_logger("coding.checkpoint")
+
+_TODO_RE = re.compile(r"^\s*[-*]\s+\[(?P<mark>[ xX])\]\s+(?P<text>.+?)\s*$")
+_GIT_ID = ["-c", "user.name=am-dev-agent", "-c", "user.email=am-dev-agent@localhost"]
+
+
+def checkpoint_path(session_id: str) -> Path:
+    return session_events_path(session_id).parent / "resume.json"
+
+
+def parse_todo(worktree: str | None, slug: str | None) -> tuple[list[str], list[str]]:
+    """Return (done, open) items from docs/<slug>/TODO.md; empty when there is none."""
+    if not worktree or not slug:
+        return [], []
+    path = Path(worktree) / "docs" / slug / "TODO.md"
+    if not path.is_file():
+        return [], []
+    done: list[str] = []
+    todo: list[str] = []
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        m = _TODO_RE.match(line)
+        if m:
+            (done if m.group("mark").lower() == "x" else todo).append(m.group("text"))
+    return done, todo
+
+
+def _git(worktree: str, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", *_GIT_ID, *args],
+        cwd=worktree,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+    )
+
+
+def wip_commit(worktree: str | None, message: str) -> str | None:
+    """Commit everything in the worktree locally (never pushed). Returns the sha or None."""
+    if not worktree or not Path(worktree).is_dir():
+        return None
+    try:
+        if not _git(worktree, "status", "--porcelain").stdout.strip():
+            return None
+        _git(worktree, "add", "-A")
+        done = _git(worktree, "commit", "-m", message)
+        if done.returncode != 0:
+            log.warning("wip commit failed worktree=%s err=%s", worktree, done.stderr[-200:])
+            return None
+        return _git(worktree, "rev-parse", "HEAD").stdout.strip() or None
+    except (OSError, subprocess.SubprocessError) as exc:
+        log.warning("wip commit error worktree=%s: %s", worktree, exc)
+        return None
+
+
+def diff_stat(worktree: str | None, base_sha: str | None) -> str:
+    if not worktree or not base_sha or not Path(worktree).is_dir():
+        return ""
+    try:
+        return _git(worktree, "diff", "--stat", f"{base_sha}..HEAD").stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def write_checkpoint(
+    session: CodingSession, *, reason: str, detail: str | None, wip_sha: str | None
+) -> dict[str, Any]:
+    done, todo = parse_todo(session.worktree_path, session.slug)
+    data = {
+        "sessionId": session.id,
+        "reason": reason,
+        "detail": detail,
+        "backend": session.backend,
+        "vendorSessionId": session.vendor_session_id,
+        "phase": session.session_policy.phase,
+        "slug": session.slug,
+        "branch": session.branch,
+        "lastEventIndex": event_count(session.id),
+        "wipCommit": wip_sha,
+        "todoDone": done,
+        "todoOpen": todo,
+        "at": time.time(),
+    }
+    path = checkpoint_path(session.id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    return data
+
+
+def read_checkpoint(session_id: str) -> dict[str, Any] | None:
+    path = checkpoint_path(session_id)
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def build_handoff(session: CodingSession, cp: dict[str, Any] | None) -> str:
+    """Brief that tells the next agent where the previous one stopped."""
+    cp = cp or {}
+    done = cp.get("todoDone") or []
+    todo = cp.get("todoOpen") or []
+    lines = [
+        "## Resume: continue previous work, do not start over",
+        f"The previous run ({cp.get('backend') or 'unknown'}) stopped: "
+        f"{cp.get('reason') or 'unknown'}"
+        + (f" ({cp.get('detail')})" if cp.get("detail") else "")
+        + ".",
+        f"Branch `{session.branch}` in this worktree holds all its work"
+        + (f"; last checkpoint commit {cp['wipCommit'][:10]}." if cp.get("wipCommit") else "."),
+    ]
+    stat = diff_stat(session.worktree_path, session.base_sha)
+    if stat:
+        lines += ["", "Changes so far (git diff --stat):", stat]
+    if done:
+        lines += ["", "Already done, do NOT redo:"] + [f"- {t}" for t in done]
+    if todo:
+        lines += ["", "Still open, continue with the first one:"] + [f"- {t}" for t in todo]
+    else:
+        lines += [
+            "",
+            "No TODO list found: read the worktree and `git log`, then finish the task.",
+        ]
+    tail = [ln for ln in session.logs[-40:] if ln.strip()][-8:]
+    if tail:
+        lines += ["", "Last output of the previous run:"] + [f"> {ln[:200]}" for ln in tail]
+    lines += ["", "Original task:", session.task]
+    return "\n".join(lines)

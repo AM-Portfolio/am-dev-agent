@@ -13,6 +13,7 @@ from typing import Any
 
 from am_dev_agent.adapters.coding.ask_bridge import parse_ask_payload
 from am_dev_agent.adapters.coding.base import CodingSession, which_any
+from am_dev_agent.adapters.coding.limits import detect_limit
 from am_dev_agent.adapters.session_policy import output_contract
 from am_dev_agent.shared.config import cache_dir, file_log_enabled, hub_sse_url
 from am_dev_agent.shared.logging_setup import get_logger
@@ -103,6 +104,16 @@ def parse_stream_json_line(line: str) -> tuple[list[str], list[str]] | None:
     return texts, tools
 
 
+def stream_json_session_id(line: str) -> str | None:
+    """Claude stream-json events carry the CLI session id (used for native --resume)."""
+    try:
+        obj = json.loads(line)
+    except (json.JSONDecodeError, ValueError):
+        return None
+    sid = obj.get("session_id") if isinstance(obj, dict) else None
+    return str(sid) if sid else None
+
+
 @dataclass
 class SpawnHandle:
     session_id: str
@@ -119,6 +130,12 @@ class CodingRuntime:
     _handles: dict[str, SpawnHandle] = field(default_factory=dict)
     _lock: threading.Lock = field(default_factory=threading.Lock)
     on_ask: Any = None  # Callable[[session_id, ask_dict], None]
+    on_exit: Any = None  # Callable[[session], None], called after every spawn exit
+
+    def is_alive(self, session_id: str) -> bool:
+        with self._lock:
+            handle = self._handles.get(session_id)
+        return bool(handle and handle.process and handle.process.poll() is None)
 
     def binary_for(self, backend: str) -> str | None:
         if backend == "claude-code":
@@ -138,7 +155,16 @@ class CodingRuntime:
     def can_spawn(self, backend: str) -> bool:
         return backend in _SPAWNABLE and bool(self.binary_for(backend))
 
-    def spawn(self, session: CodingSession) -> SpawnHandle | None:
+    def spawn(
+        self,
+        session: CodingSession,
+        *,
+        prompt: str | None = None,
+        resume_id: str | None = None,
+    ) -> SpawnHandle | None:
+        """Start the CLI. `prompt` replaces the task (resume brief); `resume_id` is the
+        vendor session id for Claude's native --resume."""
+        task = prompt or session.task
         if session.backend not in _SPAWNABLE:
             log.info(
                 "spawn skipped session_id=%s backend=%s reason=backend_not_spawnable",
@@ -194,7 +220,9 @@ class CodingRuntime:
             ).strip().lower()
             if skip not in {"0", "false", "no", "off"}:
                 cmd.append("--dangerously-skip-permissions")
-            cmd.append(session.task)
+            if resume_id:
+                cmd += ["--resume", resume_id]
+            cmd.append(task)
         elif session.backend == "antigravity":
             if Path(binary).stem.lower() == "agy":
                 # Antigravity's own CLI: -p takes the prompt; headless cannot approve tools.
@@ -204,12 +232,12 @@ class CodingRuntime:
                 ).strip().lower()
                 if skip not in {"0", "false", "no", "off"}:
                     cmd.append("--dangerously-skip-permissions")
-                cmd += ["-p", session.task]
+                cmd += ["-p", task]
             else:
                 # gemini CLI; --skip-trust for headless worktrees
-                cmd = [binary, "-p", session.task, "-o", "text", "--skip-trust"]
+                cmd = [binary, "-p", task, "-o", "text", "--skip-trust"]
         else:
-            cmd = [binary, session.task]
+            cmd = [binary, task]
         started_at = time.time()
         log.info(
             "spawn start session_id=%s backend=%s cwd=%s binary=%s hub=%s "
@@ -305,6 +333,10 @@ class CodingRuntime:
                 for line in proc.stdout:
                     text = line.rstrip("\n")
                     parsed = parse_stream_json_line(text) if stream_json else None
+                    if stream_json:
+                        sid = stream_json_session_id(text)
+                        if sid and sid != session.vendor_session_id:
+                            session.vendor_session_id = sid
                     if parsed is None:
                         _emit(text)
                         continue
@@ -342,12 +374,22 @@ class CodingRuntime:
                 )
                 session.logs.append(f"spawn exited code={code}")
                 session.updated_at = time.time()
-                if session.status == "running":
+                limit_line = (
+                    detect_limit(session.logs) if code != 0 and session.status == "running" else None
+                )
+                if session.status == "running" and limit_line:
+                    _pause(session, reason="limit_hit", detail=limit_line)
+                elif session.status == "running":
                     session.status = "coding_done" if code == 0 else "failed"
                     if code != 0:
                         session.error = f"exit_{code}"
+                if self.on_exit is not None:
+                    try:
+                        self.on_exit(session)
+                    except Exception as exc:  # noqa: BLE001 - never break the pump
+                        log.exception("on_exit error session_id=%s: %s", session.id, exc)
                 had_result = session.result is not None
-                env = output_contract.finalize(session)
+                env = None if session.status == "paused" else output_contract.finalize(session)
                 if env is not None and not had_result:
                     append_event(session.id, {"type": "phase_result", "result": env})
                     log.info(
@@ -373,6 +415,31 @@ class CodingRuntime:
             log.info("spawn terminate session_id=%s", session_id)
             handle.process.terminate()
             append_event(session_id, {"type": "spawn_terminated"})
+
+
+def pause_session(session: CodingSession, *, reason: str, detail: str | None = None) -> None:
+    """Park a session as paused with a checkpoint; lease and worktree stay in place."""
+    _pause(session, reason=reason, detail=detail)
+
+
+def _pause(session: CodingSession, *, reason: str, detail: str | None) -> None:
+    from am_dev_agent.adapters.coding import checkpoint  # local: checkpoint imports runtime
+
+    append_event(session.id, {"type": reason, "detail": detail})
+    sha = checkpoint.wip_commit(
+        session.worktree_path, f"wip: {session.slug or session.id} paused ({reason})"
+    )
+    cp = checkpoint.write_checkpoint(session, reason=reason, detail=detail, wip_sha=sha)
+    session.status = "paused"
+    session.pause_reason = reason
+    session.error = None
+    session.logs.append(f"paused reason={reason} wip={sha or '-'} detail={detail or '-'}")
+    append_event(session.id, {"type": "checkpoint", "wipCommit": sha, "lastEventIndex": cp["lastEventIndex"]})
+    append_event(session.id, {"type": "paused", "reason": reason})
+    log.warning(
+        "session paused session_id=%s reason=%s wip=%s todo_open=%s",
+        session.id, reason, sha, len(cp["todoOpen"]),
+    )
 
 
 _RUNTIME: CodingRuntime | None = None

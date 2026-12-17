@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from pathlib import Path
 from typing import Any
 
 from am_dev_agent.adapters.change_tracker.tracker import ChangeTracker
@@ -12,7 +13,14 @@ from am_dev_agent.adapters.coding.claude_code import ClaudeCodeAdapter
 from am_dev_agent.adapters.coding.codex import CodexAdapter
 from am_dev_agent.adapters.coding.hermes import HermesAdapter
 from am_dev_agent.adapters.coding.openhands import OpenHandsAdapter
-from am_dev_agent.adapters.coding.runtime import CodingRuntime, get_runtime, read_events
+from am_dev_agent.adapters.coding.checkpoint import build_handoff, read_checkpoint
+from am_dev_agent.adapters.coding.runtime import (
+    CodingRuntime,
+    append_event,
+    get_runtime,
+    pause_session,
+    read_events,
+)
 from am_dev_agent.adapters.git_worktree.manager import GitWorktreeManager
 from am_dev_agent.adapters.git_worktree.naming import (
     branch_for,
@@ -55,7 +63,7 @@ from am_dev_agent.shared.logging_setup import get_logger
 log = get_logger("coding.registry")
 
 # Sessions that still own a working directory; finished ones hand the worktree on.
-_LIVE_STATUSES = frozenset({"queued", "running", "waiting_for_user"})
+_LIVE_STATUSES = frozenset({"queued", "running", "waiting_for_user", "paused"})
 
 
 class CodingBackendRegistry:
@@ -84,6 +92,7 @@ class CodingBackendRegistry:
         self.runtime = runtime or get_runtime()
         self.spawn_queue = spawn_queue or get_spawn_queue()
         self.runtime.on_ask = self._on_cli_ask
+        self.runtime.on_exit = self._on_cli_exit
         self._adapters: dict[str, CodingBackendAdapter] = {}
         for adapter in adapters or [
             ClaudeCodeAdapter(),
@@ -93,6 +102,11 @@ class CodingBackendRegistry:
             HermesAdapter(),
         ]:
             self._adapters[adapter.backend_id] = adapter
+
+    def _on_cli_exit(self, session: CodingSession) -> None:
+        """Every CLI exit frees its global spawn slot and persists the final state."""
+        self.spawn_queue.mark_done(session.id)
+        self._store.put(session)
 
     def _on_cli_ask(self, session_id: str, ask: dict[str, Any]) -> None:
         self.submit_ask(
@@ -393,7 +407,7 @@ class CodingBackendRegistry:
                 raise BadRequestError(
                     f"same work already in progress: session {other.id} "
                     f"({other.status}) owns branch {branch} in {repo}; "
-                    "attach to it or finish/cancel it first"
+                    "attach to it, resume it if paused, or finish/cancel it first"
                 )
 
     def worktree_shared_with_live(self, session: CodingSession) -> bool:
@@ -582,6 +596,95 @@ class CodingBackendRegistry:
 
     def list_sessions(self, *, limit: int = 50) -> list[CodingSession]:
         return self._store.list(limit=limit)
+
+    def resume_session(
+        self, session_id: str, *, backend: str | None = None
+    ) -> CodingSession:
+        """Continue a paused session in its own worktree, on the same or another backend.
+
+        Same session id, so the event stream stays one stream. Claude resumes natively
+        from the stored vendor id; every other case gets a handoff brief built from the
+        checkpoint (done items, diff stat, open TODO, last output).
+        """
+        session = self._store.get(session_id)
+        if session is None:
+            raise NotFoundError("not found")
+        if session.status != "paused":
+            raise BadRequestError(f"only a paused session can resume (status={session.status})")
+        target = (backend or session.backend).strip()
+        if self._adapters.get(target) is None:
+            raise NotFoundError(f"unknown backend: {target}")
+        if not backend_enabled(target):
+            raise BadRequestError(f"backend {target} is not enabled in this deployment")
+        if session.worktree_path and not Path(session.worktree_path).is_dir():
+            raise BadRequestError("worktree is gone; start a new session on the same branch")
+
+        cp = read_checkpoint(session.id)
+        prev_backend = session.backend
+        same_native = (
+            target == "claude-code"
+            and prev_backend == "claude-code"
+            and bool(session.vendor_session_id)
+        )
+        brief = build_handoff(session, cp)
+        prompt = (
+            "Continue where you stopped. Do not redo finished work.\n\n" + brief
+            if not same_native
+            else "Continue where you stopped. Do not redo finished work."
+        )
+        session.backend = target
+        session.status = "running"
+        session.pause_reason = None
+        session.error = None
+        session.resume_count += 1
+        session.logs.append(
+            f"resumed backend={target} from={prev_backend} native={same_native} "
+            f"count={session.resume_count}"
+        )
+        append_event(
+            session.id,
+            {
+                "type": "resumed",
+                "backend": target,
+                "fromBackend": prev_backend,
+                "native": same_native,
+                "resumeCount": session.resume_count,
+            },
+        )
+        if target != prev_backend:
+            append_event(session.id, {"type": "handoff", "toBackend": target, "fromBackend": prev_backend})
+        log.info(
+            "resume_session session_id=%s from=%s to=%s native=%s open_todo=%s",
+            session.id, prev_backend, target, same_native, len((cp or {}).get("todoOpen") or []),
+        )
+        session.updated_at = time.time()
+        if not coding_dry_run() and self.runtime.can_spawn(target):
+            self.spawn_queue.admit(session.id, repo=session.repo, priority=0)
+            self.spawn_queue.mark_running(session.id)
+            self.runtime.spawn(
+                session,
+                prompt=prompt,
+                resume_id=session.vendor_session_id if same_native else None,
+            )
+        return self._store.put(session)
+
+    def recover_orphans(self) -> list[str]:
+        """After a restart, sessions marked running with no live process become paused.
+
+        Dry-run sessions have no process by design and are left alone.
+        """
+        if coding_dry_run():
+            return []
+        paused: list[str] = []
+        for s in self._store.list(limit=500):
+            if s.status == "running" and not self.runtime.is_alive(s.id):
+                pause_session(s, reason="worker_lost", detail="no live process after restart")
+                self._store.put(s)
+                self.spawn_queue.mark_done(s.id)
+                paused.append(s.id)
+        if paused:
+            log.warning("recover_orphans paused=%s", paused)
+        return paused
 
     def cancel_session(self, session_id: str) -> CodingSession | None:
         session = self._store.get(session_id)

@@ -103,6 +103,9 @@ def session_from_dict(data: dict[str, Any]) -> CodingSession:
         last_answer=data.get("last_answer"),
         slug=data.get("slug"),
         result=data.get("result"),
+        vendor_session_id=data.get("vendor_session_id"),
+        pause_reason=data.get("pause_reason"),
+        resume_count=int(data.get("resume_count") or 0),
     )
 
 
@@ -129,6 +132,9 @@ def session_to_dict(session: CodingSession) -> dict[str, Any]:
         "branch": session.branch,
         "slug": session.slug,
         "result": session.result,
+        "vendor_session_id": session.vendor_session_id,
+        "pause_reason": session.pause_reason,
+        "resume_count": session.resume_count,
         "base_sha": session.base_sha,
         "changed_files": list(session.changed_files),
         "touched_symbols": list(session.touched_symbols),

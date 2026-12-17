@@ -48,6 +48,9 @@ class CodingSession:
     last_answer: str | None = None
     slug: str | None = None
     result: dict[str, Any] | None = None
+    vendor_session_id: str | None = None  # CLI's own session id (native resume)
+    pause_reason: str | None = None  # limit_hit | worker_lost while status == paused
+    resume_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -71,6 +74,9 @@ class CodingSession:
             "branch": self.branch,
             "slug": self.slug,
             "result": self.result,
+            "pauseReason": self.pause_reason,
+            "resumeCount": self.resume_count,
+            "vendorSessionId": self.vendor_session_id,
             "baseSha": self.base_sha,
             "changedFiles": list(self.changed_files),
             "touchedSymbols": list(self.touched_symbols),
