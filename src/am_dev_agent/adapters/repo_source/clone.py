@@ -20,6 +20,7 @@ from am_dev_agent.adapters.repo_source.port import (
     check_dest,
     checkout_prepared,
     choose_prod_branch,
+    clear_dir,
     ls_remote_heads,
     remove_tree,
 )
@@ -89,6 +90,8 @@ class CloneRepoSource:
         except Exception:
             if created:
                 remove_tree(dest)
+            else:
+                clear_dir(dest)
             raise
         log.info(
             "clone prepare repo=%s dest=%s branch=%s base=%s base_sha=%s took_ms=%d",

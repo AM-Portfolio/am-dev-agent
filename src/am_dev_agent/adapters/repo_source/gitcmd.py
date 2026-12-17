@@ -107,7 +107,7 @@ class GitRunner:
             text=True,
             check=False,
         )
-        shown = " ".join(args[:4])
+        shown = _redact(" ".join(args[:4]), token)
         if proc.returncode != 0:
             err = _redact((proc.stderr or proc.stdout or "").strip(), token)
             if check:

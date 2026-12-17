@@ -12,6 +12,7 @@ from am_dev_agent.adapters.git_worktree.naming import (
     kind_for,
     worktree_dir_for,
 )
+from am_dev_agent.adapters.repo_source.gitcmd import check_repo_name
 from am_dev_agent.shared.config import (
     default_base_branch,
     worktree_enabled,
@@ -108,6 +109,9 @@ class GitWorktreeManager:
         `repo_root`/`base_branch` take a checkout prepared by a repo source
         (PreparedRepo.repo_root / .base_branch) instead of the local clone under root.
         """
+        # repo becomes a path segment of the worktree dir: validate it on every path
+        # (resolve_repo_root is skipped when a prepared repo_root is passed).
+        repo = check_repo_name(repo)
         kind = kind_for(task)
         work_slug = derive_slug(task, slug, kind=kind)
         branch = branch_for(kind, work_slug)

@@ -127,8 +127,92 @@ def test_prepare_resume_branch_checks_out_pushed_branch(source_factory, remotes,
     prepared = src.prepare("demo", dest=tmp_path / "dest", branch="feature/login")
     assert prepared.base_branch == "main"
     assert prepared.base_sha == main_sha
-    assert _git(prepared.repo_root, "branch", "--show-current") == "feature/login"
-    assert _git(prepared.repo_root, "rev-parse", "HEAD") == feat_sha
+    # repo_root stays on the production branch; the pushed branch is a local ref
+    # (not checked out) so GitWorktreeManager can attach a worktree to it.
+    assert _git(prepared.repo_root, "branch", "--show-current") == "main"
+    assert _git(prepared.repo_root, "rev-parse", "HEAD") == main_sha
+    assert _git(prepared.repo_root, "rev-parse", "refs/heads/feature/login") == feat_sha
+    assert (
+        _git(prepared.repo_root, "rev-parse", "--abbrev-ref", "feature/login@{upstream}")
+        == "origin/feature/login"
+    )
+
+
+def test_resume_then_worktree_manager_attaches_pushed_branch(source_factory, remotes, tmp_path):
+    from am_dev_agent.adapters.git_worktree.manager import GitWorktreeManager
+
+    up = Upstream(remotes, "demo")
+    up.commit("agent work 1", branch="feature/add-login")
+    feat_sha = up.commit("agent work 2", branch="feature/add-login")
+    src = source_factory()
+    src.refresh("demo")
+    prepared = src.prepare("demo", dest=tmp_path / "prepared" / "demo", branch="feature/add-login")
+    mgr = GitWorktreeManager(root=tmp_path / "ws", enabled=True, base_branch="develop")
+    info = mgr.create(
+        repo="demo",
+        session_id="code-2",
+        task="add login",
+        repo_root=prepared.repo_root,
+        base_branch=prepared.base_branch,
+    )
+    assert info.branch == "feature/add-login"
+    wt = Path(info.worktree_path)
+    assert _git(wt, "branch", "--show-current") == "feature/add-login"
+    assert _git(wt, "rev-parse", "HEAD") == feat_sha
+    assert (wt / "agent work 2.txt").is_file()
+    assert info.base_sha == prepared.base_sha
+
+
+@pytest.mark.parametrize("bad", ["../x", "a/b", "..", "-x", "C:\\abs", "/abs"])
+def test_worktree_manager_validates_repo_with_prepared_root(remotes, tmp_path, bad):
+    from am_dev_agent.adapters.git_worktree.manager import GitWorktreeManager
+
+    Upstream(remotes, "demo")
+    src = CloneRepoSource(base_url=remotes.as_uri(), prod_branches=["main"])
+    prepared = src.prepare("demo", dest=tmp_path / "prepared" / "demo")
+    mgr = GitWorktreeManager(root=tmp_path / "ws", enabled=True, base_branch="develop")
+    with pytest.raises(BadRequestError):
+        mgr.create(
+            repo=bad,
+            session_id="code-3",
+            task="add login",
+            repo_root=prepared.repo_root,
+            base_branch=prepared.base_branch,
+        )
+    assert not (tmp_path / "x").exists()
+    assert not any((tmp_path / "ws").glob("**/wt-*"))
+
+
+def test_mirror_validates_branch_before_network(remotes, tmp_path, monkeypatch):
+    Upstream(remotes, "demo")
+    src = MirrorRepoSource(
+        root=tmp_path / "mirrors", base_url=remotes.as_uri(), prod_branches=["main"], max_age_sec=300
+    )
+    src.refresh("demo")
+    calls: list[list[str]] = []
+    real = src.git.run
+
+    def spy(args, **kw):
+        calls.append(list(args))
+        return real(args, **kw)
+
+    monkeypatch.setattr(src.git, "run", spy)
+    with pytest.raises(BadRequestError, match="invalid branch"):
+        src.prepare("demo", dest=tmp_path / "dest", branch="--upload-pack=evil")
+    assert not any(c and c[0] == "clone" for c in calls)
+
+
+def test_failed_prepare_leaves_preexisting_empty_dest_empty(source_factory, remotes, tmp_path):
+    Upstream(remotes, "demo")
+    src = source_factory()
+    src.refresh("demo")
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    with pytest.raises(BadRequestError):
+        src.prepare("demo", dest=dest, branch="feature/missing")
+    assert dest.is_dir() and not any(dest.iterdir())
+    prepared = src.prepare("demo", dest=dest)
+    assert prepared.base_branch == "main"
 
 
 def test_refresh_picks_up_new_commit(source_factory, remotes, tmp_path):
@@ -210,6 +294,217 @@ def test_askpass_helper_answers_git_with_token(tmp_path, monkeypatch):
         runner.close()
 
 
+def test_redact_removes_token_from_text():
+    from am_dev_agent.adapters.repo_source.gitcmd import _redact
+
+    assert _redact(f"fatal: bad ref {TOKEN} here {TOKEN}", TOKEN) == "fatal: bad ref *** here ***"
+    assert _redact("nothing secret", "") == "nothing secret"
+
+
+def test_failing_git_command_does_not_leak_token(tmp_path, monkeypatch, caplog):
+    from am_dev_agent.adapters.repo_source.gitcmd import GitRunner
+
+    monkeypatch.setenv("GIT_TOKEN", TOKEN)
+    caplog.set_level(logging.DEBUG)
+    repo = tmp_path / "r"
+    _git(tmp_path, "init", "-q", str(repo))
+    runner = GitRunner()
+    try:
+        # git echoes the unknown revision (the token) back on stderr
+        with pytest.raises(BadRequestError) as err:
+            runner.run(["rev-parse", "--verify", f"{TOKEN}^{{commit}}"], cwd=repo, network=True)
+    finally:
+        runner.close()
+    assert TOKEN not in str(err.value)
+    assert TOKEN not in caplog.text
+    assert "***" in str(err.value) or "***" in caplog.text
+
+
+def _spy_refresh(monkeypatch) -> list[int]:
+    calls: list[int] = []
+    real = MirrorRepoSource._refresh_locked
+
+    def counting(self, repo):
+        calls.append(1)
+        return real(self, repo)
+
+    monkeypatch.setattr(MirrorRepoSource, "_refresh_locked", counting)
+    return calls
+
+
+def _mirror(tmp_path: Path, remotes: Path) -> MirrorRepoSource:
+    return MirrorRepoSource(
+        root=tmp_path / "mirrors", base_url=remotes.as_uri(), prod_branches=["main"], max_age_sec=300
+    )
+
+
+def _make_stale(tmp_path: Path, repo: str) -> None:
+    (tmp_path / "mirrors" / f"{repo}.git" / "dev-agent-refreshed").write_text("0\n", encoding="utf-8")
+
+
+def _threads(n: int, fn) -> list[BaseException]:
+    import threading
+
+    errors: list[BaseException] = []
+    barrier = threading.Barrier(n)
+
+    def run(i: int) -> None:
+        try:
+            barrier.wait()
+            fn(i)
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    ts = [threading.Thread(target=run, args=(i,)) for i in range(n)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    return errors
+
+
+@pytest.mark.parametrize("state", ["missing", "stale"])
+def test_concurrent_prepare_threads_refresh_once(remotes, tmp_path, monkeypatch, state):
+    up = Upstream(remotes, "demo")
+    if state == "stale":
+        _mirror(tmp_path, remotes).refresh("demo")
+        _make_stale(tmp_path, "demo")
+    head = up.commit("newer")
+    calls = _spy_refresh(monkeypatch)
+    results: dict[int, str] = {}
+
+    def work(i: int) -> None:
+        # separate instances, like separate workers in one process
+        results[i] = _mirror(tmp_path, remotes).prepare("demo", dest=tmp_path / f"d{i}").base_sha
+
+    errors = _threads(8, work)
+    assert errors == []
+    assert len(calls) == 1
+    assert set(results.values()) == {head}
+
+
+def test_concurrent_refresh_threads_all_succeed(remotes, tmp_path):
+    up = Upstream(remotes, "demo")
+    head = up.commit("x")
+    out: list[str] = []
+    errors = _threads(8, lambda i: out.append(_mirror(tmp_path, remotes).refresh("demo")))
+    assert errors == []
+    assert out == [head] * 8
+
+
+_CHILD = r"""
+import sys
+from pathlib import Path
+from am_dev_agent.adapters.repo_source.mirror import MirrorRepoSource
+root, base, dest, count, mode = sys.argv[1:6]
+real = MirrorRepoSource._refresh_locked
+def counting(self, repo):
+    with open(count, "a", encoding="utf-8") as fh:
+        fh.write("1\n")
+    return real(self, repo)
+MirrorRepoSource._refresh_locked = counting
+src = MirrorRepoSource(root=Path(root), base_url=base, prod_branches=["main"], max_age_sec=300)
+if mode == "prepare":
+    print(src.prepare("demo", dest=Path(dest)).base_sha)
+else:
+    print(src.refresh("demo"))
+"""
+
+
+@pytest.mark.parametrize("state", ["missing", "stale"])
+@pytest.mark.parametrize("mode", ["prepare", "refresh"])
+def test_concurrent_processes(remotes, tmp_path, state, mode):
+    import sys
+
+    up = Upstream(remotes, "demo")
+    if state == "stale":
+        _mirror(tmp_path, remotes).refresh("demo")
+        _make_stale(tmp_path, "demo")
+    head = up.commit("newer")
+    count = tmp_path / "count.txt"
+    env = dict(os.environ)
+    src_dir = str(Path(__file__).resolve().parents[2] / "src")
+    env["PYTHONPATH"] = src_dir + os.pathsep + env.get("PYTHONPATH", "")
+    procs = [
+        subprocess.Popen(
+            [sys.executable, "-c", _CHILD, str(tmp_path / "mirrors"), remotes.as_uri(),
+             str(tmp_path / f"p{i}"), str(count), mode],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        for i in range(4)
+    ]
+    outs = [p.communicate(timeout=180) for p in procs]
+    for p, (out, err) in zip(procs, outs):
+        assert p.returncode == 0, err
+        assert out.strip() == head
+    refreshes = len(count.read_text(encoding="utf-8").splitlines())
+    if mode == "prepare":
+        assert refreshes == 1
+    else:
+        assert refreshes == 4
+
+
+def test_prepare_uses_stale_mirror_when_refresh_fails(remotes, tmp_path, monkeypatch, caplog):
+    up = Upstream(remotes, "demo")
+    _mirror(tmp_path, remotes).refresh("demo")
+    _make_stale(tmp_path, "demo")
+    head = up.commit("newer")
+
+    def boom(self, repo):
+        raise BadRequestError("refresh exploded")
+
+    monkeypatch.setattr(MirrorRepoSource, "_refresh_locked", boom)
+    caplog.set_level(logging.WARNING)
+    prepared = _mirror(tmp_path, remotes).prepare("demo", dest=tmp_path / "dest")
+    assert prepared.base_sha == head  # the clone fetched the delta from origin
+    assert "stale mirror" in caplog.text
+
+
+def test_prepare_fails_when_mirror_missing_and_refresh_fails(remotes, tmp_path, monkeypatch):
+    Upstream(remotes, "demo")
+
+    def boom(self, repo):
+        raise BadRequestError("refresh exploded")
+
+    monkeypatch.setattr(MirrorRepoSource, "_refresh_locked", boom)
+    with pytest.raises(BadRequestError, match="refresh exploded"):
+        _mirror(tmp_path, remotes).prepare("demo", dest=tmp_path / "dest")
+
+
+def test_prepare_uses_stale_mirror_when_lock_is_held(remotes, tmp_path, caplog):
+    from am_dev_agent.adapters.repo_source.mirror import mirror_lock
+
+    up = Upstream(remotes, "demo")
+    _mirror(tmp_path, remotes).refresh("demo")
+    _make_stale(tmp_path, "demo")
+    head = up.commit("newer")
+    src = MirrorRepoSource(
+        root=tmp_path / "mirrors", base_url=remotes.as_uri(), prod_branches=["main"],
+        max_age_sec=300, lock_wait_sec=0.3,
+    )
+    caplog.set_level(logging.WARNING)
+    import threading
+
+    held = threading.Event()
+    release = threading.Event()
+
+    def holder() -> None:
+        with mirror_lock(tmp_path / "mirrors" / "demo.git", timeout=5):
+            held.set()
+            release.wait(10)
+
+    t = threading.Thread(target=holder)
+    t.start()
+    try:
+        assert held.wait(5)
+        prepared = src.prepare("demo", dest=tmp_path / "dest")
+    finally:
+        release.set()
+        t.join()
+    assert prepared.base_sha == head
+    assert "stale mirror" in caplog.text
+
+
 def test_prepared_checkout_survives_upstream_force_push_and_refresh(source_factory, remotes, tmp_path):
     up = Upstream(remotes, "demo")
     up.commit("a")
@@ -256,6 +551,37 @@ def test_refresher_cli_all_continues_past_failures(remotes, tmp_path, monkeypatc
     assert main(["--all"]) == 1
     assert (tmp_path / "mirrors" / "good.git").is_dir()
     assert main(["--repo", "good"]) == 0
+
+
+def test_refresher_cli_missing_at_file_exits_nonzero(tmp_path, monkeypatch, remotes, caplog):
+    from am_dev_agent.mirror.__main__ import main
+
+    monkeypatch.setenv("DEV_AGENT_MIRROR_ROOT", str(tmp_path / "mirrors"))
+    monkeypatch.setenv("DEV_AGENT_GIT_BASE_URL", remotes.as_uri())
+    monkeypatch.setenv("DEV_AGENT_MIRROR_REPOS", f"@{tmp_path / 'nope.txt'}")
+    caplog.set_level(logging.ERROR)
+    assert main(["--all"]) == 1
+    assert "nope.txt" in caplog.text
+
+
+def test_refresher_cli_interval_loop_survives_bad_targets(tmp_path, monkeypatch, remotes):
+    from am_dev_agent.mirror.__main__ import main
+
+    Upstream(remotes, "good")
+    listfile = tmp_path / "repos.txt"
+    monkeypatch.setenv("DEV_AGENT_MIRROR_ROOT", str(tmp_path / "mirrors"))
+    monkeypatch.setenv("DEV_AGENT_GIT_BASE_URL", remotes.as_uri())
+    monkeypatch.setenv("DEV_AGENT_MIRROR_REPOS", f"@{listfile}")
+    sleeps: list[float] = []
+
+    def fake_sleep(sec: float) -> None:
+        sleeps.append(sec)
+        listfile.write_text("good  # the only repo\n", encoding="utf-8")  # appears after pass 1
+
+    rc = main(["--all", "--interval", "5"], max_passes=2, sleep=fake_sleep)
+    assert sleeps == [5.0]
+    assert rc == 0  # last pass succeeded
+    assert (tmp_path / "mirrors" / "good.git" / "dev-agent-refreshed").is_file()
 
 
 def test_worktree_manager_accepts_prepared_repo_root(remotes, tmp_path):

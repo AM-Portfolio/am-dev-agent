@@ -13,6 +13,7 @@ import argparse
 import logging
 import sys
 import time
+from collections.abc import Callable
 
 from am_dev_agent.adapters.repo_source.mirror import MirrorRepoSource
 from am_dev_agent.shared.config import mirror_repos
@@ -40,7 +41,13 @@ def run_once(source: MirrorRepoSource, repos: list[str]) -> bool:
     return ok
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(
+    argv: list[str] | None = None,
+    *,
+    max_passes: int | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+) -> int:
+    """Exit code reflects the last pass. max_passes/sleep exist for tests."""
     parser = argparse.ArgumentParser(prog="python -m am_dev_agent.mirror")
     parser.add_argument("--repo", action="append", help="catalog repo name (repeatable)")
     parser.add_argument("--all", action="store_true", help="all configured and existing mirrors")
@@ -50,13 +57,20 @@ def main(argv: list[str] | None = None) -> int:
         parser.print_usage(sys.stderr)
         return 2
     source = MirrorRepoSource()
+    passes = 0
     try:
         while True:
-            repos = _targets(source, args)
-            ok = run_once(source, repos)
-            if args.interval <= 0:
+            passes += 1
+            try:
+                repos = _targets(source, args)
+            except Exception as exc:  # e.g. a missing @file; the loop must survive
+                log.error("mirror target list failed err=%s", exc)
+                ok = False
+            else:
+                ok = run_once(source, repos)
+            if args.interval <= 0 or (max_passes is not None and passes >= max_passes):
                 return 0 if ok else 1
-            time.sleep(args.interval)
+            sleep(args.interval)
     finally:
         source.git.close()
 

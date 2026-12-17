@@ -19,6 +19,13 @@ from am_dev_agent.shared.errors import BadRequestError
 
 @dataclass(frozen=True)
 class PreparedRepo:
+    """A checkout ready for GitWorktreeManager.create(repo_root=..., base_branch=...).
+
+    repo_root is always on the production branch (base_branch at base_sha), also on
+    resume: the pushed branch is then a local branch tracking origin/<branch> that is
+    NOT checked out, so the manager can attach the session worktree to it.
+    """
+
     repo_root: Path
     base_branch: str  # production branch actually used, e.g. "main" or "master"
     base_sha: str
@@ -67,18 +74,28 @@ def check_dest(dest: Path) -> Path:
 def checkout_prepared(
     git: GitRunner, dest: Path, *, prod: str, branch: str | None
 ) -> PreparedRepo:
-    """Check out `branch` (resume) or the production branch from origin's refs in dest."""
+    """Check out the production branch; on resume also create local `branch` (not checked out)."""
     base_sha = git.run(["rev-parse", f"refs/remotes/origin/{prod}"], cwd=dest)
-    target = check_branch_name(branch) if branch else prod
-    has_ref = git.run(
-        ["rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{target}"],
+    resume = check_branch_name(branch) if branch else None
+    if resume and not git.run(
+        ["rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{resume}"],
         cwd=dest,
         check=False,
-    )
-    if not has_ref:
-        raise BadRequestError(f"branch {target} is not on the remote")
-    git.run(["checkout", "-q", "-B", target, "--track", f"origin/{target}"], cwd=dest)
+    ):
+        raise BadRequestError(f"branch {resume} is not on the remote")
+    git.run(["checkout", "-q", "-B", prod, "--track", f"origin/{prod}"], cwd=dest)
+    if resume and resume != prod:
+        git.run(["branch", "-q", "-f", "--track", resume, f"origin/{resume}"], cwd=dest)
     return PreparedRepo(repo_root=dest.resolve(), base_branch=prod, base_sha=base_sha)
+
+
+def clear_dir(path: Path) -> None:
+    """Empty a directory that existed (empty) before a failed prepare, keeping it."""
+    for child in Path(path).iterdir() if Path(path).is_dir() else []:
+        if child.is_dir() and not child.is_symlink():
+            remove_tree(child)
+        else:
+            child.unlink()
 
 
 def remove_tree(path: Path) -> None:
