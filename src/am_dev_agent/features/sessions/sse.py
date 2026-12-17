@@ -32,7 +32,13 @@ async def sse_frames(
     wakes the next wait immediately. Stops after idle_sec without events or on disconnect.
     """
     loop = asyncio.get_running_loop()
-    sub = await loop.run_in_executor(SSE_EXECUTOR, live.subscribe, session_id)
+    pending = loop.run_in_executor(SSE_EXECUTOR, live.subscribe, session_id)
+    try:
+        sub = await pending
+    except asyncio.CancelledError:
+        # Cancelled mid-subscribe: close the subscription once it exists.
+        pending.add_done_callback(lambda f: f.exception() is None and f.result().close())
+        raise
     slice_sec = min(live.max_wait, MAX_SLICE_SEC)
     cursor = after
     last_event = last_sent = time.monotonic()

@@ -134,3 +134,33 @@ def test_polling_wait_returns_true_quickly():
     t0 = time.monotonic()
     assert sub.wait(5.0) is True
     assert time.monotonic() - t0 < 1.0
+
+
+def test_wait_falls_back_when_get_message_fails_after_confirmation():
+    from am_dev_agent.adapters.event_log.live import PollingSubscription, RedisSubscription
+
+    class Pubsub:
+        def __init__(self):
+            self.calls = 0
+
+        def subscribe(self, *a):
+            pass
+
+        def get_message(self, **kw):
+            self.calls += 1
+            if self.calls == 1:
+                return {"type": "subscribe"}
+            raise ConnectionError("down")
+
+        def close(self):
+            pass
+
+    class C:
+        def pubsub(self, **kw):
+            return Pubsub()
+
+    sub = RedisLiveEvents(C()).subscribe("s1")
+    assert isinstance(sub, RedisSubscription) and not isinstance(sub, PollingSubscription)
+    t0 = time.monotonic()
+    assert sub.wait(1.0) is True
+    assert time.monotonic() - t0 < 0.7

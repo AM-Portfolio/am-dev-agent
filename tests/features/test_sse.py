@@ -133,3 +133,26 @@ def test_stream_stops_and_closes_on_disconnect():
 
     assert asyncio.run(run()) == []
     assert live.sub.closed
+
+
+def test_subscribe_happens_before_first_read():
+    order: list[str] = []
+
+    class Live(QueuedLive):
+        def subscribe(self, session_id):
+            order.append("subscribe")
+            return super().subscribe(session_id)
+
+    def read(after):
+        order.append("read")
+        return []
+
+    live = Live()
+
+    async def run():
+        return [f async for f in sse_frames(
+            read=read, live=live, session_id="s1", after=0,
+            disconnected=_never, idle_sec=0.0)]
+
+    asyncio.run(run())
+    assert order[:2] == ["subscribe", "read"]
