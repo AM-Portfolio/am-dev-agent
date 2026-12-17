@@ -1,0 +1,63 @@
+# Preprod CLI worker: a pod with the coding CLIs installed on a persistent volume, so each
+# CLI login survives restarts. No secrets here; logins are done by hand with kubectl exec -it.
+# Apply (local, preprod only):  KUBECONFIG=~/.asrax/kubeconfig.preprod kubectl apply -f this-file
+# Which CLI sessions may use: DEV_AGENT_ENABLED_BACKENDS (only listed backends run).
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: am-dev-agent-cli-home
+  namespace: am-agents-preprod
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: am-dev-agent-cli-worker
+  namespace: am-agents-preprod
+  labels: {app: am-dev-agent-cli-worker}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: am-dev-agent-cli-worker}
+  template:
+    metadata:
+      labels: {app: am-dev-agent-cli-worker}
+    spec:
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+      containers:
+        - name: am-dev-agent-cli-worker
+          image: node:22-bookworm
+          env:
+            - {name: HOME, value: /home/node}
+            - {name: NPM_CONFIG_PREFIX, value: /home/node/.npm-global}
+            - {name: PATH, value: "/home/node/.npm-global/bin:/home/node/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}
+            - {name: DEV_AGENT_ENABLED_BACKENDS, value: "antigravity"}
+            - {name: DEV_AGENT_ANTIGRAVITY_BIN, value: /home/node/.local/bin/agy}
+            - {name: DEV_AGENT_MCP_HUB_SSE, value: "https://am-preprod.asrax.in/hub/sse"}
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -u
+              mkdir -p "$HOME/.npm-global" "$HOME/.local/bin"
+              # Each install is independent; one failing must not block the others.
+              command -v claude >/dev/null || npm i -g @anthropic-ai/claude-code || echo "INSTALL-FAILED claude-code"
+              command -v gemini >/dev/null || npm i -g @google/gemini-cli || echo "INSTALL-FAILED antigravity(gemini)"
+              command -v agy >/dev/null || (curl -fsSL https://antigravity.google/cli/install.sh | bash) || echo "INSTALL-FAILED agy"
+              command -v cursor-agent >/dev/null || (curl -fsS https://cursor.com/install | bash) || echo "INSTALL-FAILED cursor-agent"
+              echo "READY"; exec sleep infinity
+          resources:
+            requests: {cpu: 100m, memory: 256Mi}
+            limits: {cpu: "1", memory: 1Gi}
+          volumeMounts:
+            - {name: home, mountPath: /home/node}
+      volumes:
+        - name: home
+          persistentVolumeClaim: {claimName: am-dev-agent-cli-home}

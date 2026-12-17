@@ -162,3 +162,35 @@ def test_spawn_captures_phase_result(tmp_path, monkeypatch) -> None:
     assert session.result["review"]["verdict"] == "approve"
     assert session.result["branch"] == "feature/s"
     assert any(e.get("type") == "phase_result" for e in read_events(session.id))
+
+
+def test_antigravity_agy_command_line(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("DEV_AGENT_CACHE_DIR", str(tmp_path / "cache"))
+    stub = tmp_path / ("agy.cmd" if os.name == "nt" else "agy.sh")
+    if os.name == "nt":
+        stub.write_text("@echo off\necho ARGS %*\n", encoding="utf-8")
+    else:
+        stub.write_text('#!/bin/sh\necho "ARGS $*"\n', encoding="utf-8")
+        stub.chmod(0o755)
+    monkeypatch.setenv("DEV_AGENT_ANTIGRAVITY_BIN", str(stub))
+    session = CodingSession(
+        id="code-agy1",
+        backend="antigravity",
+        task="hello",
+        status="queued",
+        requester="t",
+        created_at=time.time(),
+        updated_at=time.time(),
+        worktree_path=str(tmp_path),
+    )
+    assert CodingRuntime().spawn(session) is not None
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        if any(e.get("type") == "spawn_exit" for e in read_events(session.id)):
+            break
+        time.sleep(0.05)
+    lines = [str(e.get("line")) for e in read_events(session.id) if e.get("type") == "stdout"]
+    joined = " ".join(lines)
+    assert "-p hello" in joined
+    assert "--dangerously-skip-permissions" in joined
+    assert "--skip-trust" not in joined

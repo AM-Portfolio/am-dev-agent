@@ -196,8 +196,18 @@ class CodingRuntime:
                 cmd.append("--dangerously-skip-permissions")
             cmd.append(session.task)
         elif session.backend == "antigravity":
-            # gemini CLI (Antigravity adapter); --skip-trust for headless worktrees
-            cmd = [binary, "-p", session.task, "-o", "text", "--skip-trust"]
+            if Path(binary).stem.lower() == "agy":
+                # Antigravity's own CLI: -p takes the prompt; headless cannot approve tools.
+                cmd = [binary, "--output-format", "text"]
+                skip = os.environ.get(
+                    "DEV_AGENT_ANTIGRAVITY_SKIP_PERMISSIONS", "1"
+                ).strip().lower()
+                if skip not in {"0", "false", "no", "off"}:
+                    cmd.append("--dangerously-skip-permissions")
+                cmd += ["-p", session.task]
+            else:
+                # gemini CLI; --skip-trust for headless worktrees
+                cmd = [binary, "-p", session.task, "-o", "text", "--skip-trust"]
         else:
             cmd = [binary, session.task]
         started_at = time.time()

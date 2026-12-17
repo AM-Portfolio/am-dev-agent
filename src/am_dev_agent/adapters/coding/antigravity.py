@@ -20,7 +20,7 @@ class AntigravityAdapter:
 
     def probe(self) -> dict[str, Any]:
         override = os.environ.get("DEV_AGENT_ANTIGRAVITY_BIN", "").strip()
-        path = override or which_any("gemini", "antigravity")
+        path = override or which_any("agy", "gemini", "antigravity")
         return {
             "backend": self.backend_id,
             "title": self.title,

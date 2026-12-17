@@ -1,0 +1,12 @@
+apiVersion: am.obs/v1
+kind: ServiceObservability
+service: am-dev-agent
+tier: B
+runtime: python
+k8s_app_label: am-dev-agent
+metrics_application: am-dev-agent
+namespace: am-agents-preprod
+owners: [platform]
+signals:
+  bundle: tier-b-python
+  domain: []

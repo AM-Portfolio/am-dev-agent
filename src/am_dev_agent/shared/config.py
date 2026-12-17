@@ -11,6 +11,22 @@ def env(name: str, default: str = "") -> str:
     return os.environ.get(name, default).strip()
 
 
+def enabled_backends() -> set[str] | None:
+    """Backends allowed to run sessions, from DEV_AGENT_ENABLED_BACKENDS (comma list).
+
+    Unset/empty = no restriction (all registered backends). Set it to pin a deployment
+    to one CLI, e.g. "claude-code", so sessions never use the others.
+    """
+    raw = env("DEV_AGENT_ENABLED_BACKENDS")
+    names = {n.strip().lower() for n in raw.split(",") if n.strip()}
+    return names or None
+
+
+def backend_enabled(backend_id: str) -> bool:
+    allowed = enabled_backends()
+    return allowed is None or backend_id.lower() in allowed
+
+
 def hub_enabled() -> bool:
     """The MCP Hub exists in dev and preprod only; prod sets DEV_AGENT_MCP_HUB_ENABLED=0."""
     return env("DEV_AGENT_MCP_HUB_ENABLED", "1").lower() not in {"0", "false", "no", "off"}

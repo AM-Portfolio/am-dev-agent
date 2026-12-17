@@ -45,6 +45,8 @@ from am_dev_agent.shared.config import (
     catalog_policy,
     coding_dry_run,
     default_autonomy,
+    backend_enabled,
+    enabled_backends,
     hub_sse_url,
 )
 from am_dev_agent.shared.errors import BadRequestError, NotFoundError
@@ -108,7 +110,14 @@ class CodingBackendRegistry:
 
     def list_backends(self) -> list[dict[str, Any]]:
         policy = catalog_policy()
-        return [{**a.probe(), "policy": policy} for a in self._adapters.values()]
+        rows = []
+        for a in self._adapters.values():
+            info = a.probe()
+            enabled = backend_enabled(a.backend_id)
+            if not enabled:
+                info = {**info, "available": False, "disabledReason": "not in DEV_AGENT_ENABLED_BACKENDS"}
+            rows.append({**info, "enabled": enabled, "policy": policy})
+        return rows
 
     def start_session(
         self,
@@ -134,6 +143,17 @@ class CodingBackendRegistry:
         adapter = self._adapters.get(backend)
         if adapter is None:
             raise NotFoundError(f"unknown backend: {backend}")
+        if not backend_enabled(backend):
+            allowed = ", ".join(sorted(enabled_backends() or ()))
+            log.warning(
+                "start_session rejected backend=%s not enabled (enabled: %s)",
+                backend,
+                allowed,
+            )
+            raise BadRequestError(
+                f"backend {backend} is not enabled in this deployment "
+                f"(DEV_AGENT_ENABLED_BACKENDS={allowed})"
+            )
         task_clean = (task or "").strip()
         if not task_clean:
             raise BadRequestError("task required")
