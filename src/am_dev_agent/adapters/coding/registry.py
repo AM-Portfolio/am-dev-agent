@@ -14,6 +14,7 @@ from am_dev_agent.adapters.coding.codex import CodexAdapter
 from am_dev_agent.adapters.coding.hermes import HermesAdapter
 from am_dev_agent.adapters.coding.openhands import OpenHandsAdapter
 from am_dev_agent.adapters.coding.checkpoint import build_handoff, read_checkpoint
+from am_dev_agent.adapters.coding.session_fields import changes, draft
 from am_dev_agent.adapters.coding.runtime import (
     CodingRuntime,
     append_event,
@@ -59,13 +60,15 @@ from am_dev_agent.shared.config import (
     enabled_backends,
     hub_sse_url,
 )
-from am_dev_agent.shared.errors import BadRequestError, NotFoundError
+from am_dev_agent.shared.errors import BadRequestError, ConflictError, NotFoundError
 from am_dev_agent.shared.logging_setup import get_logger
 
 log = get_logger("coding.registry")
 
 # Sessions that still own a working directory; finished ones hand the worktree on.
 _LIVE_STATUSES = frozenset({"queued", "running", "waiting_for_user", "paused"})
+_WAITING = frozenset({"waiting_for_user"})
+_CANCEL_TRIES = 3
 
 
 class CodingBackendRegistry:
@@ -471,7 +474,8 @@ class CodingBackendRegistry:
             raise NotFoundError("not found")
         if session.status in {"cancelled", "completed", "unavailable"}:
             raise BadRequestError(f"session not active ({session.status})")
-        self._expire_if_needed(session)
+        session = self._expire_if_needed(session)
+        stored = session
 
         q = (question or "").strip()
         if not q:
@@ -494,6 +498,7 @@ class CodingBackendRegistry:
             options=opts,
             recommended=rec,
         )
+        session = draft(stored)  # edit a copy; the store applies the changed keys atomically
         if resolution.wait:
             session.pending_prompt = PendingPrompt(
                 question=q,
@@ -532,7 +537,9 @@ class CodingBackendRegistry:
             )
         session.session_policy.phase = ph  # type: ignore[assignment]
         session.updated_at = time.time()
-        return self._store.put(session)
+        return self._store.patch(
+            session_id, changes(stored, session), expect_status=frozenset({stored.status})
+        )
 
     def answer(
         self,
@@ -541,10 +548,11 @@ class CodingBackendRegistry:
         choice: str | None = None,
         use_recommended: bool = False,
     ) -> CodingSession:
-        session = self._store.get(session_id)
-        if session is None:
+        stored = self._store.get(session_id)
+        if stored is None:
             raise NotFoundError("not found")
-        self._expire_if_needed(session)
+        stored = self._expire_if_needed(stored)
+        session = draft(stored)
         if session.status != "waiting_for_user" or session.pending_prompt is None:
             raise BadRequestError("session is not waiting for a user answer")
         pending = session.pending_prompt
@@ -568,17 +576,21 @@ class CodingBackendRegistry:
             f"user_answered phase={pending.phase} choice={selected!r}"
         )
         session.updated_at = time.time()
-        return self._store.put(session)
+        return self._store.patch(
+            session_id, changes(stored, session), expect_status=_WAITING
+        )
 
-    def _expire_if_needed(self, session: CodingSession) -> None:
-        pending = session.pending_prompt
+    def _expire_if_needed(self, stored: CodingSession) -> CodingSession:
+        """Apply the recommended answer to an expired ask; returns the current session."""
+        pending = stored.pending_prompt
         if (
-            session.status != "waiting_for_user"
+            stored.status != "waiting_for_user"
             or pending is None
             or not pending.expired
         ):
-            return
+            return stored
         # Timeout: apply recommended so analysis/code does not hang forever
+        session = draft(stored)
         session.last_answer = pending.recommended
         session.pending_prompt = None
         session.status = "running"
@@ -587,7 +599,10 @@ class CodingBackendRegistry:
             f"choice={pending.recommended!r}"
         )
         session.updated_at = time.time()
-        self._store.put(session)
+        try:
+            return self._store.patch(stored.id, changes(stored, session), expect_status=_WAITING)
+        except ConflictError:  # answered or expired by someone else meanwhile
+            return self._store.get(stored.id) or stored
 
     def get_session(self, session_id: str) -> CodingSession | None:
         session = self._store.get(session_id)
@@ -689,37 +704,58 @@ class CodingBackendRegistry:
         return paused
 
     def cancel_session(self, session_id: str) -> CodingSession | None:
-        session = self._store.get(session_id)
-        if session is None:
-            return None
-        if session.status in {"completed", "cancelled"}:
+        session, changed = self._mark_cancelled(session_id)
+        if session is None or not changed:
             return session
-        session.status = "cancelled"
-        session.updated_at = time.time()
-        session.logs.append("cancelled by operator")
+        notes: list[str] = []
+        clear_worktree = False
         log.info("cancel_session session_id=%s repo=%s", session_id, session.repo or "-")
         self.runtime.cancel(session.id)
         self.spawn_queue.mark_done(session.id)
         if session.repo:
             self.lease.release(session.repo, session.id)
         if session.worktree_path and self.worktree_shared_with_live(session):
-            session.logs.append("worktree kept (in use by another live session)")
+            notes.append("worktree kept (in use by another live session)")
             log.info(
                 "cancel keeps worktree session_id=%s path=%s",
                 session.id,
                 session.worktree_path,
             )
-            session.worktree_path = None
+            clear_worktree = True
         elif session.worktree_path and session.repo_root:
             try:
                 self.worktrees.remove(
                     repo_root=session.repo_root, worktree_path=session.worktree_path
                 )
-                session.logs.append("worktree removed")
+                notes.append("worktree removed")
             except Exception as exc:  # noqa: BLE001 — best-effort cleanup
-                session.logs.append(f"worktree cleanup warning: {exc}")
-            session.worktree_path = None
-        return session
+                notes.append(f"worktree cleanup warning: {exc}")
+            clear_worktree = True
+        if not notes and not clear_worktree:
+            return session
+        current = self._store.get(session_id) or session
+        fields: dict[str, Any] = {"logs": [*current.logs, *notes]}
+        if clear_worktree:
+            fields["worktree_path"] = None
+        return self._store.patch(session_id, fields, expect_status=frozenset({"cancelled"}))
+
+    def _mark_cancelled(self, session_id: str) -> tuple[CodingSession | None, bool]:
+        """Set status cancelled atomically; (session, whether this call cancelled it)."""
+        for _ in range(_CANCEL_TRIES):
+            stored = self._store.get(session_id)
+            if stored is None or stored.status in {"completed", "cancelled"}:
+                return stored, False
+            edit = draft(stored)
+            edit.status = "cancelled"
+            edit.updated_at = time.time()
+            edit.logs.append("cancelled by operator")
+            try:
+                return self._store.patch(
+                    session_id, changes(stored, edit), expect_status=frozenset({stored.status})
+                ), True
+            except ConflictError:
+                continue  # status moved under us; look again
+        raise ConflictError(f"session {session_id} kept changing while cancelling")
 
     def session_logs(self, session_id: str, *, limit: int = 100) -> list[str] | None:
         session = self._store.get(session_id)

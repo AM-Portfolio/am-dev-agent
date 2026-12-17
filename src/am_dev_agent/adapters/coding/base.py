@@ -51,6 +51,7 @@ class CodingSession:
     vendor_session_id: str | None = None  # CLI's own session id (native resume)
     pause_reason: str | None = None  # limit_hit | worker_lost while status == paused
     resume_count: int = 0
+    version: int = 0  # bumped by the store on every write (optimistic concurrency)
 
     def to_dict(self) -> dict[str, Any]:
         return {

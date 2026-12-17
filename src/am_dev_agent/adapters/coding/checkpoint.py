@@ -1,21 +1,23 @@
 """Vendor-neutral checkpoint so a stopped session can resume on any coding CLI.
 
 Source of truth is git (the worktree and a WIP commit), `docs/<slug>/TODO.md`, and the
-event ledger. `resume.json` only adds what git cannot hold: the vendor session id, the
-last event index and why the session stopped.
+event ledger. The checkpoint (resume.json, or a row in dev_agent.checkpoints) only adds
+what git cannot hold: the vendor session id, the last event index and why it stopped.
 """
 
 from __future__ import annotations
 
-import json
 import re
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Any
 
+from am_dev_agent.adapters.checkpoint_store.factory import build_checkpoint_store
+from am_dev_agent.adapters.checkpoint_store.port import CheckpointStorePort
 from am_dev_agent.adapters.coding.base import CodingSession
-from am_dev_agent.adapters.coding.runtime import event_count, session_events_path
+from am_dev_agent.adapters.coding.runtime import event_count
 from am_dev_agent.shared.logging_setup import get_logger
 
 log = get_logger("coding.checkpoint")
@@ -24,8 +26,23 @@ _TODO_RE = re.compile(r"^\s*[-*]\s+\[(?P<mark>[ xX])\]\s+(?P<text>.+?)\s*$")
 _GIT_ID = ["-c", "user.name=am-dev-agent", "-c", "user.email=am-dev-agent@localhost"]
 
 
-def checkpoint_path(session_id: str) -> Path:
-    return session_events_path(session_id).parent / "resume.json"
+_store: CheckpointStorePort | None = None
+_store_lock = threading.Lock()
+
+
+def configure_checkpoint_store(store: CheckpointStorePort | None) -> None:
+    """Install the checkpoint store (tests, worker); None resets to the lazy default."""
+    global _store
+    with _store_lock:
+        _store = store
+
+
+def _checkpoint_store() -> CheckpointStorePort:
+    global _store
+    with _store_lock:
+        if _store is None:
+            _store = build_checkpoint_store()
+        return _store
 
 
 def parse_todo(worktree: str | None, slug: str | None) -> tuple[list[str], list[str]]:
@@ -102,21 +119,12 @@ def write_checkpoint(
         "todoOpen": todo,
         "at": time.time(),
     }
-    path = checkpoint_path(session.id)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    _checkpoint_store().write(session.id, data)
     return data
 
 
 def read_checkpoint(session_id: str) -> dict[str, Any] | None:
-    path = checkpoint_path(session_id)
-    if not path.is_file():
-        return None
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    return data if isinstance(data, dict) else None
+    return _checkpoint_store().read(session_id)
 
 
 def build_handoff(session: CodingSession, cp: dict[str, Any] | None) -> str:

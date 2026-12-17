@@ -1,0 +1,113 @@
+"""Postgres session store: dev_agent.sessions(id, status, repo, created_at, updated_at, version, data).
+
+`data` holds session_to_dict without `version`; the `version` column is the truth.
+status / repo / created_at / updated_at are denormalised copies for queries.
+"""
+
+from __future__ import annotations
+
+import time
+import uuid
+from typing import TYPE_CHECKING, Any
+
+from am_dev_agent.adapters.session_store.codec import session_from_dict, session_to_dict
+from am_dev_agent.adapters.session_store.patching import prepare_fields
+from am_dev_agent.shared.errors import ConflictError, NotFoundError
+
+if TYPE_CHECKING:
+    from am_dev_agent.adapters.coding.base import CodingSession
+
+_INSERT = (
+    "insert into sessions (id, status, repo, created_at, updated_at, version, data) "
+    "values (%s, %s, %s, %s, %s, %s, %s) on conflict (id) do nothing returning version"
+)
+_CAS = (
+    "update sessions set data = %s, status = %s, repo = %s, created_at = %s, updated_at = %s, "
+    "version = version + 1 where id = %s and version = %s returning version"
+)
+# One statement: merge only the named keys; status / repo follow the merged document.
+_PATCH = (
+    "update sessions set data = data || %(f)s, "
+    "status = (data || %(f)s) ->> 'status', repo = (data || %(f)s) ->> 'repo', "
+    "updated_at = %(ts)s, version = version + 1 "
+    "where id = %(id)s and (%(st)s::text[] is null or status = any(%(st)s::text[])) "
+    "returning data, version"
+)
+_CLAIM = (
+    "update sessions set status = %(to)s, updated_at = %(ts)s, version = version + 1, "
+    "data = data || jsonb_build_object('status', %(to)s::text, 'updated_at', %(ts)s::double precision) "
+    "where id = %(id)s and status = %(from)s"
+)
+_GET = "select data, version from sessions where id = %s"
+_LIST = "select data, version from sessions order by created_at desc limit %s"
+
+
+def _load(data: dict[str, Any], version: int) -> CodingSession:
+    return session_from_dict({**data, "version": int(version)})
+
+
+class PgSessionStore:
+    def __init__(self, pool: Any) -> None:
+        self._pool = pool
+
+    def put(self, session: CodingSession) -> CodingSession:
+        from psycopg.types.json import Jsonb
+
+        doc = session_to_dict(session)
+        doc.pop("version", None)
+        cols = (session.status, session.repo, session.created_at, session.updated_at)
+        with self._pool.connection() as conn:
+            row = conn.execute(_INSERT, (session.id, *cols, session.version, Jsonb(doc))).fetchone()
+            if row is None:
+                row = conn.execute(_CAS, (Jsonb(doc), *cols, session.id, session.version)).fetchone()
+        if row is None:
+            raise ConflictError(f"stale session write id={session.id} version={session.version}")
+        session.version = int(row[0])
+        return session
+
+    def get(self, session_id: str) -> CodingSession | None:
+        with self._pool.connection() as conn:
+            row = conn.execute(_GET, (session_id,)).fetchone()
+        return _load(*row) if row else None
+
+    def list(self, *, limit: int = 50) -> list[CodingSession]:
+        with self._pool.connection() as conn:
+            rows = conn.execute(_LIST, (max(1, min(limit, 200)),)).fetchall()
+        return [_load(data, version) for data, version in rows]
+
+    def patch(
+        self,
+        session_id: str,
+        fields: dict[str, Any],
+        *,
+        expect_status: frozenset[str] | None = None,
+    ) -> CodingSession:
+        from psycopg.types.json import Jsonb
+
+        values = prepare_fields(fields)
+        params = {
+            "f": Jsonb(values),
+            "ts": float(values["updated_at"]),
+            "id": session_id,
+            "st": sorted(expect_status) if expect_status is not None else None,
+        }
+        with self._pool.connection() as conn:
+            row = conn.execute(_PATCH, params).fetchone()
+            if row is None:  # zero rows: unknown id or wrong status
+                current = conn.execute("select status from sessions where id = %s", (session_id,)).fetchone()
+        if row is not None:
+            return _load(*row)
+        if current is None:
+            raise NotFoundError("not found")
+        raise ConflictError(
+            f"session status is {current[0]}, expected one of {params['st']}"
+        )
+
+    def claim(self, session_id: str, *, from_status: str, to_status: str) -> bool:
+        params = {"to": to_status, "ts": time.time(), "id": session_id, "from": from_status}
+        with self._pool.connection() as conn:
+            cur = conn.execute(_CLAIM, params)
+            return cur.rowcount == 1
+
+    def new_id(self) -> str:
+        return f"code-{uuid.uuid4().hex[:12]}"

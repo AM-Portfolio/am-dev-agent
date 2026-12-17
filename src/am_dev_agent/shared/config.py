@@ -141,6 +141,8 @@ def session_store_mode() -> str:
     raw = env("DEV_AGENT_SESSION_STORE", "memory").lower()
     if raw in {"fs", "filesystem", "file"}:
         return "fs"
+    if raw in {"pg", "postgres"}:
+        return "pg"
     return "memory"
 
 

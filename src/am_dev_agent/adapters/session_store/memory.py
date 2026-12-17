@@ -2,9 +2,18 @@
 
 from __future__ import annotations
 
+import threading
 import uuid
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
+
+from am_dev_agent.adapters.session_store.patching import (
+    apply_claim,
+    apply_fields,
+    check_status,
+    prepare_fields,
+)
+from am_dev_agent.shared.errors import NotFoundError
 
 if TYPE_CHECKING:
     from am_dev_agent.adapters.coding.base import CodingSession
@@ -13,19 +22,40 @@ if TYPE_CHECKING:
 @dataclass
 class MemorySessionStore:
     _sessions: dict[str, CodingSession] = field(default_factory=dict)
+    _lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
 
     def put(self, session: CodingSession) -> CodingSession:
-        self._sessions[session.id] = session
-        return session
+        with self._lock:
+            session.version += 1
+            self._sessions[session.id] = session
+            return session
 
     def get(self, session_id: str) -> CodingSession | None:
         return self._sessions.get(session_id)
 
     def list(self, *, limit: int = 50) -> list[CodingSession]:
-        rows = sorted(
-            self._sessions.values(), key=lambda s: s.created_at, reverse=True
-        )
+        with self._lock:
+            rows = sorted(self._sessions.values(), key=lambda s: s.created_at, reverse=True)
         return rows[: max(1, min(limit, 200))]
+
+    def patch(
+        self,
+        session_id: str,
+        fields: dict[str, Any],
+        *,
+        expect_status: frozenset[str] | None = None,
+    ) -> CodingSession:
+        values = prepare_fields(fields)
+        with self._lock:
+            stored = self._sessions.get(session_id)
+            if stored is None:
+                raise NotFoundError("not found")
+            check_status(stored.status, expect_status)
+            return apply_fields(stored, values)
+
+    def claim(self, session_id: str, *, from_status: str, to_status: str) -> bool:
+        with self._lock:
+            return apply_claim(self._sessions.get(session_id), from_status, to_status)
 
     def new_id(self) -> str:
         return f"code-{uuid.uuid4().hex[:12]}"

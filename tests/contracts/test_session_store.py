@@ -1,0 +1,152 @@
+"""Contract: memory, fs and pg session stores (pg variant needs the container)."""
+
+from __future__ import annotations
+
+import pytest
+
+from am_dev_agent.adapters.session_store.codec import session_to_dict
+from am_dev_agent.shared.errors import ConflictError, NotFoundError
+from session_fixtures import STORES, build_store, make_session, rich_session, run_together
+
+ROUNDS = 20  # race tests repeat so a broken implementation fails reliably
+
+
+@pytest.fixture(params=STORES)
+def store(request, tmp_path):
+    return build_store(request, tmp_path)
+
+
+def test_put_get_roundtrip_keeps_all_fields(store):
+    s = rich_session("code-rt1")
+    before = session_to_dict(s)
+    store.put(s)
+    got = store.get("code-rt1")
+    after = session_to_dict(got)
+    assert after["version"] == s.version
+    assert {**after, "version": 0} == {**before, "version": 0}
+    assert got.pending_prompt.asked_at == 1_700_000_000.5
+
+
+def test_get_unknown_returns_none(store):
+    assert store.get("code-missing") is None
+
+
+def test_list_newest_first_and_capped_at_200(store):
+    for i in range(205):
+        store.put(make_session(f"code-l{i:03d}", created_at=1_000.0 + i))
+    rows = store.list(limit=500)
+    assert len(rows) == 200
+    assert rows[0].id == "code-l204" and rows[-1].id == "code-l005"
+    assert [r.id for r in store.list(limit=0)] == ["code-l204"]
+    assert len(store.list(limit=3)) == 3
+
+
+def test_new_id_shape(store):
+    a, b = store.new_id(), store.new_id()
+    assert a != b and a.startswith("code-") and len(a) == len("code-") + 12
+
+
+def test_claim_succeeds_once(store):
+    for r in range(ROUNDS):
+        sid = f"code-c{r}"
+        store.put(make_session(sid, status="queued"))
+        claim = lambda: store.claim(sid, from_status="queued", to_status="running")  # noqa: E731
+        results = run_together(claim, claim)
+        assert sorted(results) == [False, True], f"round {r}: {results}"
+        assert store.get(sid).status == "running"
+
+
+def test_claim_wrong_status_or_unknown_is_false(store):
+    store.put(make_session("code-c1", status="running"))
+    assert store.claim("code-c1", from_status="queued", to_status="running") is False
+    assert store.claim("code-nope", from_status="queued", to_status="running") is False
+
+
+def test_concurrent_patches_to_different_fields_both_survive(store):
+    for r in range(ROUNDS):
+        sid = f"code-p{r}"
+        s = rich_session(sid)
+        store.put(s)
+        v0 = store.get(sid).version
+        a = lambda: store.patch(sid, {"last_answer": "a", "pending_prompt": None})  # noqa: E731
+        b = lambda: store.patch(sid, {"status": "running"})  # noqa: E731
+        run_together(a, b)
+        got = store.get(sid)
+        assert (got.last_answer, got.pending_prompt, got.status) == ("a", None, "running"), r
+        assert got.version == v0 + 2
+
+
+def test_patch_returns_updated_session_and_keeps_other_fields(store):
+    store.put(rich_session("code-p1"))
+    out = store.patch("code-p1", {"status": "running", "repo": "am-y", "logs": ["z"]})
+    assert (out.status, out.repo, out.logs) == ("running", "am-y", ["z"])
+    got = store.get("code-p1")
+    assert (got.status, got.repo, got.vendor_session_id) == ("running", "am-y", "v-1")
+    assert got.pending_prompt is not None and got.session_policy.phase == "review"
+    assert [s.id for s in store.list(limit=5)] == ["code-p1"]
+
+
+def test_patch_nested_objects_in_serialized_form(store):
+    store.put(make_session("code-n1"))
+    src = rich_session("x")
+    d = session_to_dict(src)
+    out = store.patch("code-n1", {"pending_prompt": d["pending_prompt"],
+                                  "session_policy": d["session_policy"]})
+    assert out.pending_prompt == src.pending_prompt
+    assert store.get("code-n1").session_policy.phase == "review"
+
+
+def test_patch_with_wrong_expected_status_raises_conflict(store):
+    store.put(make_session("code-e1", status="running"))
+    with pytest.raises(ConflictError):
+        store.patch("code-e1", {"last_answer": "x"}, expect_status=frozenset({"waiting_for_user"}))
+    got = store.get("code-e1")
+    assert got.last_answer is None
+    out = store.patch("code-e1", {"last_answer": "y"}, expect_status=frozenset({"running", "queued"}))
+    assert out.last_answer == "y"
+
+
+def test_patch_unknown_id_raises_not_found(store):
+    with pytest.raises(NotFoundError):
+        store.patch("code-nope", {"status": "running"})
+    with pytest.raises(NotFoundError):
+        store.patch("code-nope", {"status": "running"}, expect_status=frozenset({"queued"}))
+
+
+def test_patch_rejects_unknown_or_identity_keys(store):
+    store.put(make_session("code-k1"))
+    for bad in ({"nope": 1}, {"id": "other"}, {"version": 9}):
+        with pytest.raises(ValueError):
+            store.patch("code-k1", bad)
+
+
+def test_version_increments_on_put_and_patch(store):
+    s = make_session("code-v1")
+    store.put(s)
+    v = store.get("code-v1").version
+    assert s.version == v
+    store.put(s)
+    assert store.get("code-v1").version == v + 1 == s.version
+    store.patch("code-v1", {"error": "e"})
+    assert store.get("code-v1").version == v + 2
+    assert store.claim("code-v1", from_status="running", to_status="paused")
+    assert store.get("code-v1").version == v + 3
+
+
+def test_stale_put_raises_conflict(store, request):
+    s = make_session("code-s1")
+    store.put(s)
+    stale = store.get("code-s1")
+    store.patch("code-s1", {"error": "newer"})
+    stale.task = "stale write"
+    if "pg" not in request.node.callspec.id:
+        store.put(stale)  # memory / fs never raise ConflictError on put
+        return
+    with pytest.raises(ConflictError):
+        store.put(stale)
+    got = store.get("code-s1")
+    assert (got.task, got.error) == ("do it", "newer")
+    fresh = store.get("code-s1")
+    fresh.task = "fresh write"
+    store.put(fresh)
+    assert store.get("code-s1").task == "fresh write"
