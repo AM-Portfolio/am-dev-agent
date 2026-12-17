@@ -339,6 +339,16 @@ def auto_resume_max() -> int:
     return _int_min("DEV_AGENT_AUTO_RESUME_MAX", 3, 0)
 
 
+def autosave_sec() -> float:
+    """Seconds between worker WIP commit + push of a dirty tree (work lost on pod death)."""
+    return _float_min("DEV_AGENT_AUTOSAVE_SEC", 120.0, 10.0)
+
+
+def min_free_gb() -> float:
+    """Free disk on the worker workspace below which a worker refuses to start a session."""
+    return _float_min("DEV_AGENT_MIN_FREE_GB", 2.0, 0.0)
+
+
 def repo_source_mode() -> str:
     """Where workers get a repo checkout: plain clone (default) or the VPS mirror."""
     return _choice("DEV_AGENT_REPO_SOURCE", ("mirror", "clone"), "clone")

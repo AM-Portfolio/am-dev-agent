@@ -88,7 +88,9 @@ class GitRunner:
         input_text: str | None = None,
         log_output: bool = True,
         check: bool = True,
+        timeout: float | None = None,
     ) -> str:
+        """timeout: seconds before git is killed (subprocess.TimeoutExpired is raised)."""
         token = os.environ.get(TOKEN_ENV, "")
         cmd = ["git", "-c", "core.hooksPath="]
         env = dict(os.environ)
@@ -106,6 +108,7 @@ class GitRunner:
             capture_output=True,
             text=True,
             check=False,
+            timeout=timeout,
         )
         shown = _redact(" ".join(args[:4]), token)
         if proc.returncode != 0:
