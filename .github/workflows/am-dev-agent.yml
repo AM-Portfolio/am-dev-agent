@@ -1,0 +1,47 @@
+# Build once and publish (Contabo graph); preprod auto-sync is handled by the shared pipeline.
+name: AM Dev Agent Publish
+
+on:
+  push:
+    branches: ["main", "develop", "fix/**", "hotfix/**", "feature/**", "feat/**"]
+    paths:
+      - "src/**"
+      - "pyproject.toml"
+      - "Dockerfile"
+      - "helm/**"
+      - ".github/workflows/am-dev-agent.yml"
+  pull_request:
+    branches: ["main", "develop"]
+    paths:
+      - "src/**"
+      - "pyproject.toml"
+      - "Dockerfile"
+      - "helm/**"
+      - ".github/workflows/am-dev-agent.yml"
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: Unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[dev,temporal,mcp]"
+      - run: python -m pytest tests -q
+
+  publish:
+    name: Publish AM Dev Agent
+    needs: test
+    permissions:
+      contents: write
+      packages: write
+    uses: AM-Portfolio/am-pipelines/.github/workflows/central-build-publish-contabo.yml@main
+    with:
+      language: "python"
+      working_directory: "."
+      image_name: "am-dev-agent"
+      build_context: "."
+    secrets: inherit

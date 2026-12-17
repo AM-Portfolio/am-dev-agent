@@ -1,3 +1,6 @@
+environment: prod
+replicaCount: 1
+
 # prod: Temporal host/namespace/queue come from Vault (apps/data/prod/services/am-dev-agent).
 vault:
   enabled: true
@@ -10,3 +13,5 @@ env:
   DEV_AGENT_MCP_HUB_ENABLED: "0"
   DEV_AGENT_CODING_DRY_RUN: "1"
   DEV_AGENT_TEMPORAL_ENABLED: "1"
+
+# No public ingress in prod until auth/role access is decided (ingress.enabled false in values.yaml).

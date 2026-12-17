@@ -1,4 +1,17 @@
 name: am-dev-agent
+release: am-dev-agent
+image: ghcr.io/am-portfolio/am-dev-agent/am-dev-agent
 kind: service
+runtime: python
 language: python
+dockerfile: Dockerfile
+context: .
 notes: In-dev coding agent (CLI adapters). Jarvis is BFF/dashboard only.
+github:
+  repo: AM-Portfolio/am-dev-agent
+  deploy_workflow: direct-deploy.yml
+  service: am-dev-agent
+  ref: main
+deploy:
+  via: helm
+  rebuild: on-change

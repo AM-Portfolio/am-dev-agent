@@ -1,3 +1,6 @@
+environment: dev
+replicaCount: 1
+
 # dev: Temporal host/namespace/queue come from Vault (apps/data/dev/services/am-dev-agent).
 vault:
   enabled: true
@@ -9,3 +12,18 @@ env:
   DEV_AGENT_MCP_HUB_SSE: "https://am-dev.asrax.in/hub/sse"
   DEV_AGENT_CODING_DRY_RUN: "1"
   DEV_AGENT_TEMPORAL_ENABLED: "1"
+
+# API stays under /api/v1/dev-agent (no prefix strip needed).
+ingress:
+  enabled: true
+  className: "traefik"
+  annotations:
+    kubernetes.io/ingress.class: "traefik"
+    traefik.ingress.kubernetes.io/router.entrypoints: web,websecure
+    traefik.ingress.kubernetes.io/router.middlewares: >-
+      am-apps-dev-dev-global-cors@kubernetescrd
+  hosts:
+    - host: am-dev.asrax.in
+      paths:
+        - path: /api/v1/dev-agent
+          pathType: Prefix
