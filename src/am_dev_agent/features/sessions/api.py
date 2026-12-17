@@ -1,0 +1,320 @@
+"""Sessions slice API."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import asyncio
+import json
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
+
+from am_dev_agent.features.sessions import service
+from am_dev_agent.features.sessions.models import (
+    AnswerBody,
+    StartCodingSessionBody,
+    SubmitAskBody,
+)
+from am_dev_agent.shared.auth import UserContext, require_mutate, require_read
+from am_dev_agent.shared.deps import AppDeps
+from am_dev_agent.shared.errors import BadRequestError, NotFoundError
+from am_dev_agent.shared.logging_setup import get_logger
+
+router = APIRouter(tags=["sessions"])
+log = get_logger("sessions.api")
+
+
+class RecordFindingBody(BaseModel):
+    kind: str = Field(
+        description="search | gitnexus | analysis | chat_memory"
+    )
+    body: str
+    query: str | None = None
+    meta: dict[str, Any] | None = None
+
+
+def _deps(request: Request) -> AppDeps:
+    return request.app.state.deps
+
+
+@router.get("/api/v1/dev-agent/sessions")
+def list_sessions(
+    request: Request,
+    limit: int = 50,
+    _user: UserContext = Depends(require_read),
+) -> dict[str, Any]:
+    items = [
+        s.to_dict()
+        for s in service.list_sessions(_deps(request).coding, limit=limit)
+    ]
+    return {"items": items, "userId": _user.user_id}
+
+
+@router.post("/api/v1/dev-agent/sessions")
+def start_session(
+    body: StartCodingSessionBody,
+    request: Request,
+    _user: UserContext = Depends(require_mutate),
+) -> dict[str, Any]:
+    from am_dev_agent.adapters.intake.models import WorkRequest
+
+    idem = request.headers.get("Idempotency-Key")
+    req = WorkRequest(
+        source="api",
+        backend=body.backend.strip(),
+        task=body.task,
+        requester=_user.user_id,
+        repo=body.repo,
+        host_launchers=body.host_launchers,
+        autonomy=body.autonomy,
+        phase=body.phase,
+        wait_timeout_sec=body.wait_timeout_sec,
+        gates=body.gates,
+        skills=body.skills,
+        slug=body.slug,
+        idempotency_key=(idem or "").strip() or None,
+    )
+    try:
+        result = _deps(request).intake.accept(req)
+    except NotFoundError as exc:
+        log.warning("start_session not found: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)
+        ) from exc
+    except BadRequestError as exc:
+        log.warning("start_session bad request: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+    log.info(
+        "start_session session_id=%s reused=%s backend=%s phase=%s",
+        result.session_id,
+        result.reused,
+        body.backend.strip(),
+        body.phase or "-",
+    )
+    return {
+        "item": result.item,
+        "sessionId": result.session_id,
+        "reused": result.reused,
+        "queue": result.queue,
+        "source": "api",
+        "userId": _user.user_id,
+    }
+
+
+@router.get("/api/v1/dev-agent/sessions/{session_id}")
+def get_session(
+    session_id: str,
+    request: Request,
+    _user: UserContext = Depends(require_read),
+) -> dict[str, Any]:
+    try:
+        session = service.get(_deps(request).coding, session_id)
+    except NotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)
+        ) from exc
+    return {"item": session.to_dict(), "userId": _user.user_id}
+
+
+@router.get("/api/v1/dev-agent/sessions/{session_id}/result")
+def get_session_result(
+    session_id: str,
+    request: Request,
+    _user: UserContext = Depends(require_read),
+) -> dict[str, Any]:
+    """Plan / review result envelope (null until the session reports or exits)."""
+    try:
+        session = service.get(_deps(request).coding, session_id)
+    except NotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)
+        ) from exc
+    log.info(
+        "get_result session_id=%s has_result=%s", session_id, session.result is not None
+    )
+    return {"result": session.result, "sessionId": session.id, "userId": _user.user_id}
+
+
+@router.post("/api/v1/dev-agent/sessions/{session_id}/cancel")
+def cancel_session(
+    session_id: str,
+    request: Request,
+    _user: UserContext = Depends(require_mutate),
+) -> dict[str, Any]:
+    try:
+        session = service.cancel(_deps(request).coding, session_id)
+    except NotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)
+        ) from exc
+    log.info("cancel_session session_id=%s status=%s", session_id, session.status)
+    return {"item": session.to_dict(), "userId": _user.user_id}
+
+
+@router.get("/api/v1/dev-agent/sessions/{session_id}/logs")
+def session_logs(
+    session_id: str,
+    request: Request,
+    limit: int = 100,
+    _user: UserContext = Depends(require_read),
+) -> dict[str, Any]:
+    try:
+        logs = service.logs(_deps(request).coding, session_id, limit=limit)
+    except NotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)
+        ) from exc
+    return {"items": logs, "sessionId": session_id, "userId": _user.user_id}
+
+
+@router.get("/api/v1/dev-agent/sessions/{session_id}/events")
+async def session_events(
+    session_id: str,
+    request: Request,
+    after: int = Query(0, ge=0),
+    stream: bool = Query(False),
+    _user: UserContext = Depends(require_read),
+) -> Any:
+    coding = _deps(request).coding
+    try:
+        rows = service.events(coding, session_id, after=after)
+    except NotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)
+        ) from exc
+
+    if not stream:
+        return {
+            "items": rows,
+            "sessionId": session_id,
+            "after": after,
+            "userId": _user.user_id,
+        }
+
+    async def _sse():
+        cursor = after
+        idle = 0
+        while idle < 120:
+            if await request.is_disconnected():
+                break
+            batch = service.events(coding, session_id, after=cursor)
+            if batch:
+                for ev in batch:
+                    yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
+                cursor += len(batch)
+                idle = 0
+            else:
+                yield ": keepalive\n\n"
+                idle += 1
+            await asyncio.sleep(0.5)
+
+    return StreamingResponse(_sse(), media_type="text/event-stream")
+
+
+@router.post("/api/v1/dev-agent/sessions/{session_id}/findings")
+def record_finding(
+    session_id: str,
+    body: RecordFindingBody,
+    request: Request,
+    _user: UserContext = Depends(require_mutate),
+) -> dict[str, Any]:
+    try:
+        session = service.record_finding(
+            _deps(request).coding,
+            session_id,
+            kind=body.kind.strip(),
+            body=body.body,
+            query=body.query,
+            meta=body.meta,
+        )
+    except NotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+    return {"item": session.to_dict(), "userId": _user.user_id}
+
+
+@router.post("/api/v1/dev-agent/cache/invalidate")
+def invalidate_cache(
+    request: Request,
+    repo: str | None = None,
+    _user: UserContext = Depends(require_mutate),
+) -> dict[str, Any]:
+    removed = service.invalidate_cache(
+        _deps(request).coding, repo=(repo or "").strip() or None
+    )
+    return {"removed": removed, "repo": repo, "userId": _user.user_id}
+
+
+@router.post("/api/v1/dev-agent/sessions/{session_id}/ask")
+def submit_ask(
+    session_id: str,
+    body: SubmitAskBody,
+    request: Request,
+    _user: UserContext = Depends(require_mutate),
+) -> dict[str, Any]:
+    try:
+        session = service.submit_ask(
+            _deps(request).coding,
+            session_id,
+            question=body.question,
+            options=body.options,
+            recommended=body.recommended,
+            phase=body.phase,
+            skill=body.skill,
+        )
+    except NotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)
+        ) from exc
+    except BadRequestError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+    log.info(
+        "submit_ask session_id=%s status=%s phase=%s options=%s",
+        session_id,
+        session.status,
+        body.phase or "-",
+        len(body.options or []),
+    )
+    return {"item": session.to_dict(), "userId": _user.user_id}
+
+
+@router.post("/api/v1/dev-agent/sessions/{session_id}/answer")
+def answer(
+    session_id: str,
+    body: AnswerBody,
+    request: Request,
+    _user: UserContext = Depends(require_mutate),
+) -> dict[str, Any]:
+    try:
+        session = service.answer(
+            _deps(request).coding,
+            session_id,
+            choice=body.choice,
+            use_recommended=body.use_recommended,
+        )
+    except NotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)
+        ) from exc
+    except BadRequestError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+    log.info(
+        "answer session_id=%s status=%s use_recommended=%s",
+        session_id,
+        session.status,
+        body.use_recommended,
+    )
+    return {"item": session.to_dict(), "userId": _user.user_id}

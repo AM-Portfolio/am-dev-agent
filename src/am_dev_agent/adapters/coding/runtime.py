@@ -1,0 +1,372 @@
+"""Local coding CLI spawn + append-only NDJSON event log."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from am_dev_agent.adapters.coding.ask_bridge import parse_ask_payload
+from am_dev_agent.adapters.coding.base import CodingSession, which_any
+from am_dev_agent.adapters.session_policy import output_contract
+from am_dev_agent.shared.config import cache_dir, file_log_enabled, hub_sse_url
+from am_dev_agent.shared.logging_setup import get_logger
+
+log = get_logger("coding.runtime")
+
+
+def session_events_path(session_id: str) -> Path:
+    return cache_dir() / "sessions" / session_id / "events.ndjson"
+
+
+def append_event(session_id: str, event: dict[str, Any]) -> None:
+    path = session_events_path(session_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    row = {"ts": time.time(), **event}
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+def read_events(session_id: str, *, after: int = 0) -> list[dict[str, Any]]:
+    path = session_events_path(session_id)
+    if not path.is_file():
+        return []
+    out: list[dict[str, Any]] = []
+    with path.open(encoding="utf-8") as fh:
+        for idx, line in enumerate(fh):
+            if idx < after:
+                continue
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                out.append(json.loads(line))
+            except json.JSONDecodeError:
+                out.append({"type": "raw", "line": line, "index": idx})
+    return out
+
+
+def event_count(session_id: str) -> int:
+    path = session_events_path(session_id)
+    if not path.is_file():
+        return 0
+    with path.open(encoding="utf-8") as fh:
+        return sum(1 for line in fh if line.strip())
+
+
+_SPAWNABLE = frozenset({"claude-code", "codex", "antigravity"})
+_MIRROR_MAX = 400
+
+
+def _clip(text: str, limit: int = _MIRROR_MAX) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+def _stream_json_enabled() -> bool:
+    """stream-json only when file logging is on; DEV_AGENT_CLAUDE_STREAM_JSON=0 opts out."""
+    if not file_log_enabled():
+        return False
+    flag = os.environ.get("DEV_AGENT_CLAUDE_STREAM_JSON", "1").strip().lower()
+    return flag not in {"0", "false", "no", "off"}
+
+
+def parse_stream_json_line(line: str) -> tuple[list[str], list[str]] | None:
+    """Parse one Claude stream-json line into (text_lines, tool_names).
+
+    Returns None when the line is not a JSON object, so callers treat it as plain text.
+    """
+    try:
+        obj = json.loads(line)
+    except (json.JSONDecodeError, ValueError):
+        return None
+    if not isinstance(obj, dict):
+        return None
+    texts: list[str] = []
+    tools: list[str] = []
+    if obj.get("type") == "assistant":
+        content = (obj.get("message") or {}).get("content") or []
+        for block in content if isinstance(content, list) else []:
+            if not isinstance(block, dict):
+                continue
+            if block.get("type") == "text" and block.get("text"):
+                texts.extend(str(block["text"]).splitlines())
+            elif block.get("type") == "tool_use" and block.get("name"):
+                tools.append(str(block["name"]))
+    elif obj.get("type") == "result" and obj.get("is_error"):
+        texts.append(f"error: {obj.get('result', '')}")
+    return texts, tools
+
+
+@dataclass
+class SpawnHandle:
+    session_id: str
+    pid: int | None = None
+    process: subprocess.Popen[str] | None = None
+    thread: threading.Thread | None = None
+    exit_code: int | None = None
+
+
+@dataclass
+class CodingRuntime:
+    """Spawns Claude/Codex/Antigravity in the session worktree when dry-run is off."""
+
+    _handles: dict[str, SpawnHandle] = field(default_factory=dict)
+    _lock: threading.Lock = field(default_factory=threading.Lock)
+    on_ask: Any = None  # Callable[[session_id, ask_dict], None]
+
+    def binary_for(self, backend: str) -> str | None:
+        if backend == "claude-code":
+            return os.environ.get("DEV_AGENT_CLAUDE_BIN", "").strip() or which_any(
+                "claude"
+            )
+        if backend == "codex":
+            return os.environ.get("DEV_AGENT_CODEX_BIN", "").strip() or which_any(
+                "codex"
+            )
+        if backend == "antigravity":
+            return os.environ.get("DEV_AGENT_ANTIGRAVITY_BIN", "").strip() or which_any(
+                "gemini", "antigravity"
+            )
+        return None
+
+    def can_spawn(self, backend: str) -> bool:
+        return backend in _SPAWNABLE and bool(self.binary_for(backend))
+
+    def spawn(self, session: CodingSession) -> SpawnHandle | None:
+        if session.backend not in _SPAWNABLE:
+            log.info(
+                "spawn skipped session_id=%s backend=%s reason=backend_not_spawnable",
+                session.id,
+                session.backend,
+            )
+            append_event(
+                session.id,
+                {
+                    "type": "spawn_skipped",
+                    "reason": "backend_not_spawnable",
+                    "backend": session.backend,
+                },
+            )
+            return None
+        binary = self.binary_for(session.backend)
+        if not binary:
+            log.warning(
+                "spawn failed session_id=%s backend=%s reason=binary_missing",
+                session.id,
+                session.backend,
+            )
+            append_event(
+                session.id,
+                {"type": "spawn_failed", "reason": "binary_missing", "backend": session.backend},
+            )
+            session.status = "unavailable"
+            session.error = "backend_unavailable"
+            return None
+
+        cwd = session.worktree_path or os.getcwd()
+        env = os.environ.copy()
+        env["AM_MCP_HUB_SSE"] = hub_sse_url()
+        env["DEV_AGENT_SESSION_ID"] = session.id
+        if session.context_seed:
+            env["DEV_AGENT_CONTEXT_SEED"] = session.context_seed[:12000]
+
+        stream_json = False
+        # Non-interactive: Claude/Gemini need -p or they open a TTY session.
+        if session.backend == "claude-code":
+            stream_json = _stream_json_enabled()
+            if stream_json:
+                # stream-json under -p requires --verbose
+                cmd = [binary, "-p", "--output-format", "stream-json", "--verbose"]
+            else:
+                cmd = [binary, "-p", "--output-format", "text"]
+            # Headless -p cannot answer permission prompts; skip unless opted out.
+            skip = os.environ.get(
+                "DEV_AGENT_CLAUDE_SKIP_PERMISSIONS", "1"
+            ).strip().lower()
+            if skip not in {"0", "false", "no", "off"}:
+                cmd.append("--dangerously-skip-permissions")
+            cmd.append(session.task)
+        elif session.backend == "antigravity":
+            # gemini CLI (Antigravity adapter); --skip-trust for headless worktrees
+            cmd = [binary, "-p", session.task, "-o", "text", "--skip-trust"]
+        else:
+            cmd = [binary, session.task]
+        started_at = time.time()
+        log.info(
+            "spawn start session_id=%s backend=%s cwd=%s binary=%s hub=%s "
+            "events_path=%s stream_json=%s started_at=%.0f",
+            session.id,
+            session.backend,
+            cwd,
+            cmd[0],
+            env["AM_MCP_HUB_SSE"],
+            session_events_path(session.id),
+            stream_json,
+            started_at,
+        )
+        append_event(
+            session.id,
+            {
+                "type": "spawn_start",
+                "backend": session.backend,
+                "cwd": cwd,
+                "cmd": cmd[:1],
+            },
+        )
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=cwd,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+        except OSError as exc:
+            log.exception(
+                "spawn failed session_id=%s backend=%s: %s",
+                session.id,
+                session.backend,
+                exc,
+            )
+            append_event(
+                session.id,
+                {"type": "spawn_failed", "reason": str(exc), "backend": session.backend},
+            )
+            session.status = "failed"
+            session.error = f"spawn_failed: {exc}"
+            return None
+
+        handle = SpawnHandle(session_id=session.id, pid=proc.pid, process=proc)
+        session.status = "running"
+        session.logs.append(f"spawned {session.backend} pid={proc.pid} cwd={cwd}")
+        log.info(
+            "spawned session_id=%s backend=%s pid=%s",
+            session.id,
+            session.backend,
+            proc.pid,
+        )
+        append_event(
+            session.id, {"type": "spawned", "pid": proc.pid, "backend": session.backend}
+        )
+
+        def _emit(text: str) -> None:
+            append_event(session.id, {"type": "stdout", "line": text})
+            session.logs.append(text)
+            session.updated_at = time.time()
+            if file_log_enabled() and text.strip():
+                log.info("coding stdout session_id=%s %s", session.id, _clip(text))
+            payload = output_contract.parse_result_payload(text)
+            if payload is not None:
+                env = output_contract.normalize(session, payload, source="cli")
+                if env is not None:
+                    session.result = env
+                    append_event(session.id, {"type": "phase_result", "result": env})
+                    log.info(
+                        "phase_result session_id=%s kind=%s source=cli slug=%s",
+                        session.id,
+                        env["kind"],
+                        env["slug"],
+                    )
+            ask = parse_ask_payload(text)
+            if ask and self.on_ask is not None:
+                try:
+                    self.on_ask(session.id, ask)
+                except Exception as exc:
+                    log.exception("ask_bridge error session_id=%s: %s", session.id, exc)
+                    append_event(
+                        session.id, {"type": "ask_bridge_error", "error": str(exc)}
+                    )
+
+        def _pump() -> None:
+            assert proc.stdout is not None
+            parsed_any = False
+            try:
+                for line in proc.stdout:
+                    text = line.rstrip("\n")
+                    parsed = parse_stream_json_line(text) if stream_json else None
+                    if parsed is None:
+                        _emit(text)
+                        continue
+                    parsed_any = True
+                    texts, tools = parsed
+                    for name in tools:
+                        log.info("coding tool session_id=%s name=%s", session.id, name)
+                        append_event(session.id, {"type": "tool_use", "name": name})
+                    for t_line in texts:
+                        _emit(t_line)
+            finally:
+                code = proc.wait()
+                handle.exit_code = code
+                ended_at = time.time()
+                duration = ended_at - started_at
+                if stream_json and code != 0 and not parsed_any:
+                    log.warning(
+                        "stream-json produced no events session_id=%s code=%s; "
+                        "set DEV_AGENT_CLAUDE_STREAM_JSON=0 to use text output",
+                        session.id,
+                        code,
+                    )
+                log.info(
+                    "spawn exit session_id=%s backend=%s code=%s ended_at=%.0f "
+                    "duration_sec=%.1f",
+                    session.id,
+                    session.backend,
+                    code,
+                    ended_at,
+                    duration,
+                )
+                append_event(
+                    session.id,
+                    {"type": "spawn_exit", "code": code, "duration_sec": round(duration, 1)},
+                )
+                session.logs.append(f"spawn exited code={code}")
+                session.updated_at = time.time()
+                if session.status == "running":
+                    session.status = "coding_done" if code == 0 else "failed"
+                    if code != 0:
+                        session.error = f"exit_{code}"
+                had_result = session.result is not None
+                env = output_contract.finalize(session)
+                if env is not None and not had_result:
+                    append_event(session.id, {"type": "phase_result", "result": env})
+                    log.info(
+                        "phase_result session_id=%s kind=%s source=fallback slug=%s",
+                        session.id,
+                        env["kind"],
+                        env["slug"],
+                    )
+
+        t = threading.Thread(target=_pump, name=f"spawn-{session.id}", daemon=True)
+        handle.thread = t
+        with self._lock:
+            self._handles[session.id] = handle
+        t.start()
+        return handle
+
+    def cancel(self, session_id: str) -> None:
+        with self._lock:
+            handle = self._handles.get(session_id)
+        if handle is None or handle.process is None:
+            return
+        if handle.process.poll() is None:
+            log.info("spawn terminate session_id=%s", session_id)
+            handle.process.terminate()
+            append_event(session_id, {"type": "spawn_terminated"})
+
+
+_RUNTIME: CodingRuntime | None = None
+
+
+def get_runtime() -> CodingRuntime:
+    global _RUNTIME
+    if _RUNTIME is None:
+        _RUNTIME = CodingRuntime()
+    return _RUNTIME

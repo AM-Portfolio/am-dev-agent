@@ -1,0 +1,8 @@
+replicaCount: 1
+image:
+  repository: ghcr.io/am-portfolio/am-dev-agent
+  tag: latest
+service:
+  port: 8095
+env:
+  DEV_AGENT_CODING_DRY_RUN: "1"

@@ -1,0 +1,5 @@
+# Hub/key material only — no host MCP launcher secrets on disk.
+# When Temporal is enabled, map TEMPORAL_* from Vault (same pattern as qa-agent).
+vault:
+  enabled: true
+  mappings: []

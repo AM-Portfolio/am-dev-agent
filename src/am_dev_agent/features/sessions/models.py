@@ -1,0 +1,42 @@
+"""Sessions slice DTOs."""
+
+from __future__ import annotations
+
+from pydantic import BaseModel, Field
+
+
+class StartCodingSessionBody(BaseModel):
+    backend: str = Field(
+        ..., description="claude-code|codex|antigravity|openhands|hermes"
+    )
+    task: str = Field(..., min_length=1)
+    repo: str | None = None
+    host_launchers: bool = False
+    autonomy: str | None = Field(
+        default=None,
+        description="ask_always | recommend | autonomous (default from env)",
+    )
+    phase: str | None = Field(
+        default=None,
+        description="plan | analysis | implement | review (default implement)",
+    )
+    wait_timeout_sec: int | None = None
+    gates: dict[str, str] | None = None
+    skills: dict[str, list[str]] | None = None
+    slug: str | None = Field(
+        default=None,
+        description="work slug -> branch feature/<slug> or fix/<slug> (default: from task)",
+    )
+
+
+class SubmitAskBody(BaseModel):
+    question: str = Field(..., min_length=1)
+    options: list[str] = Field(..., min_length=1)
+    recommended: str | None = None
+    phase: str | None = None
+    skill: str | None = None
+
+
+class AnswerBody(BaseModel):
+    choice: str | None = None
+    use_recommended: bool = False

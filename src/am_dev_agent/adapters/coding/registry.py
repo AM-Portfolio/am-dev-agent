@@ -1,0 +1,607 @@
+"""Coding backend registry + session coordination (lease / worktree / temporal)."""
+
+from __future__ import annotations
+
+import time
+from typing import Any
+
+from am_dev_agent.adapters.change_tracker.tracker import ChangeTracker
+from am_dev_agent.adapters.coding.antigravity import AntigravityAdapter
+from am_dev_agent.adapters.coding.base import CodingBackendAdapter, CodingSession
+from am_dev_agent.adapters.coding.claude_code import ClaudeCodeAdapter
+from am_dev_agent.adapters.coding.codex import CodexAdapter
+from am_dev_agent.adapters.coding.hermes import HermesAdapter
+from am_dev_agent.adapters.coding.openhands import OpenHandsAdapter
+from am_dev_agent.adapters.coding.runtime import CodingRuntime, get_runtime, read_events
+from am_dev_agent.adapters.git_worktree.manager import GitWorktreeManager
+from am_dev_agent.adapters.git_worktree.naming import (
+    branch_for,
+    derive_slug,
+    kind_for,
+)
+from am_dev_agent.adapters.queue.global_queue import GlobalSpawnQueue, get_spawn_queue
+from am_dev_agent.adapters.repo_lease.memory import MemoryRepoLease, RepoLeasePort
+from am_dev_agent.adapters.research_cache.filesystem import (
+    FilesystemResearchCache,
+    ResearchCache,
+)
+from am_dev_agent.adapters.research_cache.seeder import SessionContextSeeder
+from am_dev_agent.adapters.session_policy.policy import (
+    PendingPrompt,
+    default_session_policy,
+    resolve_ask,
+)
+from am_dev_agent.adapters.session_policy.catalog import list_available_skills
+from am_dev_agent.adapters.session_policy.skill_router import suggest_skills
+from am_dev_agent.adapters.session_store.factory import build_session_store
+from am_dev_agent.adapters.session_store.memory import MemorySessionStore
+from am_dev_agent.adapters.session_store.port import SessionStorePort
+from am_dev_agent.adapters.temporal.coordinator import (
+    TemporalCoordinator,
+    build_coordinator,
+)
+from am_dev_agent.shared.config import (
+    ask_wait_timeout_sec,
+    catalog_policy,
+    coding_dry_run,
+    default_autonomy,
+    hub_sse_url,
+)
+from am_dev_agent.shared.errors import BadRequestError, NotFoundError
+from am_dev_agent.shared.logging_setup import get_logger
+
+log = get_logger("coding.registry")
+
+# Sessions that still own a working directory; finished ones hand the worktree on.
+_LIVE_STATUSES = frozenset({"queued", "running", "waiting_for_user"})
+
+
+class CodingBackendRegistry:
+    def __init__(
+        self,
+        adapters: list[CodingBackendAdapter] | None = None,
+        store: SessionStorePort | MemorySessionStore | None = None,
+        lease: RepoLeasePort | None = None,
+        worktrees: GitWorktreeManager | None = None,
+        tracker: ChangeTracker | None = None,
+        temporal: TemporalCoordinator | None = None,
+        research_cache: ResearchCache | None = None,
+        context_seeder: SessionContextSeeder | None = None,
+        runtime: CodingRuntime | None = None,
+        spawn_queue: GlobalSpawnQueue | None = None,
+    ) -> None:
+        self._store = store or build_session_store()
+        self.lease = lease or MemoryRepoLease()
+        self.worktrees = worktrees or GitWorktreeManager()
+        self.tracker = tracker or ChangeTracker()
+        self.temporal = temporal or build_coordinator()
+        self.research_cache = research_cache or FilesystemResearchCache()
+        self.context_seeder = context_seeder or SessionContextSeeder(
+            self.research_cache
+        )
+        self.runtime = runtime or get_runtime()
+        self.spawn_queue = spawn_queue or get_spawn_queue()
+        self.runtime.on_ask = self._on_cli_ask
+        self._adapters: dict[str, CodingBackendAdapter] = {}
+        for adapter in adapters or [
+            ClaudeCodeAdapter(),
+            CodexAdapter(),
+            AntigravityAdapter(),
+            OpenHandsAdapter(),
+            HermesAdapter(),
+        ]:
+            self._adapters[adapter.backend_id] = adapter
+
+    def _on_cli_ask(self, session_id: str, ask: dict[str, Any]) -> None:
+        self.submit_ask(
+            session_id,
+            question=str(ask.get("question") or ""),
+            options=list(ask.get("options") or []),
+            recommended=ask.get("recommended"),
+            phase=ask.get("phase"),
+            skill=ask.get("skill"),
+        )
+
+    @property
+    def store(self) -> SessionStorePort:
+        return self._store
+
+    def list_backends(self) -> list[dict[str, Any]]:
+        policy = catalog_policy()
+        return [{**a.probe(), "policy": policy} for a in self._adapters.values()]
+
+    def start_session(
+        self,
+        *,
+        backend: str,
+        task: str,
+        requester: str,
+        repo: str | None = None,
+        host_launchers: bool = False,
+        autonomy: str | None = None,
+        phase: str | None = None,
+        wait_timeout_sec: int | None = None,
+        gates: dict[str, str] | None = None,
+        skills: dict[str, list[str]] | None = None,
+        priority: int = 0,
+        slug: str | None = None,
+    ) -> CodingSession:
+        if host_launchers:
+            raise BadRequestError(
+                "host_launchers forbidden — in-dev agents use MCP Hub only "
+                f"({hub_sse_url()})"
+            )
+        adapter = self._adapters.get(backend)
+        if adapter is None:
+            raise NotFoundError(f"unknown backend: {backend}")
+        task_clean = (task or "").strip()
+        if not task_clean:
+            raise BadRequestError("task required")
+
+        catalog = list_available_skills()
+        available = catalog if catalog else None
+        suggestion = suggest_skills(
+            task_clean,
+            phase=phase,  # None → infer from query keywords
+            available=available,
+            extra_phase_skills=skills,
+        )
+        interaction = default_session_policy(
+            autonomy=autonomy or default_autonomy(),
+            phase=phase or suggestion.phase,
+            wait_timeout_sec=wait_timeout_sec
+            if wait_timeout_sec is not None
+            else ask_wait_timeout_sec(),
+            gates=gates,
+            skills=skills,
+        )
+        # Re-resolve against final phase packs (caller overrides included)
+        suggestion = suggest_skills(
+            task_clean,
+            phase=interaction.phase,
+            available=available,
+            extra_phase_skills=interaction.skills,
+        )
+        interaction.suggested_skills = list(suggestion.suggested_skills)
+        interaction.unavailable_skills = list(suggestion.unavailable)
+        interaction.skill_instruction = suggestion.instruction
+
+        session_id = self._store.new_id()
+        repo_name = (repo or "").strip() or None
+        log.info(
+            "start_session begin session_id=%s backend=%s repo=%s phase=%s autonomy=%s dry_run=%s",
+            session_id,
+            backend,
+            repo_name or "-",
+            interaction.phase,
+            interaction.autonomy,
+            coding_dry_run(),
+        )
+
+        if repo_name:
+            self._reject_if_same_work_live(
+                repo=repo_name, task=task_clean, slug=slug
+            )
+
+        # Phase F: admit into global FIFO first (fail closed on disk/queue max).
+        # Lease still acquired at start today for worktree isolation; dequeue
+        # spawn respects global parallel via spawn_queue.mark_running.
+        self.spawn_queue.admit(
+            session_id, repo=repo_name, priority=max(0, int(priority or 0))
+        )
+
+        if repo_name:
+            self.lease.acquire(repo_name, session_id)
+            try:
+                wt = self.worktrees.create(
+                    repo=repo_name,
+                    session_id=session_id,
+                    task=task_clean,
+                    slug=slug,
+                )
+            except Exception:
+                log.exception(
+                    "worktree create failed session_id=%s repo=%s",
+                    session_id,
+                    repo_name,
+                )
+                self.lease.release(repo_name, session_id)
+                self.spawn_queue.mark_done(session_id)
+                raise
+        else:
+            wt = None
+
+        try:
+            session = adapter.start(
+                task=task_clean,
+                requester=requester,
+                repo=repo_name,
+                store=self._store,
+                session_id=session_id,
+            )
+        except TypeError:
+            # Older adapter signature without session_id
+            session = adapter.start(
+                task=task_clean,
+                requester=requester,
+                repo=repo_name,
+                store=self._store,
+            )
+            # Re-key if adapter minted its own id
+            if session.id != session_id and repo_name:
+                self.lease.release(repo_name, session_id)
+                self.lease.acquire(repo_name, session.id)
+                session_id = session.id
+
+        if wt is not None:
+            session.worktree_path = wt.worktree_path
+            session.repo_root = wt.repo_root
+            session.branch = wt.branch
+            session.slug = wt.slug
+            session.base_sha = wt.base_sha
+            session.logs.append(
+                f"worktree {'reused' if wt.reused else 'isolated'}: "
+                f"{wt.worktree_path} branch={wt.branch}"
+            )
+            log.info(
+                "worktree attached session_id=%s repo_root=%s worktree_path=%s "
+                "branch=%s base_sha=%s",
+                session.id,
+                wt.repo_root,
+                wt.worktree_path,
+                wt.branch,
+                wt.base_sha,
+            )
+            # Sequential sessions on one branch (plan -> implement -> review) share a
+            # worktree; two *live* sessions must never share a working directory.
+            for other in self._store.list(limit=200):
+                if (
+                    other.id != session.id
+                    and other.worktree_path
+                    and other.worktree_path == session.worktree_path
+                    and other.status in _LIVE_STATUSES
+                ):
+                    raise BadRequestError(
+                        "worktree collision — sessions must not share a working directory"
+                    )
+
+        seed = self.context_seeder.seed(
+            repo=repo_name,
+            task=task_clean,
+            skill_instruction=interaction.skill_instruction,
+            suggested_skills=interaction.suggested_skills,
+            unavailable_skills=interaction.unavailable_skills,
+            phase=interaction.phase,
+            branch=session.branch,
+            slug=session.slug,
+            worktree_path=session.worktree_path,
+        )
+        session.context_seed = seed.context_seed
+        session.cache_hits = list(seed.cache_hits)
+        session.session_policy = interaction
+        for note in seed.notes:
+            session.logs.append(note)
+        if seed.cache_hits:
+            session.logs.append(
+                f"context_seed: reused {len(seed.cache_hits)} cached finding(s)"
+            )
+        else:
+            session.logs.append("context_seed: cold start (no cache hits)")
+        session.logs.append(
+            f"interaction: autonomy={interaction.autonomy} "
+            f"phase={interaction.phase} "
+            f"suggestedSkills={interaction.suggested_skills}"
+        )
+        if interaction.unavailable_skills:
+            session.logs.append(
+                f"skills_unavailable: {interaction.unavailable_skills}"
+            )
+        log.info(
+            "seed summary session_id=%s phase=%s suggested_skills=%s "
+            "cache_hits=%s notes=%s",
+            session.id,
+            interaction.phase,
+            interaction.suggested_skills,
+            seed.cache_hits,
+            seed.notes,
+        )
+
+        self.temporal.start_coding_session(
+            session.id,
+            {
+                "repo": repo_name,
+                "backend": backend,
+                "task": task_clean,
+                "worktreePath": session.worktree_path,
+                "branch": session.branch,
+                "cacheHits": list(session.cache_hits),
+                "autonomy": interaction.autonomy,
+                "phase": interaction.phase,
+            },
+        )
+        if (
+            not coding_dry_run()
+            and session.available
+            and session.status in {"queued", "running"}
+            and self.runtime.can_spawn(session.backend)
+        ):
+            self.spawn_queue.mark_running(session.id)
+            log.info(
+                "start_session spawning session_id=%s backend=%s",
+                session.id,
+                session.backend,
+            )
+            self.runtime.spawn(session)
+        elif not coding_dry_run() and session.available and session.status == "queued":
+            session.logs.append(
+                "queued — backend not spawnable locally (use Temporal worker / Phase F)"
+            )
+            log.info(
+                "start_session queued (not spawnable) session_id=%s backend=%s",
+                session.id,
+                session.backend,
+            )
+        else:
+            log.info(
+                "start_session ready session_id=%s status=%s dry_run=%s",
+                session.id,
+                session.status,
+                coding_dry_run(),
+            )
+        session.updated_at = time.time()
+        return self._store.put(session)
+
+    def _reject_if_same_work_live(
+        self, *, repo: str, task: str, slug: str | None
+    ) -> None:
+        """One live session per branch: point the caller at it instead of duplicating."""
+        branch = branch_for(kind_for(task), derive_slug(task, slug, kind=kind_for(task)))
+        for other in self._store.list(limit=200):
+            if (
+                other.repo == repo
+                and other.branch == branch
+                and other.status in _LIVE_STATUSES
+            ):
+                log.warning(
+                    "start_session same work already live repo=%s branch=%s "
+                    "existing_session_id=%s status=%s",
+                    repo,
+                    branch,
+                    other.id,
+                    other.status,
+                )
+                raise BadRequestError(
+                    f"same work already in progress: session {other.id} "
+                    f"({other.status}) owns branch {branch} in {repo}; "
+                    "attach to it or finish/cancel it first"
+                )
+
+    def worktree_shared_with_live(self, session: CodingSession) -> bool:
+        """True when another live session uses this session's worktree."""
+        return any(
+            o.id != session.id
+            and o.worktree_path
+            and o.worktree_path == session.worktree_path
+            and o.status in _LIVE_STATUSES
+            for o in self._store.list(limit=200)
+        )
+
+    def session_events(
+        self, session_id: str, *, after: int = 0
+    ) -> list[dict[str, Any]] | None:
+        if self._store.get(session_id) is None:
+            return None
+        return read_events(session_id, after=after)
+
+    def record_finding(
+        self,
+        session_id: str,
+        *,
+        kind: str,
+        query: str | None = None,
+        body: str,
+        meta: dict[str, Any] | None = None,
+    ) -> CodingSession:
+        session = self._store.get(session_id)
+        if session is None:
+            raise NotFoundError("not found")
+        entry = self.research_cache.put(
+            repo=session.repo,
+            kind=kind,
+            query=query or session.task,
+            body=body,
+            meta={**(meta or {}), "sessionId": session.id},
+        )
+        session.logs.append(f"cache_put:{kind}:{entry.key[:12]}")
+        session.updated_at = time.time()
+        return self._store.put(session)
+
+    def invalidate_cache(self, *, repo: str | None = None) -> int:
+        return self.research_cache.invalidate(repo=repo)
+
+    def submit_ask(
+        self,
+        session_id: str,
+        *,
+        question: str,
+        options: list[str],
+        recommended: str | None = None,
+        phase: str | None = None,
+        skill: str | None = None,
+    ) -> CodingSession:
+        """CLI/adapter reports a user ask. May auto-resolve or park waiting_for_user."""
+        session = self._store.get(session_id)
+        if session is None:
+            raise NotFoundError("not found")
+        if session.status in {"cancelled", "completed", "unavailable"}:
+            raise BadRequestError(f"session not active ({session.status})")
+        self._expire_if_needed(session)
+
+        q = (question or "").strip()
+        if not q:
+            raise BadRequestError("question required")
+        opts = [str(o).strip() for o in options if str(o).strip()]
+        if not opts:
+            raise BadRequestError("options required")
+        rec = (recommended or opts[0]).strip()
+        if rec not in opts:
+            opts = [rec, *opts]
+        ph = (phase or session.session_policy.phase).strip().lower()
+        if ph == "merge":
+            raise BadRequestError(
+                "merge asks are not supported here — use Merge Manager (human-only)"
+            )
+
+        resolution = resolve_ask(
+            session.session_policy,
+            phase=ph,
+            options=opts,
+            recommended=rec,
+        )
+        if resolution.wait:
+            session.pending_prompt = PendingPrompt(
+                question=q,
+                options=opts,
+                recommended=rec,
+                phase=ph,
+                skill=(skill or None),
+                timeout_sec=session.session_policy.wait_timeout_sec,
+            )
+            session.status = "waiting_for_user"
+            log.info(
+                "ask waiting_for_user session_id=%s phase=%s option_count=%s",
+                session_id,
+                ph,
+                len(opts),
+            )
+            session.logs.append(
+                f"waiting_for_user phase={ph} recommended={rec!r} "
+                f"options={opts} skill={skill or '-'}"
+            )
+        else:
+            choice = resolution.choice or rec
+            session.last_answer = choice
+            session.pending_prompt = None
+            if session.status == "waiting_for_user":
+                session.status = "running"
+            log.info(
+                "ask auto_resolved session_id=%s phase=%s reason=%s",
+                session_id,
+                ph,
+                resolution.reason,
+            )
+            session.logs.append(
+                f"ask_auto_resolved phase={ph} choice={choice!r} "
+                f"reason={resolution.reason}"
+            )
+        session.session_policy.phase = ph  # type: ignore[assignment]
+        session.updated_at = time.time()
+        return self._store.put(session)
+
+    def answer(
+        self,
+        session_id: str,
+        *,
+        choice: str | None = None,
+        use_recommended: bool = False,
+    ) -> CodingSession:
+        session = self._store.get(session_id)
+        if session is None:
+            raise NotFoundError("not found")
+        self._expire_if_needed(session)
+        if session.status != "waiting_for_user" or session.pending_prompt is None:
+            raise BadRequestError("session is not waiting for a user answer")
+        pending = session.pending_prompt
+        if use_recommended or not (choice or "").strip():
+            selected = pending.recommended
+        else:
+            selected = choice.strip()
+        if selected not in pending.options:
+            raise BadRequestError(
+                f"choice must be one of: {pending.options}"
+            )
+        session.last_answer = selected
+        session.pending_prompt = None
+        session.status = "running"
+        log.info(
+            "user_answered session_id=%s phase=%s",
+            session_id,
+            pending.phase,
+        )
+        session.logs.append(
+            f"user_answered phase={pending.phase} choice={selected!r}"
+        )
+        session.updated_at = time.time()
+        return self._store.put(session)
+
+    def _expire_if_needed(self, session: CodingSession) -> None:
+        pending = session.pending_prompt
+        if (
+            session.status != "waiting_for_user"
+            or pending is None
+            or not pending.expired
+        ):
+            return
+        # Timeout: apply recommended so analysis/code does not hang forever
+        session.last_answer = pending.recommended
+        session.pending_prompt = None
+        session.status = "running"
+        session.logs.append(
+            f"ask_timeout_auto_recommended phase={pending.phase} "
+            f"choice={pending.recommended!r}"
+        )
+        session.updated_at = time.time()
+        self._store.put(session)
+
+    def get_session(self, session_id: str) -> CodingSession | None:
+        session = self._store.get(session_id)
+        if session is not None:
+            self._expire_if_needed(session)
+            return self._store.get(session_id)
+        return None
+
+    def list_sessions(self, *, limit: int = 50) -> list[CodingSession]:
+        return self._store.list(limit=limit)
+
+    def cancel_session(self, session_id: str) -> CodingSession | None:
+        session = self._store.get(session_id)
+        if session is None:
+            return None
+        if session.status in {"completed", "cancelled"}:
+            return session
+        session.status = "cancelled"
+        session.updated_at = time.time()
+        session.logs.append("cancelled by operator")
+        log.info("cancel_session session_id=%s repo=%s", session_id, session.repo or "-")
+        self.runtime.cancel(session.id)
+        self.spawn_queue.mark_done(session.id)
+        if session.repo:
+            self.lease.release(session.repo, session.id)
+        if session.worktree_path and self.worktree_shared_with_live(session):
+            session.logs.append("worktree kept (in use by another live session)")
+            log.info(
+                "cancel keeps worktree session_id=%s path=%s",
+                session.id,
+                session.worktree_path,
+            )
+            session.worktree_path = None
+        elif session.worktree_path and session.repo_root:
+            try:
+                self.worktrees.remove(
+                    repo_root=session.repo_root, worktree_path=session.worktree_path
+                )
+                session.logs.append("worktree removed")
+            except Exception as exc:  # noqa: BLE001 — best-effort cleanup
+                session.logs.append(f"worktree cleanup warning: {exc}")
+            session.worktree_path = None
+        return session
+
+    def session_logs(self, session_id: str, *, limit: int = 100) -> list[str] | None:
+        session = self._store.get(session_id)
+        if session is None:
+            return None
+        return session.logs[-max(1, min(limit, 500)) :]
+
+
+def default_registry() -> CodingBackendRegistry:
+    return CodingBackendRegistry()

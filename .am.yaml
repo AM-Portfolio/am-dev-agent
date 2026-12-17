@@ -1,0 +1,4 @@
+name: am-dev-agent
+kind: service
+language: python
+notes: In-dev coding agent (CLI adapters). Jarvis is BFF/dashboard only.

@@ -1,0 +1,32 @@
+[project]
+name = "am-dev-agent"
+version = "0.1.0"
+description = "AM in-dev coding agent — CLI backends, Hub-only MCP, Vault secrets"
+requires-python = ">=3.11"
+dependencies = [
+  "fastapi>=0.110,<1",
+  "uvicorn[standard]>=0.27,<1",
+  "pydantic>=2.0,<3",
+  "PyJWT>=2.8,<3",
+  "requests>=2.31,<3",
+  "python-dotenv>=1.0,<2",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "httpx>=0.27"]
+mcp = ["mcp>=1.0,<2"]
+temporal = ["temporalio>=1.7,<2"]
+
+[project.scripts]
+am-dev-agent = "am_dev_agent.app:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/am_dev_agent"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

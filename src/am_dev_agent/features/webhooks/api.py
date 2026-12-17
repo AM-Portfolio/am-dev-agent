@@ -1,0 +1,211 @@
+"""Webhook ingress — HMAC-signed work admission (not Keycloak roles)."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+from typing import Any
+
+from fastapi import APIRouter, Header, HTTPException, Request, status
+from fastapi.responses import JSONResponse
+
+from am_dev_agent.adapters.intake.models import WorkRequest
+from am_dev_agent.features.webhooks.models import N8nWorkBody, WebhookWorkBody
+from am_dev_agent.shared.config import bypass_auth, webhook_max_body, webhook_secret
+from am_dev_agent.shared.deps import AppDeps
+from am_dev_agent.shared.errors import BadRequestError, NotFoundError
+from am_dev_agent.shared.logging_setup import get_logger
+
+router = APIRouter(tags=["webhooks"])
+log = get_logger("webhooks")
+
+
+def _deps(request: Request) -> AppDeps:
+    return request.app.state.deps
+
+
+def _verify_signature(raw: bytes, signature: str | None) -> None:
+    secret = webhook_secret()
+    if not secret:
+        if bypass_auth():
+            log.debug("webhook signature skipped (bypass_auth, no secret)")
+            return
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="DEV_AGENT_WEBHOOK_SECRET not configured",
+        )
+    if not signature:
+        log.warning("webhook signature missing")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="missing X-AM-Signature",
+        )
+    sig = signature.strip()
+    if sig.lower().startswith("sha256="):
+        sig = sig.split("=", 1)[1].strip()
+    expected = hmac.new(secret.encode("utf-8"), raw, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, sig):
+        log.warning("webhook signature invalid")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="invalid webhook signature",
+        )
+    log.debug("webhook signature ok bytes=%s", len(raw))
+
+
+def _http(exc: Exception) -> HTTPException:
+    if isinstance(exc, NotFoundError):
+        return HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
+    if isinstance(exc, BadRequestError):
+        return HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+    return HTTPException(status_code=500, detail=str(exc))
+
+
+async def _read_body(request: Request) -> bytes:
+    raw = await request.body()
+    if len(raw) > webhook_max_body():
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail="webhook body too large",
+        )
+    return raw
+
+
+@router.post("/api/v1/dev-agent/webhooks/work")
+async def webhook_work(
+    request: Request,
+    x_am_signature: str | None = Header(default=None, alias="X-AM-Signature"),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> JSONResponse:
+    raw = await _read_body(request)
+    _verify_signature(raw, x_am_signature)
+    try:
+        data = json.loads(raw.decode("utf-8") or "{}")
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail="invalid JSON body"
+        ) from exc
+    try:
+        body = WebhookWorkBody.model_validate(data)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+
+    key = (idempotency_key or body.idempotencyKey or "").strip() or None
+    if not key:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="idempotencyKey required for webhook ingress",
+        )
+
+    req = WorkRequest(
+        source="webhook",
+        backend=body.backend,
+        task=body.task,
+        requester=body.requester or "webhook",
+        repo=body.repo,
+        autonomy=body.autonomy,
+        phase=body.phase,
+        wait_timeout_sec=body.wait_timeout_sec,
+        gates=body.gates,
+        skills=body.skills,
+        priority=body.priority,
+        idempotency_key=key,
+        callback_url=body.callbackUrl,
+        external_ref=body.externalRef,
+    )
+    try:
+        result = _deps(request).intake.accept(req)
+    except (BadRequestError, NotFoundError) as exc:
+        log.warning("webhook_work rejected: %s", exc)
+        raise _http(exc) from exc
+
+    log.info(
+        "webhook_work accepted session_id=%s reused=%s backend=%s",
+        result.session_id,
+        result.reused,
+        body.backend,
+    )
+    return JSONResponse(
+        status_code=status.HTTP_202_ACCEPTED,
+        content={
+            "sessionId": result.session_id,
+            "status": result.status,
+            "reused": result.reused,
+            "item": result.item,
+            "queue": result.queue,
+            "source": "webhook",
+        },
+    )
+
+
+@router.post("/api/v1/dev-agent/webhooks/n8n")
+async def webhook_n8n(
+    request: Request,
+    x_am_signature: str | None = Header(default=None, alias="X-AM-Signature"),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+) -> JSONResponse:
+    raw = await _read_body(request)
+    _verify_signature(raw, x_am_signature)
+    try:
+        data = json.loads(raw.decode("utf-8") or "{}")
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail="invalid JSON body"
+        ) from exc
+    # n8n often wraps under "body" or flattens
+    if isinstance(data.get("body"), dict):
+        data = {**data, **data["body"]}
+    try:
+        body = N8nWorkBody.model_validate(data)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+
+    key = (idempotency_key or body.idempotencyKey or "").strip() or None
+    if not key:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="idempotencyKey required for webhook ingress",
+        )
+
+    req = WorkRequest(
+        source="webhook",
+        backend=body.backend or "codex",
+        task=body.task,
+        requester=body.requester or "n8n",
+        repo=body.repo,
+        autonomy=body.autonomy,
+        phase=body.phase,
+        priority=body.priority,
+        idempotency_key=key,
+        callback_url=body.callbackUrl,
+        external_ref=body.externalRef or "n8n",
+    )
+    try:
+        result = _deps(request).intake.accept(req)
+    except (BadRequestError, NotFoundError) as exc:
+        log.warning("webhook_n8n rejected: %s", exc)
+        raise _http(exc) from exc
+
+    log.info(
+        "webhook_n8n accepted session_id=%s reused=%s backend=%s",
+        result.session_id,
+        result.reused,
+        body.backend or "codex",
+    )
+    return JSONResponse(
+        status_code=status.HTTP_202_ACCEPTED,
+        content={
+            "sessionId": result.session_id,
+            "status": result.status,
+            "reused": result.reused,
+            "item": result.item,
+            "queue": result.queue,
+            "source": "webhook",
+            "via": "n8n",
+        },
+    )

@@ -1,0 +1,167 @@
+"""Coding session types + local start helper (adapter edge)."""
+
+from __future__ import annotations
+
+import shutil
+import time
+from dataclasses import dataclass, field
+from typing import Any, Protocol
+
+from am_dev_agent.adapters.session_policy.policy import (
+    PendingPrompt,
+    SessionPolicy,
+    default_session_policy,
+)
+from am_dev_agent.adapters.session_store.memory import MemorySessionStore
+from am_dev_agent.shared.config import catalog_policy, coding_dry_run, hub_sse_url
+
+
+@dataclass(slots=True)
+class CodingSession:
+    id: str
+    backend: str
+    task: str
+    status: str
+    requester: str
+    created_at: float
+    updated_at: float
+    repo: str | None = None
+    logs: list[str] = field(default_factory=list)
+    error: str | None = None
+    available: bool = True
+    policy: dict[str, Any] = field(default_factory=catalog_policy)
+    worktree_path: str | None = None
+    repo_root: str | None = None
+    branch: str | None = None
+    base_sha: str | None = None
+    changed_files: list[str] = field(default_factory=list)
+    touched_symbols: list[str] = field(default_factory=list)
+    touched_contracts: list[str] = field(default_factory=list)
+    flags: list[str] = field(default_factory=list)
+    merge_state: str | None = None
+    pr_url: str | None = None
+    peer_blockers: list[str] = field(default_factory=list)
+    context_seed: str | None = None
+    cache_hits: list[str] = field(default_factory=list)
+    session_policy: SessionPolicy = field(default_factory=default_session_policy)
+    pending_prompt: PendingPrompt | None = None
+    last_answer: str | None = None
+    slug: str | None = None
+    result: dict[str, Any] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "backend": self.backend,
+            "task": self.task,
+            "status": self.status,
+            "requester": self.requester,
+            "createdAt": self.created_at,
+            "updatedAt": self.updated_at,
+            "repo": self.repo,
+            "error": self.error,
+            "available": self.available,
+            "policy": {
+                **self.policy,
+                "interaction": self.session_policy.to_dict(),
+            },
+            "logCount": len(self.logs),
+            "worktreePath": self.worktree_path,
+            "repoRoot": self.repo_root,
+            "branch": self.branch,
+            "slug": self.slug,
+            "result": self.result,
+            "baseSha": self.base_sha,
+            "changedFiles": list(self.changed_files),
+            "touchedSymbols": list(self.touched_symbols),
+            "touchedContracts": list(self.touched_contracts),
+            "flags": list(self.flags),
+            "mergeState": self.merge_state,
+            "prUrl": self.pr_url,
+            "peerBlockers": list(self.peer_blockers),
+            "contextSeed": self.context_seed,
+            "cacheHits": list(self.cache_hits),
+            "pendingPrompt": (
+                self.pending_prompt.to_dict() if self.pending_prompt else None
+            ),
+            "lastAnswer": self.last_answer,
+            "phase": self.session_policy.phase,
+            "suggestedSkills": list(self.session_policy.suggested_skills),
+        }
+
+
+class CodingBackendAdapter(Protocol):
+    backend_id: str
+    title: str
+    kind: str
+
+    def probe(self) -> dict[str, Any]: ...
+
+    def start(
+        self,
+        *,
+        task: str,
+        requester: str,
+        repo: str | None = None,
+        store: MemorySessionStore,
+        session_id: str | None = None,
+    ) -> CodingSession: ...
+
+
+def which_any(*names: str) -> str | None:
+    for name in names:
+        path = shutil.which(name)
+        if path:
+            return path
+    return None
+
+
+def start_local_session(
+    *,
+    backend_id: str,
+    task: str,
+    requester: str,
+    repo: str | None,
+    store: MemorySessionStore,
+    available: bool,
+    probe_note: str,
+    session_id: str | None = None,
+) -> CodingSession:
+    now = time.time()
+    if not available:
+        status = "unavailable"
+        logs = [
+            probe_note,
+            "CLI/service not found — install or set DEV_AGENT_*_BIN / *_URL / *_LOCAL.",
+        ]
+    elif coding_dry_run():
+        status = "running"
+        logs = [
+            probe_note,
+            "DEV_AGENT_CODING_DRY_RUN=1 — local dry session (no subprocess).",
+            f"Hub-only MCP: {hub_sse_url()}",
+            "Catalog: skills+rules only; secrets via Vault/Hub paths.",
+            f"Task: {task}",
+        ]
+    else:
+        status = "queued"
+        logs = [
+            probe_note,
+            "Dry-run off — session queued for local spawn (operator).",
+            f"Hub-only MCP: {hub_sse_url()}",
+            f"Task: {task}",
+        ]
+    session = CodingSession(
+        id=session_id or store.new_id(),
+        backend=backend_id,
+        task=task,
+        status=status,
+        requester=requester,
+        created_at=now,
+        updated_at=now,
+        repo=repo,
+        logs=logs,
+        available=available,
+        error=None if available else "backend_unavailable",
+    )
+    return store.put(session)

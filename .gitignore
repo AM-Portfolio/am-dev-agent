@@ -1,0 +1,25 @@
+# Local env / secrets
+.env
+.env.*
+!.env.example
+
+# Python
+.venv/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+dist/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.log
+
+# Local process logs (DEV_AGENT_FILE_LOG=1)
+logs/
