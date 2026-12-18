@@ -353,19 +353,28 @@ def cliq_session_action_execute(
     cur = coding.get_session(session_id)
     if cur is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="session not found")
-    if cur.status == "paused":
-        session = coding.resume_session(session_id)
-    elif cur.work_id:
-        wi = coding.work_store.get(cur.work_id)
-        if wi is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="work item not found")
-        session = coding.launch_work_stage(
-            wi, "implement", requester="cliq", backend=cur.backend
+    if cur.status in {"queued", "running"}:
+        return HTMLResponse(
+            f"<html><body style='font-family:system-ui;padding:32px'><h3>Already Approved</h3>"
+            f"<p><b>{escape(cur.repo or '-')}</b> ({escape(cur.branch or '-')}) is already <b>{escape(cur.status)}</b>.</p></body></html>"
         )
-    else:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"session status={cur.status} cannot be approved",
+    try:
+        if cur.status == "paused":
+            session = coding.resume_session(session_id)
+        elif cur.work_id:
+            wi = coding.work_store.get(cur.work_id)
+            if wi is None:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="work item not found")
+            session = coding.launch_work_stage(
+                wi, "implement", requester="cliq", backend=cur.backend
+            )
+        else:
+            raise BadRequestError(f"session status={cur.status} cannot be approved")
+    except (BadRequestError, ConflictError, GuardrailBlockedError) as exc:
+        return HTMLResponse(
+            f"<html><body style='font-family:system-ui;padding:32px'><h3>Cannot Approve</h3>"
+            f"<p>{escape(str(exc))}</p></body></html>",
+            status_code=status.HTTP_409_CONFLICT,
         )
     coding.temporal.record_stage(
         session.work_id or session.id, stage="approval", status="approved", detail="via=cliq"
