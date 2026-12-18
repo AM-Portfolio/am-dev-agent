@@ -155,10 +155,85 @@ def test_remote_cancel_patches_status_and_does_not_touch_local_disk(tmp_path) ->
     assert store.get(SID).status == "cancelled"
     assert runtime.calls == []  # never runtime.cancel: the worker stops itself
     assert worktrees.calls == []  # never worktrees.remove: the pod's disk goes with it
-    assert lease.occupants("am-x") == []
-    assert queue.stats()["running"] == 0
+    # The worker is alive (stopping its CLI, final push): it keeps the lease and slot and
+    # frees both when it exits. Freeing them here would let a rebase race its push.
+    assert [o.session_id for o in lease.occupants("am-x")] == [SID]
+    assert queue.stats()["running"] == 1
     assert store.get(SID).worktree_path == "/workspace/wt-am-x-feat-x"  # pod path untouched
     assert any("cancelled" in line for line in store.get(SID).logs)
+
+
+def _cancel_setup(status: str):
+    store, queue, lease = MemorySessionStore(), GlobalSpawnQueue(), MemoryRepoLease()
+    reg = CodingBackendRegistry(
+        store=store, lease=lease, worktrees=RecordingWorktrees(), temporal=InProcessCoordinator(),
+        runtime=RecordingRuntime(), spawn_queue=queue,
+    )
+    store.put(_session(status=status))
+    lease.acquire("am-x", SID)  # taken by the dispatch loop / held by the worker
+    queue.admit(SID, repo="am-x")
+    queue.mark_running(SID)
+    return reg, store, queue, lease
+
+
+@pytest.mark.parametrize("status", ["running", "waiting_for_user"])
+def test_rebase_after_cancel_waits_for_the_worker_to_exit(status) -> None:
+    reg, store, queue, lease = _cancel_setup(status)
+    disp = FakeDispatcher()
+    merge = _merge(store, dispatcher=disp, lease=lease)
+    reg.cancel_session(SID)
+    assert store.get(SID).status == "cancelled"
+    with pytest.raises(BadRequestError, match="worker"):
+        merge.rebase_session(SID)  # its final push may still be in flight
+    assert disp.ops == []
+    lease.release("am-x", SID)  # the worker exits: frees lease and slot itself
+    queue.mark_done(SID)
+    merge.rebase_session(SID)
+    assert disp.ops == [("rebase", SID, 1)]
+
+
+@pytest.mark.parametrize("status", ["queued", "paused"])
+def test_cancel_without_a_live_worker_frees_lease_and_slot_now(status) -> None:
+    reg, store, queue, lease = _cancel_setup(status)
+    reg.cancel_session(SID)
+    assert store.get(SID).status == "cancelled"
+    assert lease.occupants("am-x") == []
+    assert queue.stats()["running"] == 0
+
+
+def test_dispatch_skip_does_not_block_lower_priority_sessions() -> None:
+    from am_dev_agent.features.coordination import dispatch_loop
+
+    class Src:
+        def has(self, repo):
+            return True
+
+    class Disp(FakeDispatcher):
+        def __init__(self):
+            super().__init__()
+            self.launched: list[str] = []
+
+        def launch(self, session):
+            self.launched.append(session.id)
+
+    store, queue, lease, disp = MemorySessionStore(), GlobalSpawnQueue(), MemoryRepoLease(), Disp()
+    store.put(_session("code-busy", status="queued", op_running="rebase", op_seq=1,
+                       op_started_at=time.time()))
+    store.put(_session("code-free", status="queued", repo="am-y", branch="feat/y"))
+    queue.admit("code-busy", repo="am-x", priority=5)
+    queue.admit("code-free", repo="am-y", priority=0)
+    attempts: dict[str, int] = {}
+    assert dispatch_loop.run_once(queue, lease, store, disp, Src(), attempts=attempts) == 1
+    assert disp.launched == ["code-free"]
+    for _ in range(2):  # later passes: still waiting, never lost
+        dispatch_loop.run_once(queue, lease, store, disp, Src(), attempts=attempts)
+    assert disp.launched == ["code-free"]
+    assert store.get("code-busy").status == "queued"
+    assert queue.stats()["queued"] == 1
+    assert lease.occupants("am-x") == [] and attempts == {}
+    store.patch("code-busy", {"op_running": None})  # op done: it launches, priority kept
+    assert dispatch_loop.run_once(queue, lease, store, disp, Src(), attempts=attempts) == 1
+    assert disp.launched == ["code-free", "code-busy"]
 
 
 def test_remote_cancel_of_a_finished_session_changes_nothing(tmp_path) -> None:

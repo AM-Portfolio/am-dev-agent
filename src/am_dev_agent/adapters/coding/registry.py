@@ -71,6 +71,7 @@ log = get_logger("coding.registry")
 # Sessions that still own a working directory; finished ones hand the worktree on.
 _LIVE_STATUSES = frozenset({"queued", "running", "waiting_for_user", "paused"})
 _WAITING = frozenset({"waiting_for_user"})
+_WORKER_ALIVE = frozenset({"running", "waiting_for_user"})  # remote: a worker pod owns these
 _CANCEL_TRIES = 3
 
 
@@ -825,28 +826,40 @@ class CodingBackendRegistry:
         )
 
     def _cancel_remote(self, session_id: str) -> CodingSession | None:
-        """Remote: mark cancelled and free the lease and queue slot. Nothing local.
+        """Remote: mark cancelled. Nothing local (no runtime.cancel, no worktree removal).
 
-        The worker sees the status (or the lost lease), stops its CLI and pushes its
-        branch; its workspace goes with the pod. No runtime.cancel, no worktree removal.
+        With a live worker (running / waiting_for_user) only the status changes: the
+        worker sees it, stops its CLI, makes its final non-forced push and then releases
+        the lease and frees the queue slot itself on every exit path. Freeing them here
+        would let a rebase op race that push. A dead worker's lease expires after its
+        TTL; the reaper (Task 11) cleans a cancelled session without pausing it.
+        Without a worker (queued / paused) the lease and slot are freed right away.
         """
-        stored = self._store.get(session_id)
-        if stored is None or stored.status not in _LIVE_STATUSES:
-            return stored
-        try:
-            session = self._store.patch(
-                session_id,
-                {"status": "cancelled"},
-                expect_status=_LIVE_STATUSES,
-                append_logs=["cancelled by operator"],
+        for _ in range(_CANCEL_TRIES):
+            stored = self._store.get(session_id)
+            if stored is None or stored.status not in _LIVE_STATUSES:
+                return stored
+            worker_alive = stored.status in _WORKER_ALIVE
+            try:
+                session = self._store.patch(
+                    session_id,
+                    {"status": "cancelled"},
+                    # same group as read: queued -> running must not slip through as "no worker"
+                    expect_status=_WORKER_ALIVE if worker_alive else _LIVE_STATUSES - _WORKER_ALIVE,
+                    append_logs=["cancelled by operator"],
+                )
+            except ConflictError:  # moved meanwhile: look again
+                continue
+            log.info(
+                "cancel_session remote session_id=%s repo=%s worker_alive=%s",
+                session_id, session.repo or "-", worker_alive,
             )
-        except ConflictError:  # finished or cancelled meanwhile
-            return self._store.get(session_id)
-        log.info("cancel_session remote session_id=%s repo=%s", session_id, session.repo or "-")
-        self.spawn_queue.mark_done(session.id)
-        if session.repo:
-            self.lease.release(session.repo, session.id)
-        return session
+            if not worker_alive:
+                self.spawn_queue.mark_done(session.id)
+                if session.repo:
+                    self.lease.release(session.repo, session.id)
+            return session
+        raise ConflictError(f"session {session_id} kept changing while cancelling")
 
     def _patch_delta(
         self,

@@ -167,11 +167,14 @@ def legacy_store(request, tmp_path):
         root = tmp_path / "sessions"
         holder = {"store": FilesystemSessionStore(root=root)}
 
-        def strip(sid):
+        def strip(sid, null=False):
             path = next(p for p in root.glob("*.json") if json.loads(p.read_text("utf-8"))["id"] == sid)
             doc = json.loads(path.read_text("utf-8"))
             for k in _OP_KEYS:
-                doc.pop(k, None)
+                if null:
+                    doc[k] = None
+                else:
+                    doc.pop(k, None)
             path.write_text(json.dumps(doc), encoding="utf-8")
             holder["store"] = FilesystemSessionStore(root=root)  # reload from disk
             return holder["store"]
@@ -179,14 +182,33 @@ def legacy_store(request, tmp_path):
         return holder["store"], strip
     store = build_store(request, tmp_path)
 
-    def strip_pg(sid):
+    def strip_pg(sid, null=False):
         with store._pool.connection() as conn:
-            conn.execute(
-                "update sessions set data = data - %s::text[] where id = %s", (list(_OP_KEYS), sid)
-            )
+            if null:  # explicit JSON null, not a missing key
+                conn.execute(
+                    "update sessions set data = data || jsonb_build_object("
+                    "'op_running', null, 'op_seq', null, 'op_started_at', null, 'op_result', null) "
+                    "where id = %s", (sid,),
+                )
+            else:
+                conn.execute(
+                    "update sessions set data = data - %s::text[] where id = %s", (list(_OP_KEYS), sid)
+                )
         return store
 
     return store, strip_pg
+
+
+def test_expect_fields_treat_explicit_json_null_like_a_missing_key(legacy_store):
+    store, strip = legacy_store
+    store.put(make_session("code-null1", status="coding_done"))
+    store = strip("code-null1", null=True)
+    assert store.get("code-null1").op_seq == 0  # what a load reads
+    out = store.patch(
+        "code-null1", {"op_running": "rebase", "op_seq": 1},
+        expect_fields={"op_running": None, "op_seq": 0},
+    )
+    assert out.op_seq == 1
 
 
 def test_expect_fields_match_codec_defaults_on_rows_without_the_keys(legacy_store):

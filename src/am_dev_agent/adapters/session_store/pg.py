@@ -43,7 +43,11 @@ _PATCH = (
 )
 # expect_fields: a missing key reads as the codec's default for it (e.g. op_seq 0 on rows
 # written before op_seq existed), exactly as a load would. Keys go in as parameters too.
-_GUARD = " and coalesce(data -> %(gk{i})s::text, %(gd{i})s::jsonb) = %(gv{i})s::jsonb"
+# An explicit JSON null reads like a missing key (the codec maps both to the default).
+_GUARD = (
+    " and coalesce(nullif(data -> %(gk{i})s::text, 'null'::jsonb), %(gd{i})s::jsonb)"
+    " = %(gv{i})s::jsonb"
+)
 _CLAIM = (
     "update sessions set status = %(to)s, updated_at = %(ts)s, version = version + 1, "
     "data = data || jsonb_build_object('status', %(to)s::text, 'updated_at', %(ts)s::double precision) "

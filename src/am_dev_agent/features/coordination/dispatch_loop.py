@@ -30,6 +30,7 @@ class _Outcome(Enum):
     LAUNCHED = "launched"
     DROPPED = "dropped"  # stale queue entry; removed, keep going
     RETRY = "retry"  # put back; stop this pass and try again next tick
+    DEFERRED = "deferred"  # an op runs on its branch: re-admitted after this pass
 
 
 def run_once(
@@ -52,13 +53,22 @@ def run_once(
         return bool(mirrored[repo]) and len(leases.occupants(repo)) < cap
 
     launched = 0
-    waiting: set[str] = set()  # put back this pass because an op runs on their branch
-    while (item := queue.dequeue_ready(repo_occupant_ok=repo_occupant_ok)) is not None:
-        outcome = _launch(item, queue, leases, store, dispatcher, attempts, waiting)
-        if outcome is _Outcome.LAUNCHED:
-            launched += 1
-        elif outcome is _Outcome.RETRY:
-            break
+    # Waiting on an op: out of the queue for the rest of this pass (so they cannot come
+    # straight back to the head and block lower-priority sessions), re-admitted after it
+    # with their priority.
+    deferred: list[QueueItem] = []
+    try:
+        while (item := queue.dequeue_ready(repo_occupant_ok=repo_occupant_ok)) is not None:
+            outcome = _launch(item, queue, leases, store, dispatcher, attempts)
+            if outcome is _Outcome.LAUNCHED:
+                launched += 1
+            elif outcome is _Outcome.DEFERRED:
+                deferred.append(item)
+            elif outcome is _Outcome.RETRY:
+                break
+    finally:
+        for item in deferred:
+            _requeue(item, queue, store)
     # Side effects outside dequeue_ready (it may hold a lock while asking about repos).
     for repo in sorted(r for r, ok in mirrored.items() if ok is False):
         try:
@@ -84,7 +94,6 @@ def _launch(
     store: Any,
     dispatcher: Any,
     attempts: dict[str, int],
-    waiting: set[str] | None = None,
 ) -> _Outcome:
     sid = item.session_id
     session = store.get(sid)
@@ -99,11 +108,8 @@ def _launch(
                 _op_wait_logged.clear()
             _op_wait_logged.add(key)
             log.info("dispatch waits session_id=%s: %s", sid, op_note(session))
-        _requeue(item, queue, store)
-        if waiting is None or sid in waiting:
-            return _Outcome.RETRY  # came round again this pass: stop until the next tick
-        waiting.add(sid)
-        return _Outcome.DROPPED
+        queue.mark_done(sid)  # frees the running slot now; run_once re-admits after the pass
+        return _Outcome.DEFERRED
     if item.repo:
         try:
             leases.acquire(item.repo, sid)
