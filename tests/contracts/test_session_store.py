@@ -152,6 +152,61 @@ def test_expected_fields_let_exactly_one_writer_take_a_marker(store):
         assert store.get(sid).op_seq == 1
 
 
+_OP_KEYS = ("op_running", "op_seq", "op_started_at", "op_result")
+
+
+@pytest.fixture(params=["fs", "pg"])
+def legacy_store(request, tmp_path):
+    """(store, strip) where strip(sid) removes the op_* keys from the stored row,
+    as on a row written before those fields existed. Memory has no serialized rows."""
+    if request.param == "fs":
+        import json
+
+        from am_dev_agent.adapters.session_store.filesystem import FilesystemSessionStore
+
+        root = tmp_path / "sessions"
+        holder = {"store": FilesystemSessionStore(root=root)}
+
+        def strip(sid):
+            path = next(p for p in root.glob("*.json") if json.loads(p.read_text("utf-8"))["id"] == sid)
+            doc = json.loads(path.read_text("utf-8"))
+            for k in _OP_KEYS:
+                doc.pop(k, None)
+            path.write_text(json.dumps(doc), encoding="utf-8")
+            holder["store"] = FilesystemSessionStore(root=root)  # reload from disk
+            return holder["store"]
+
+        return holder["store"], strip
+    store = build_store(request, tmp_path)
+
+    def strip_pg(sid):
+        with store._pool.connection() as conn:
+            conn.execute(
+                "update sessions set data = data - %s::text[] where id = %s", (list(_OP_KEYS), sid)
+            )
+        return store
+
+    return store, strip_pg
+
+
+def test_expect_fields_match_codec_defaults_on_rows_without_the_keys(legacy_store):
+    store, strip = legacy_store
+    store.put(make_session("code-old1", status="coding_done"))
+    store = strip("code-old1")
+    out = store.patch(
+        "code-old1", {"op_running": "rebase", "op_seq": 1},
+        expect_fields={"op_running": None, "op_seq": 0, "op_result": None, "op_started_at": None},
+    )
+    assert (out.op_running, out.op_seq) == ("rebase", 1)
+
+
+def test_conflict_message_names_only_the_keys_that_differ(store):
+    store.put(make_session("code-msg1", status="coding_done"))
+    with pytest.raises(ConflictError) as info:
+        store.patch("code-msg1", {}, expect_fields={"op_running": None, "op_seq": 5})
+    assert "op_seq" in str(info.value) and "op_running" not in str(info.value)
+
+
 def test_patch_unknown_id_raises_not_found(store):
     with pytest.raises(NotFoundError):
         store.patch("code-nope", {"status": "running"})

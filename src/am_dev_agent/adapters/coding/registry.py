@@ -14,6 +14,7 @@ from am_dev_agent.adapters.coding.codex import CodexAdapter
 from am_dev_agent.adapters.coding.hermes import HermesAdapter
 from am_dev_agent.adapters.coding.openhands import OpenHandsAdapter
 from am_dev_agent.adapters.coding.checkpoint import build_handoff, read_checkpoint
+from am_dev_agent.adapters.coding.op_marker import op_live, op_note
 from am_dev_agent.adapters.coding.remote_session import new_remote_session
 from am_dev_agent.adapters.coding.session_fields import delta, draft
 from am_dev_agent.adapters.coding.runtime import (
@@ -683,6 +684,8 @@ class CodingBackendRegistry:
             raise NotFoundError("not found")
         if session.status != "paused":
             raise BadRequestError(f"only a paused session can resume (status={session.status})")
+        if op_live(session):  # the op rewrites the branch the worker would push to
+            raise BadRequestError(f"cannot resume: {op_note(session)}; resume after it finishes")
         target = (backend or session.backend).strip()
         if self._adapters.get(target) is None:
             raise NotFoundError(f"unknown backend: {target}")

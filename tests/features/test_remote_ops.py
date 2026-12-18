@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import subprocess
-import threading
 import time
 from pathlib import Path
 
@@ -218,31 +217,6 @@ def test_remote_rebase_launches_op_job_once() -> None:
     assert first.op_running == "rebase" and second.op_running == "rebase"
     assert store.get(SID).op_seq == 1
     assert worktrees.calls == []
-
-
-def test_remote_rebase_concurrent_requests_launch_once() -> None:
-    for r in range(20):
-        sid = f"code-race{r}"
-        store, disp = MemorySessionStore(), FakeDispatcher()
-        store.put(_session(sid))
-        merge = _merge(store, dispatcher=disp)
-        barrier = threading.Barrier(2)
-        errors: list[BaseException] = []
-
-        def go() -> None:
-            try:
-                barrier.wait(5)
-                merge.rebase_session(sid)
-            except BaseException as exc:  # noqa: BLE001
-                errors.append(exc)
-
-        threads = [threading.Thread(target=go) for _ in range(2)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join(10)
-        assert errors == []
-        assert disp.ops == [("rebase", sid, 1)], f"round {r}: {disp.ops}"
 
 
 def test_remote_rebase_after_completion_launches_again() -> None:
@@ -520,6 +494,241 @@ def test_run_op_rebase_never_overwrites_a_branch_that_moved(tmp_path) -> None:
     assert up.remote_sha("feat/x") == moved[0]  # the late commit survives
     after = store.get(SID)
     assert after.op_result["status"] == "failed" and after.op_running is None
+
+
+# --------------------------------------------------------------------------- review fixes
+
+
+class StaleReadStore:
+    """get() always returns the snapshot taken at construction (two requests that read
+    before either wrote); patch goes to the real store. Only the CAS can stop a 2nd launch."""
+
+    def __init__(self, inner: MemorySessionStore, sid: str) -> None:
+        import copy
+
+        self.inner = inner
+        self.snap = copy.deepcopy(inner.get(sid))
+
+    def get(self, sid):
+        import copy
+
+        return copy.deepcopy(self.snap)
+
+    def list(self, **kw):
+        return self.inner.list(**kw)
+
+    def patch(self, *a, **kw):
+        return self.inner.patch(*a, **kw)
+
+
+def test_rebase_marker_is_compare_and_set_on_a_stale_read() -> None:
+    inner, disp = MemorySessionStore(), FakeDispatcher()
+    inner.put(_session())
+    merge = _merge(StaleReadStore(inner, SID), dispatcher=disp)
+    merge.rebase_session(SID)
+    merge.rebase_session(SID)  # same stale snapshot: op_running None, op_seq 0
+    assert disp.ops == [("rebase", SID, 1)]
+    assert inner.get(SID).op_seq == 1
+
+
+class CopyingStore(MemorySessionStore):
+    """get() returns a copy, as the pg store does (memory hands out the live object)."""
+
+    def get(self, session_id):
+        import copy
+
+        found = super().get(session_id)
+        return copy.deepcopy(found) if found is not None else None
+
+
+class Clock:
+    def __init__(self, t: float) -> None:
+        self.t = t
+
+    def __call__(self) -> float:
+        return self.t
+
+
+def test_stale_rebase_marker_is_taken_over_after_1800s() -> None:
+    store, disp, clock = MemorySessionStore(), FakeDispatcher(), Clock(10_000.0)
+    store.put(_session())
+    merge = _merge(store, dispatcher=disp)
+    merge.clock = clock
+    merge.rebase_session(SID)  # the Job then dies without clearing the marker
+    clock.t += 1799
+    merge.rebase_session(SID)
+    assert disp.ops == [("rebase", SID, 1)]
+    clock.t += 2
+    out = merge.rebase_session(SID)
+    assert disp.ops == [("rebase", SID, 1), ("rebase", SID, 2)]
+    assert out.op_seq == 2 and out.op_started_at == clock.t
+
+
+def test_rebase_request_while_running_leaves_a_visible_note() -> None:
+    store, disp, clock = MemorySessionStore(), FakeDispatcher(), Clock(1_700_000_000.0)
+    store.put(_session())
+    merge = _merge(store, dispatcher=disp)
+    merge.clock = clock
+    merge.rebase_session(SID)
+    clock.t += 60
+    out = merge.rebase_session(SID)
+    assert disp.ops == [("rebase", SID, 1)]
+    assert "rebase already running since" in store.get(SID).logs[-1]
+    assert out.to_dict()["opStartedAt"] == 1_700_000_000.0
+
+
+def test_resume_is_refused_while_a_rebase_op_runs(tmp_path) -> None:
+    store, queue, lease = MemorySessionStore(), GlobalSpawnQueue(), MemoryRepoLease()
+    reg = CodingBackendRegistry(
+        store=store, lease=lease, worktrees=RecordingWorktrees(),
+        temporal=InProcessCoordinator(), runtime=RecordingRuntime(), spawn_queue=queue,
+    )
+    store.put(_session(status="paused", op_running="rebase", op_seq=1, op_started_at=time.time()))
+    with pytest.raises(BadRequestError, match="rebase"):
+        reg.resume_session(SID)
+    assert store.get(SID).status == "paused" and queue.stats()["queued"] == 0
+
+
+def test_dispatch_skips_a_queued_session_while_its_op_runs() -> None:
+    from am_dev_agent.features.coordination import dispatch_loop
+
+    class Src:
+        def has(self, repo):
+            return True
+
+    class Disp(FakeDispatcher):
+        def __init__(self):
+            super().__init__()
+            self.launched: list[str] = []
+
+        def launch(self, session):
+            self.launched.append(session.id)
+
+    store, queue, lease, disp = MemorySessionStore(), GlobalSpawnQueue(), MemoryRepoLease(), Disp()
+    store.put(_session("code-busy", status="queued", op_running="rebase", op_seq=1,
+                       op_started_at=time.time()))
+    store.put(_session("code-free", status="queued", branch="feat/y"))
+    queue.admit("code-busy", repo="am-x")
+    queue.admit("code-free", repo="am-x")
+    assert dispatch_loop.run_once(queue, lease, store, disp, Src()) == 1
+    assert disp.launched == ["code-free"]
+    assert store.get("code-busy").status == "queued"
+    assert queue.stats()["queued"] == 1  # still waiting for its turn
+    assert [o.session_id for o in lease.occupants("am-x")] == ["code-free"]
+
+
+def test_rebase_refused_while_a_cancelled_sessions_worker_still_holds_the_lease() -> None:
+    store, disp, lease = MemorySessionStore(), FakeDispatcher(), MemoryRepoLease()
+    store.put(_session(status="cancelled"))
+    lease.acquire("am-x", SID)  # worker still exiting (pushing its branch)
+    merge = _merge(store, dispatcher=disp, lease=lease)
+    with pytest.raises(BadRequestError, match="worker"):
+        merge.rebase_session(SID)
+    assert disp.ops == []
+    lease.release("am-x", SID)  # worker done
+    merge.rebase_session(SID)
+    assert disp.ops == [("rebase", SID, 1)]
+
+
+@pytest.mark.parametrize("branch", ["main", "master"])
+def test_main_and_master_are_always_refused(branch, monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("DEV_AGENT_PROD_BRANCHES", "release")
+    store, disp = MemorySessionStore(), FakeDispatcher()
+    store.put(_session(branch=branch))
+    with pytest.raises(BadRequestError):
+        _merge(store, dispatcher=disp).rebase_session(SID)
+    assert disp.ops == []
+    git = FakeGit(head_branch=branch)
+    with pytest.raises(OpRefused):
+        force_push_session_branch(
+            git, tmp_path, branch=branch, session_branch=branch, expected_sha="a" * 40,
+            prod_branches=["release"],
+        )
+    assert not any("push" in c for c in git.calls)
+
+
+def test_op_job_has_a_deadline_below_the_marker_takeover() -> None:
+    from am_dev_agent.adapters.coding.op_marker import OP_STALE_SEC
+
+    spec = op_job_manifest("rebase", SID, 1)["spec"]
+    assert spec["activeDeadlineSeconds"] == 1500 < OP_STALE_SEC
+
+
+def test_run_op_keeps_a_peer_flag_added_during_the_op(tmp_path) -> None:
+    base = tmp_path / "remotes"
+    base.mkdir()
+    up = Upstream(base)
+    fork = up.remote_sha("main")
+    up.commit("feat/x", {"local.txt": "mine\n"}, start=fork)
+    up.commit("main", {"up1.txt": "1\n"})
+    store = CopyingStore()  # like pg: run_op's copy does not see the peer's write
+    store.put(_session(base_sha=fork, flags=["rebase_required", "keep"], op_running="rebase",
+                       op_seq=1))
+
+    class PeerGit(GitRunner):
+        def run(self, args, **kw):
+            if args[:1] == ["push"]:  # a peer merge flags this session meanwhile
+                cur = store.get(SID)
+                store.patch(SID, {"flags": [*cur.flags, "peer_flag"]})
+            return super().run(args, **kw)
+
+    git = PeerGit(token="")
+    source = CloneRepoSource(base_url=base.as_uri(), prod_branches=["main", "master"], git=git)
+    deps = OpDeps(store=store, repo_source=source, git=git, workspace_root=tmp_path / "ws",
+                  prod_branches=["main", "master"])
+    assert run_op("rebase", SID, seq=1, deps=deps) == EXIT_DONE
+    assert store.get(SID).flags == ["keep", "peer_flag"]
+
+
+def test_run_op_deepens_a_shallow_checkout_when_the_fork_point_is_outside_it(tmp_path) -> None:
+    base = tmp_path / "remotes"
+    base.mkdir()
+    up = Upstream(base)
+    fork = up.commit("main", {"gone.txt": "old\n"})  # the fork point adds gone.txt
+    up.commit("feat/x", {"local.txt": "mine\n"}, start=fork)
+    _git(up.work, "checkout", "-q", "main")
+    _git(up.work, "rm", "-q", "gone.txt")  # production deletes it later
+    _git(up.work, "commit", "-q", "-m", "drop gone.txt")
+    _git(up.work, "push", "-q", "origin", "main:main")
+    for i in range(5):  # production moves well past the depth-2 window
+        main_sha = up.commit("main", {f"up{i}.txt": f"{i}\n"})
+    store = MemorySessionStore()
+    store.put(_session(base_sha=fork, op_running="rebase", op_seq=1))
+    git = GitRunner(token="")
+    source = CloneRepoSource(base_url=base.as_uri(), prod_branches=["main", "master"], git=git,
+                             depth=2)
+    deps = OpDeps(store=store, repo_source=source, git=git, workspace_root=tmp_path / "ws",
+                  prod_branches=["main", "master"], deepen_steps=(1,))
+    assert run_op("rebase", SID, seq=1, deps=deps) == EXIT_DONE
+    assert up.remote_sha("feat/x^") == main_sha
+    assert _git(up.bare, "rev-list", "--count", "main..feat/x") == "1"  # nothing replayed
+    assert "gone.txt" not in _git(up.bare, "ls-tree", "--name-only", "feat/x").split()
+    assert store.get(SID).changed_files == ["local.txt"]
+
+
+def test_run_op_refuses_when_there_is_no_common_history(tmp_path) -> None:
+    base = tmp_path / "remotes"
+    base.mkdir()
+    up = Upstream(base)
+    main_sha = up.commit("main", {"up.txt": "1\n"})
+    _git(up.work, "checkout", "-q", "--orphan", "feat/x")
+    _git(up.work, "rm", "-rq", "--cached", ".")
+    (up.work / "alone.txt").write_text("x\n", encoding="utf-8")
+    _git(up.work, "add", "alone.txt")
+    _git(up.work, "commit", "-q", "-m", "orphan")
+    _git(up.work, "push", "-q", "origin", "feat/x:feat/x")
+    orphan = up.remote_sha("feat/x")
+    store = MemorySessionStore()
+    store.put(_session(op_running="rebase", op_seq=1))
+    git = GitRunner(token="")
+    source = CloneRepoSource(base_url=base.as_uri(), prod_branches=["main", "master"], git=git,
+                             depth=2)
+    deps = OpDeps(store=store, repo_source=source, git=git, workspace_root=tmp_path / "ws",
+                  prod_branches=["main", "master"], deepen_steps=(1,))
+    assert run_op("rebase", SID, seq=1, deps=deps) == 1
+    assert up.remote_sha("feat/x") == orphan and up.remote_sha("main") == main_sha
+    result = store.get(SID).op_result
+    assert result["status"] == "failed" and "common ancestor" in result["error"]
 
 
 def test_run_session_points_ops_at_run_op(capsys) -> None:

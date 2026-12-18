@@ -9,6 +9,7 @@ from typing import Any, Callable, Protocol
 from am_dev_agent.adapters.change_tracker.overlap import OverlapClass, classify_overlap
 from am_dev_agent.adapters.change_tracker.tracker import ChangeSet, ChangeTracker
 from am_dev_agent.adapters.coding.base import CodingSession
+from am_dev_agent.adapters.coding.op_marker import op_live, op_note, protected_branches
 from am_dev_agent.adapters.git_worktree.manager import GitWorktreeManager
 from am_dev_agent.adapters.repo_lease.memory import RepoLeasePort
 from am_dev_agent.adapters.session_store.memory import MemorySessionStore
@@ -20,7 +21,6 @@ log = get_logger("merge")
 
 # A worker may push the session branch in these statuses: no rebase then.
 _WORKER_STATUSES = frozenset({"queued", "running", "waiting_for_user"})
-_OP_STALE_SEC = 1800.0  # an op marker this old belongs to a Job that died
 
 
 class PrOpener(Protocol):
@@ -82,6 +82,7 @@ class MergeManager:
     lease: RepoLeasePort | None = None
     on_peer_rebase_required: Callable[[CodingSession, CodingSession], None] | None = None
     dispatcher: Any = None  # DispatcherPort for remote ops; built on first use when None
+    clock: Callable[[], float] = time.time
 
     def refresh_changes(self, session: CodingSession) -> CodingSession:
         if execution_mode() == "remote":
@@ -437,23 +438,30 @@ class MergeManager:
 
         The op marker (op_running / op_seq) is taken with a compare-and-set patch, so of
         several concurrent requests (any replica) exactly one launches. run_op clears it.
-        A marker older than _OP_STALE_SEC (Job died before clearing it) is taken over.
+        A marker older than OP_STALE_SEC (Job died before clearing it) is taken over; a
+        request while the marker is live appends "<op> already running since <ts>".
         """
         if not session.repo or not session.branch:
             raise BadRequestError("session has no pushed branch to rebase")
-        if session.branch.casefold() in {b.casefold() for b in prod_branches()}:
+        if session.branch.casefold() in protected_branches(prod_branches()):
             raise BadRequestError(f"refusing to rebase production branch {session.branch}")
         if session.status in _WORKER_STATUSES:
             raise BadRequestError(
                 f"session is {session.status}: a worker owns the branch; rebase after it stops"
             )
-        now = time.time()
-        if session.op_running and now - (session.op_started_at or 0.0) < _OP_STALE_SEC:
-            log.info(
-                "rebase op already running session_id=%s op=%s seq=%s",
-                session.id, session.op_running, session.op_seq,
+        if self._worker_holds_lease(session):
+            raise BadRequestError(
+                f"session is {session.status} but its worker still holds the repo lease "
+                "(it may still be pushing); rebase after the worker has exited"
             )
-            return session
+        now = self.clock()
+        if op_live(session, now):
+            note = op_note(session)
+            log.info("rebase op not launched session_id=%s: %s", session.id, note)
+            try:  # visible to the operator (session logs) instead of a silent no-op
+                return self.store.patch(session.id, {}, append_logs=[note])
+            except Exception:  # noqa: BLE001 - the note is best effort
+                return session
         seq = session.op_seq + 1
         try:
             marked = self.store.patch(
@@ -484,6 +492,16 @@ class MergeManager:
             raise
         log.info("rebase op launched session_id=%s seq=%s", session.id, seq)
         return marked
+
+    def _worker_holds_lease(self, session: CodingSession) -> bool:
+        """The repo lease is held by the worker until it has exited (after its last push).
+
+        The spawn queue's running slot is not consulted: its port has no read-only
+        check (renew_running would extend it), and the worker frees it before the lease.
+        """
+        if self.lease is None or not session.repo:
+            return False
+        return any(o.session_id == session.id for o in self.lease.occupants(session.repo))
 
     def _dispatcher(self) -> Any:
         if self.dispatcher is None:

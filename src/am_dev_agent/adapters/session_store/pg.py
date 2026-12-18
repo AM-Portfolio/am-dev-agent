@@ -12,7 +12,12 @@ from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from am_dev_agent.adapters.session_store.codec import session_from_dict, session_to_dict
-from am_dev_agent.adapters.session_store.patching import prepare_expect_fields, prepare_fields
+from am_dev_agent.adapters.session_store.patching import (
+    changed_fields,
+    codec_defaults,
+    prepare_expect_fields,
+    prepare_fields,
+)
 from am_dev_agent.shared.errors import ConflictError, NotFoundError
 
 if TYPE_CHECKING:
@@ -36,8 +41,9 @@ _PATCH = (
     "where id = %(id)s and (%(st)s::text[] is null or status = any(%(st)s::text[]))"
     "{guard} returning data, version"
 )
-# expect_fields: a missing key reads as JSON null. Keys go in as parameters too.
-_GUARD = " and coalesce(data -> %(gk{i})s::text, 'null'::jsonb) = %(gv{i})s::jsonb"
+# expect_fields: a missing key reads as the codec's default for it (e.g. op_seq 0 on rows
+# written before op_seq existed), exactly as a load would. Keys go in as parameters too.
+_GUARD = " and coalesce(data -> %(gk{i})s::text, %(gd{i})s::jsonb) = %(gv{i})s::jsonb"
 _CLAIM = (
     "update sessions set status = %(to)s, updated_at = %(ts)s, version = version + 1, "
     "data = data || jsonb_build_object('status', %(to)s::text, 'updated_at', %(ts)s::double precision) "
@@ -101,23 +107,27 @@ class PgSessionStore:
             "st": sorted(expect_status) if expect_status is not None else None,
         }
         clauses = []
+        defaults = codec_defaults()
         for i, (key, value) in enumerate(sorted(guard.items())):
             params[f"gk{i}"], params[f"gv{i}"] = key, Jsonb(value)
+            params[f"gd{i}"] = Jsonb(defaults.get(key))
             clauses.append(_GUARD.format(i=i))
         sql = _PATCH.replace("{guard}", "".join(clauses))  # not format(): '{logs}' is SQL
         with self._pool.connection() as conn:
             row = conn.execute(sql, params).fetchone()
             if row is None:  # zero rows: unknown id, wrong status or a changed field
-                current = conn.execute("select status from sessions where id = %s", (session_id,)).fetchone()
+                current = conn.execute(_GET, (session_id,)).fetchone()
         if row is not None:
             return _load(*row)
         if current is None:
             raise NotFoundError("not found")
-        if params["st"] is not None and current[0] not in params["st"]:
+        stored = _load(*current)
+        if params["st"] is not None and stored.status not in params["st"]:
             raise ConflictError(
-                f"session status is {current[0]}, expected one of {params['st']}"
+                f"session status is {stored.status}, expected one of {params['st']}"
             )
-        raise ConflictError(f"session fields changed: {sorted(guard)}")
+        wrong = changed_fields(stored, guard) or sorted(guard)  # or: changed again since
+        raise ConflictError(f"session fields changed: {wrong}")
 
     def claim(self, session_id: str, *, from_status: str, to_status: str) -> bool:
         params = {"to": to_status, "ts": time.time(), "id": session_id, "from": from_status}

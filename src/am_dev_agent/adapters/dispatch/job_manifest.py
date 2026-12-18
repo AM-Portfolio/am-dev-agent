@@ -12,6 +12,7 @@ import os
 import re
 from typing import Any
 
+from am_dev_agent.adapters.coding.op_marker import OP_JOB_DEADLINE_SEC
 from am_dev_agent.shared.config import (
     env,
     mirror_pvc,
@@ -170,12 +171,15 @@ def op_job_manifest(op: str, session_id: str, attempt: int = 0) -> dict[str, Any
     The attempt is the session's op_seq; run_op does nothing unless it still matches.
     """
     seq = max(0, int(attempt))
-    return _job(
+    manifest = _job(
         job_name("dev-agent-op", op, session_id, f"a{seq}"),
         {"app": WORKER_APP, "session": session_id, "op": op},
         ["python", "-m", "am_dev_agent.worker.run_op", op, session_id, "--seq", str(seq)],
         mirror_rw=False,
     )
+    # Killed before its marker goes stale (OP_STALE_SEC): a taken-over op is never still running.
+    manifest["spec"]["activeDeadlineSeconds"] = OP_JOB_DEADLINE_SEC
+    return manifest
 
 
 def mirror_job_manifest(repo: str) -> dict[str, Any]:

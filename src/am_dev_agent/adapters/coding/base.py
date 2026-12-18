@@ -85,6 +85,7 @@ class CodingSession:
             "resumeCount": self.resume_count,
             "opRunning": self.op_running,
             "opSeq": self.op_seq,
+            "opStartedAt": self.op_started_at,
             "opResult": self.op_result,
             "vendorSessionId": self.vendor_session_id,
             "baseSha": self.base_sha,

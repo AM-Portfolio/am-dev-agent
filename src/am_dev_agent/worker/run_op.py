@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from am_dev_agent.adapters.coding.op_marker import protected_branches
 from am_dev_agent.adapters.repo_source.gitcmd import check_branch_name, check_repo_name
 from am_dev_agent.adapters.repo_source.port import remove_tree
 from am_dev_agent.shared.errors import BadRequestError, ConflictError
@@ -60,6 +61,9 @@ class OpDeps:
     prod_branches: list[str]
     tracker: Any = None  # ChangeTracker; built when None
     clock: Callable[[], float] = time.time
+    # A shallow checkout whose fork point is outside the window is deepened by these
+    # steps, then unshallowed; without a common ancestor the op refuses to rebase.
+    deepen_steps: tuple[int, ...] = (50, 200, 1000)
 
 
 # ---------------------------------------------------------------- guards
@@ -71,7 +75,7 @@ def refuse_unsafe_target(branch: str | None, *, session_branch: str | None, prod
         raise OpRefused("session has no branch to rebase")
     ref = check_branch_name(branch)
     name = ref.removeprefix("refs/heads/")
-    if name.casefold() in {p.casefold() for p in prod_branches}:
+    if name.casefold() in protected_branches(prod_branches):  # configured + main/master
         raise OpRefused(f"refusing to rewrite production branch {name}")
     if not session_branch or name != session_branch:
         raise OpRefused(f"branch {name} is not the session's own branch ({session_branch or '-'})")
@@ -118,6 +122,9 @@ def rebase_branch(session: Any, *, deps: OpDeps, dest: Path) -> tuple[dict[str, 
 
     expected = git.run(["rev-parse", f"refs/remotes/origin/{branch}"], cwd=cwd)
     git.run(["checkout", "-q", branch], cwd=cwd)
+    # Without the real fork point, rebase would replay commits production already has.
+    ensure_merge_base(git, cwd, branch=branch, prod=prod, steps=deps.deepen_steps)
+    prod_sha = git.run(["rev-parse", f"refs/remotes/origin/{prod}"], cwd=cwd)  # a deepen may move it
     base = {"base_branch": prod, "base_sha": prod_sha, "previous_head": expected}
     try:  # network: a blobless checkout fetches missing blobs while replaying
         git.run([*_GIT_ID, "rebase", "-q", f"refs/remotes/origin/{prod}"], cwd=cwd,
@@ -139,12 +146,40 @@ def rebase_branch(session: Any, *, deps: OpDeps, dest: Path) -> tuple[dict[str, 
             expected_sha=expected, prod_branches=guard,
         )
         status = "rebased"
-    fields: dict[str, Any] = {
-        "base_sha": prod_sha,
-        "flags": [f for f in session.flags if f != "rebase_required"],
-        **_changes(deps, cwd, prod_sha),
-    }
-    return {"status": status, "head": head, **base}, fields
+    # rebase_required is removed from the record as it is when written, never from our copy.
+    fields: dict[str, Any] = {"base_sha": prod_sha, **_changes(deps, cwd, prod_sha)}
+    return {"status": status, "head": head, "drop_flags": ["rebase_required"], **base}, fields
+
+
+def _merge_base(git: Any, cwd: Path, prod: str) -> str:
+    return git.run(["merge-base", "HEAD", f"refs/remotes/origin/{prod}"], cwd=cwd, check=False)
+
+
+def _is_shallow(git: Any, cwd: Path) -> bool:
+    return git.run(["rev-parse", "--is-shallow-repository"], cwd=cwd, check=False) == "true"
+
+
+def ensure_merge_base(git: Any, cwd: Path, *, branch: str, prod: str, steps: tuple[int, ...]) -> str:
+    """The fork point of HEAD and origin/<prod>, deepening a shallow checkout to find it."""
+    found = _merge_base(git, cwd, prod)
+    refspecs = [f"+refs/heads/{b}:refs/remotes/origin/{b}" for b in (prod, branch)]
+    for depth in steps:
+        if found or not _is_shallow(git, cwd):
+            break
+        log.info("no merge base for %s in the shallow checkout; deepening by %s", branch, depth)
+        git.run(["fetch", "-q", "--no-tags", f"--deepen={depth}", "origin", *refspecs],
+                cwd=cwd, network=True, timeout=_NET_TIMEOUT)
+        found = _merge_base(git, cwd, prod)
+    if not found and _is_shallow(git, cwd):
+        log.info("still no merge base for %s; fetching full history", branch)
+        git.run(["fetch", "-q", "--no-tags", "--unshallow", "origin", *refspecs],
+                cwd=cwd, network=True, timeout=_NET_TIMEOUT)
+        found = _merge_base(git, cwd, prod)
+    if not found:
+        raise BadRequestError(
+            f"no common ancestor between {branch} and {prod} even with full history; not rebasing"
+        )
+    return found
 
 
 def _conflict_files(git: Any, cwd: Path) -> list[str]:
@@ -213,27 +248,55 @@ def run_op(op: str, session_id: str, *, seq: int, deps: OpDeps) -> int:
     finally:
         remove_tree(dest)
 
+    drop_flags = result.pop("drop_flags", [])
     result = {"op": op, "seq": seq, "branch": session.branch, "at": deps.clock(), **result}
     line = f"op {op} #{seq}: {result['status']}"
     if result.get("files"):
         line += f" files={result['files']}"
     if result.get("head"):
         line += f" head={str(result['head'])[:12]}"
-    try:
-        deps.store.patch(
-            session_id,
-            {**fields, "op_running": None, "op_started_at": None, "op_result": result},
-            expect_fields={"op_running": op, "op_seq": seq},
-            append_logs=[line],
-        )
-    except ConflictError:
-        log.warning("op marker moved session_id=%s seq=%s; outcome not recorded", session_id, seq)
-        return EXIT_NOT_CLAIMABLE
-    except Exception:  # noqa: BLE001
-        log.exception("op outcome not recorded session_id=%s", session_id)
-        return EXIT_STORE_UNAVAILABLE
+    fields = {**fields, "op_running": None, "op_started_at": None, "op_result": result}
+    recorded = _record(deps.store, session_id, op, seq, fields, drop_flags, line)
+    if recorded != EXIT_DONE:
+        return recorded
     log.info("op done session_id=%s %s", session_id, line)
     return code
+
+
+_RECORD_TRIES = 3
+
+
+def _record(
+    store: Any, sid: str, op: str, seq: int, fields: dict[str, Any], drop_flags: list[str], line: str
+) -> int:
+    """Write the outcome and clear the marker. Flags are edited on the fresh record and
+    compare-and-set on the list, so a flag a peer added during the op survives."""
+    marker = {"op_running": op, "op_seq": seq}
+    for _ in range(_RECORD_TRIES):
+        write, guard = dict(fields), dict(marker)
+        try:
+            if drop_flags:
+                current = store.get(sid)
+                if current is None:
+                    return EXIT_NOT_CLAIMABLE
+                write["flags"] = [f for f in current.flags if f not in drop_flags]
+                guard["flags"] = list(current.flags)
+            store.patch(sid, write, expect_fields=guard, append_logs=[line])
+            return EXIT_DONE
+        except ConflictError:
+            try:
+                current = store.get(sid)
+            except Exception:  # noqa: BLE001
+                current = None
+            if current is None or current.op_running != op or current.op_seq != seq:
+                log.warning("op marker moved session_id=%s seq=%s; outcome not recorded", sid, seq)
+                return EXIT_NOT_CLAIMABLE
+            continue  # only the flags moved: edit them again
+        except Exception:  # noqa: BLE001
+            log.exception("op outcome not recorded session_id=%s", sid)
+            return EXIT_STORE_UNAVAILABLE
+    log.error("op outcome not recorded session_id=%s: record kept changing", sid)
+    return EXIT_STORE_UNAVAILABLE
 
 
 # ---------------------------------------------------------------- wiring

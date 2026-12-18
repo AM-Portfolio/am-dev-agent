@@ -14,6 +14,7 @@ from __future__ import annotations
 from enum import Enum
 from typing import Any
 
+from am_dev_agent.adapters.coding.op_marker import op_live, op_note
 from am_dev_agent.adapters.queue.global_queue import QueueItem
 from am_dev_agent.shared.config import dispatch_max_attempts, repo_parallel_max
 from am_dev_agent.shared.errors import ConflictError, NotFoundError
@@ -22,6 +23,7 @@ from am_dev_agent.shared.logging_setup import get_logger
 log = get_logger("dispatch.loop")
 
 _QUEUED = frozenset({"queued"})
+_op_wait_logged: set[tuple[str, int]] = set()  # log "waits for op" once per op attempt
 
 
 class _Outcome(Enum):
@@ -50,8 +52,9 @@ def run_once(
         return bool(mirrored[repo]) and len(leases.occupants(repo)) < cap
 
     launched = 0
+    waiting: set[str] = set()  # put back this pass because an op runs on their branch
     while (item := queue.dequeue_ready(repo_occupant_ok=repo_occupant_ok)) is not None:
-        outcome = _launch(item, queue, leases, store, dispatcher, attempts)
+        outcome = _launch(item, queue, leases, store, dispatcher, attempts, waiting)
         if outcome is _Outcome.LAUNCHED:
             launched += 1
         elif outcome is _Outcome.RETRY:
@@ -75,13 +78,31 @@ def _has(repo_source: Any, repo: str) -> bool | None:
 
 
 def _launch(
-    item: QueueItem, queue: Any, leases: Any, store: Any, dispatcher: Any, attempts: dict[str, int]
+    item: QueueItem,
+    queue: Any,
+    leases: Any,
+    store: Any,
+    dispatcher: Any,
+    attempts: dict[str, int],
+    waiting: set[str] | None = None,
 ) -> _Outcome:
     sid = item.session_id
     session = store.get(sid)
     if session is None or session.status != "queued":
         log.info("dispatch drops session_id=%s status=%s", sid, session.status if session else "-")
         queue.mark_done(sid)
+        return _Outcome.DROPPED
+    if op_live(session):  # an op rewrites its branch: no lease, no launch; stays queued
+        key = (sid, session.op_seq)
+        if key not in _op_wait_logged:
+            if len(_op_wait_logged) > 1000:
+                _op_wait_logged.clear()
+            _op_wait_logged.add(key)
+            log.info("dispatch waits session_id=%s: %s", sid, op_note(session))
+        _requeue(item, queue, store)
+        if waiting is None or sid in waiting:
+            return _Outcome.RETRY  # came round again this pass: stop until the next tick
+        waiting.add(sid)
         return _Outcome.DROPPED
     if item.repo:
         try:
