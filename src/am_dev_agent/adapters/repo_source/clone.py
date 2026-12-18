@@ -56,6 +56,10 @@ class CloneRepoSource:
         prod = choose_prod_branch(heads, self.prod_branches, repo=repo)
         return heads[prod]
 
+    def branch_exists(self, repo: str, branch: str) -> bool:
+        """Whether the remote has `branch` (one ls-remote; lets a caller avoid a second clone)."""
+        return check_branch_name(branch) in ls_remote_heads(self.git, remote_url(self.base_url, repo))
+
     def prepare(self, repo: str, *, dest: Path, branch: str | None = None) -> PreparedRepo:
         url = remote_url(self.base_url, repo)
         heads = ls_remote_heads(self.git, url)

@@ -23,6 +23,8 @@ from am_dev_agent.shared.logging_setup import get_logger
 log = get_logger("worker.workspace")
 
 GIB = 1024**3
+_LOCAL_GIT_TIMEOUT = 30.0
+_IN_PROGRESS = ("rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD")
 
 
 def free_bytes(path: Path) -> int:
@@ -44,6 +46,10 @@ def prepare_workspace(
     repo = check_repo_name(session.repo or "")
     dest = Path(root) / "_src" / repo
     branch = session.branch or None
+    exists = getattr(repo_source, "branch_exists", None)
+    if branch and exists is not None and not exists(repo, branch):
+        log.info("branch %s not pushed yet session_id=%s; starting from prod", branch, session.id)
+        branch = None  # decided before cloning: a new branch is cloned once
     try:
         prepared = repo_source.prepare(repo, dest=dest, branch=branch)
     except BadRequestError as exc:
@@ -105,7 +111,13 @@ class WorkspaceSaver:
         return self._unpushed
 
     def autosave(self, session: CodingSession) -> str | None:
-        """Commit and push when the tree is dirty (or an earlier push failed)."""
+        """Commit and push when the tree is dirty (or an earlier push failed).
+
+        Skipped while the CLI is mid rebase/merge/cherry-pick or has left the session
+        branch: a WIP commit there would record a half-done operation on the wrong ref.
+        """
+        if not self._safe_to_save(session):
+            return None
         sha = self._commit(
             session.worktree_path, f"wip: {session.slug or session.id} autosave"
         )
@@ -114,6 +126,27 @@ class WorkspaceSaver:
         if self._unpushed:
             self.push(session)
         return sha
+
+    def _safe_to_save(self, session: CodingSession) -> bool:
+        wt = session.worktree_path
+        if not wt or not session.branch:
+            return False
+        head = self._git.run(
+            ["symbolic-ref", "-q", "--short", "HEAD"], cwd=Path(wt), check=False,
+            timeout=_LOCAL_GIT_TIMEOUT,
+        ).strip()
+        if head != session.branch:
+            log.info("autosave skipped session_id=%s: HEAD is %r", session.id, head or "detached")
+            return False
+        git_dir = self._git.run(
+            ["rev-parse", "--absolute-git-dir"], cwd=Path(wt), check=False,
+            timeout=_LOCAL_GIT_TIMEOUT,
+        ).strip()
+        busy = [m for m in _IN_PROGRESS if git_dir and (Path(git_dir) / m).exists()]
+        if busy:
+            log.info("autosave skipped session_id=%s: %s in progress", session.id, busy[0])
+            return False
+        return True
 
     def commit(self, session: CodingSession, why: str) -> str | None:
         sha = self._commit(session.worktree_path, f"wip: {session.slug or session.id} {why}")

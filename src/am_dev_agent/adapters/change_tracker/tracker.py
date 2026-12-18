@@ -11,6 +11,8 @@ from am_dev_agent.shared.logging_setup import get_logger
 
 log = get_logger("change_tracker")
 
+_GIT_TIMEOUT_SEC = 60
+
 
 @dataclass(slots=True)
 class ChangeSet:
@@ -96,9 +98,14 @@ class ChangeTracker:
         args = ["git", "diff", "--name-only"]
         if base_sha and base_sha not in {"dry-run", "dry-run-rebased"}:
             args.append(base_sha)
-        proc = subprocess.run(
-            args, cwd=str(wt), capture_output=True, text=True, check=False
-        )
+        try:
+            proc = subprocess.run(
+                args, cwd=str(wt), capture_output=True, text=True, check=False,
+                timeout=_GIT_TIMEOUT_SEC,
+            )
+        except subprocess.TimeoutExpired:
+            log.warning("git diff timed out worktree=%s", wt)
+            return []
         if proc.returncode != 0:
             return []
         return sorted({ln.strip() for ln in proc.stdout.splitlines() if ln.strip()})
@@ -107,9 +114,14 @@ class ChangeTracker:
         args = ["git", "diff", "-U0"]
         if base_sha and base_sha not in {"dry-run", "dry-run-rebased"}:
             args.append(base_sha)
-        proc = subprocess.run(
-            args, cwd=str(wt), capture_output=True, text=True, check=False
-        )
+        try:
+            proc = subprocess.run(
+                args, cwd=str(wt), capture_output=True, text=True, check=False,
+                timeout=_GIT_TIMEOUT_SEC,
+            )
+        except subprocess.TimeoutExpired:
+            log.warning("git diff timed out worktree=%s", wt)
+            return ""
         return proc.stdout or ""
 
     def _symbols_from_diff(self, diff: str) -> list[str]:

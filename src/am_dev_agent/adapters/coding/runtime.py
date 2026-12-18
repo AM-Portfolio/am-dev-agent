@@ -14,6 +14,7 @@ from typing import Any
 from am_dev_agent.adapters.coding.ask_bridge import parse_ask_payload
 from am_dev_agent.adapters.coding.base import CodingSession, which_any
 from am_dev_agent.adapters.coding.limits import detect_limit
+from am_dev_agent.adapters.coding.proc_group import popen_group_kwargs
 from am_dev_agent.adapters.event_log import EventLogPort, build_event_log
 from am_dev_agent.adapters.event_log.factory import build_live_events
 from am_dev_agent.adapters.event_log.live import LiveEvents
@@ -145,6 +146,10 @@ class CodingRuntime:
     _lock: threading.Lock = field(default_factory=threading.Lock)
     on_ask: Any = None  # Callable[[session_id, ask_dict], None]
     on_exit: Any = None  # Callable[[session], None], called after every spawn exit
+    # Worker only (defaults keep in-process behavior): own process group for the CLI,
+    # and a filter that removes worker credentials from the CLI environment.
+    new_process_group: bool = False
+    env_filter: Any = None  # Callable[[dict[str, str]], dict[str, str]]
 
     def is_alive(self, session_id: str) -> bool:
         with self._lock:
@@ -218,6 +223,8 @@ class CodingRuntime:
         env["DEV_AGENT_SESSION_ID"] = session.id
         if session.context_seed:
             env["DEV_AGENT_CONTEXT_SEED"] = session.context_seed[:12000]
+        if self.env_filter is not None:
+            env = self.env_filter(env)
 
         stream_json = False
         # Non-interactive: Claude/Gemini need -p or they open a TTY session.
@@ -260,7 +267,7 @@ class CodingRuntime:
             session.backend,
             cwd,
             cmd[0],
-            env["AM_MCP_HUB_SSE"],
+            env.get("AM_MCP_HUB_SSE", ""),
             session_events_path(session.id),
             stream_json,
             started_at,
@@ -274,6 +281,7 @@ class CodingRuntime:
                 "cmd": cmd[:1],
             },
         )
+        group = popen_group_kwargs() if self.new_process_group else {}
         try:
             proc = subprocess.Popen(
                 cmd,
@@ -283,6 +291,7 @@ class CodingRuntime:
                 stderr=subprocess.STDOUT,
                 text=True,
                 bufsize=1,
+                **group,
             )
         except OSError as exc:
             log.exception(

@@ -43,6 +43,7 @@ class EventSpool:
         self._lock = threading.Lock()
         self._counts: dict[str, int] = {}  # events written per session (for count())
         self.overflowed = False
+        self.muted = False  # lease lost: this worker no longer writes the session's events
 
     @property
     def pending(self) -> int:
@@ -52,7 +53,7 @@ class EventSpool:
     def append(self, session_id: str, event: dict[str, Any]) -> int:
         """idx assigned by the event log, or -1 when the event is waiting or was dropped."""
         with self._lock:
-            if self.overflowed:
+            if self.overflowed or self.muted:
                 return -1
             if self._pending:  # outage known: one attempt to drain, no backoff
                 self._flush(retries=1)
@@ -70,9 +71,17 @@ class EventSpool:
             last = self._flush(retries=_RETRIES)
             return last if not self._pending else -1
 
+    def mute(self) -> None:
+        """Drop everything from now on, including events still waiting."""
+        with self._lock:
+            self.muted = True
+            self._pending.clear()
+
     def flush(self) -> bool:
         """Try once to write everything waiting; True when nothing is left."""
         with self._lock:
+            if self.muted:
+                return True
             self._flush(retries=1)
             return not self._pending
 

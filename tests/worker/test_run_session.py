@@ -39,15 +39,41 @@ GIB = 1024**3
 # ---------------------------------------------------------------- fakes
 
 
+class _Timer:
+    def __init__(self, clock: "FakeClock", hb) -> None:
+        self.hb = hb
+        self.next = clock.now + hb.interval
+        self.active = True
+
+    def stop(self) -> None:
+        self.active = False
+
+
 class FakeClock:
+    """Fake time; the heartbeat 'thread' runs its steps whenever sleep() passes them."""
+
     def __init__(self) -> None:
         self.now = 1000.0
+        self.timers: list[_Timer] = []
 
     def __call__(self) -> float:
         return self.now
 
+    def schedule(self, hb) -> _Timer:  # WorkerDeps.start_heartbeat
+        timer = _Timer(self, hb)
+        self.timers.append(timer)
+        return timer
+
     def sleep(self, dt: float) -> None:
-        self.now += max(dt, 0.001)
+        target = self.now + max(dt, 0.001)
+        while True:
+            due = [t for t in self.timers if t.active and t.next <= target]
+            if not due:
+                break
+            timer = min(due, key=lambda t: t.next)
+            self.now = max(self.now, timer.next)
+            timer.next = self.now + timer.hb.step()
+        self.now = target
 
 
 class MemEvents:
@@ -142,12 +168,21 @@ class RecordingLease(MemoryRepoLease):
 
 
 class FakeGit:
-    def __init__(self) -> None:
+    def __init__(self, *, head: str = BRANCH, git_dir: str = "") -> None:
         self.calls: list[list[str]] = []
+        self.head = head
+        self.git_dir = git_dir
+        self.timeouts: list[float | None] = []
 
     def run(self, args, *, cwd=None, network=False, input_text=None, log_output=True,
             check=True, timeout=None):
         self.calls.append(list(args))
+        if args[:1] == ["push"]:
+            self.timeouts.append(timeout)
+        if args[:1] == ["symbolic-ref"]:
+            return self.head
+        if args[:2] == ["rev-parse", "--absolute-git-dir"]:
+            return self.git_dir
         return ""
 
     @property
@@ -170,9 +205,14 @@ class FakeTree:
 
 
 class FakeRepoSource:
-    def __init__(self, *, missing_branch: bool = False) -> None:
+    """Like the clone source when probe=False (fails on a missing branch, after cloning)."""
+
+    def __init__(self, *, missing_branch: bool = False, delay: float = 0.0,
+                 clock: "FakeClock | None" = None) -> None:
         self.calls: list[tuple[str, str | None]] = []
         self.missing_branch = missing_branch
+        self.delay = delay
+        self.clock = clock
 
     def has(self, repo):
         return True
@@ -185,10 +225,20 @@ class FakeRepoSource:
 
     def prepare(self, repo, *, dest, branch=None):
         self.calls.append((repo, branch))
+        if self.delay and self.clock is not None:
+            self.clock.sleep(self.delay)  # a slow clone: longer than the lease TTL
         if branch and self.missing_branch:
             raise BadRequestError(f"branch {branch} is not on the remote")
         Path(dest).mkdir(parents=True, exist_ok=True)
         return PreparedRepo(repo_root=Path(dest), base_branch="main", base_sha="base0")
+
+
+class ProbingRepoSource(FakeRepoSource):
+    """Has branch_exists (ls-remote): a new branch is decided before cloning."""
+
+    def branch_exists(self, repo, branch):
+        self.calls.append(("ls-remote", branch))
+        return not self.missing_branch
 
 
 class FakeWorktrees:
@@ -224,18 +274,45 @@ class _Thread:
         return None
 
 
+class _Proc:
+    """Popen stand-in: poll() follows the fake CLI; terminate/kill reach the group."""
+
+    def __init__(self, cli: "FakeCli") -> None:
+        self.cli = cli
+        self.pid = 4242
+
+    def poll(self):
+        return None if self.cli.alive() else (self.cli.code if self.cli.code is not None else 0)
+
+    def terminate(self) -> None:
+        self.cli.terminated_at = self.cli.clock()
+        if not self.cli.ignore_term:
+            self.cli.cancel(SID)
+
+    def kill(self) -> None:
+        if self.cli.alive():
+            self.cli.force_killed_at = self.cli.clock()
+            self.cli.cancel(SID)
+
+
 class _Handle:
     def __init__(self, cli: "FakeCli") -> None:
         self.thread = _Thread(cli)
-        self.process = None
+        self.process = _Proc(cli)
 
 
 class FakeCli:
     """Stands in for CodingRuntime; mutates the spawned session like the pump does."""
 
     def __init__(self, clock: FakeClock, *, duration: float = 5.0, events: int = 0,
-                 result: dict | None = None) -> None:
+                 result: dict | None = None, ignore_term: bool = False) -> None:
         self.clock = clock
+        self.ignore_term = ignore_term
+        self.terminated_at: float | None = None
+        self.force_killed_at: float | None = None
+        self.code: int | None = None
+        self.env_filter = None
+        self.new_process_group = False
         self.duration = duration
         self.events = events
         self.result = result
@@ -278,6 +355,7 @@ class FakeCli:
 
     def _end(self, code: int) -> None:
         self.done = True
+        self.code = code
         s = self.session
         s.logs.append(f"spawn exited code={code}")
         if s.status == "running":
@@ -349,6 +427,11 @@ def make_deps(tmp_path: Path, clock: FakeClock, *, session: CodingSession | None
         sleep=clock.sleep,
         disk_free_bytes=lambda _p: 100 * GIB,
         wip_commit=FakeTree(dirty=False).commit,
+        start_heartbeat=clock.schedule,
+        terminate_tree=lambda p: p.terminate(),
+        kill_tree=lambda p: p.kill(),
+        kill_grace_sec=10.0,
+        pump_grace_sec=1.0,
     )
     values.update(over)
     return WorkerDeps(**values)
@@ -367,14 +450,19 @@ def test_second_worker_cannot_claim_running_session(tmp_path, clock):
 
 
 def test_lost_lease_kills_cli_and_pauses(tmp_path, clock):
+    # Ruling: after a lost lease the worker writes nothing shared (the reaper pauses
+    # worker_lost); it only kills the CLI and pushes its own branch.
     deps = make_deps(tmp_path, clock, lease=RecordingLease(renew_result=False),
-                     runtime=FakeCli(clock, duration=500))
+                     runtime=FakeCli(clock, duration=500),
+                     wip_commit=FakeTree(dirty=True).commit)
     assert run_session(SID, deps=deps) == EXIT_LOST_LEASE
     assert deps.runtime.killed
+    assert deps.git.pushes, "best-effort push of the session branch"
     stored = deps.store.get(SID)
-    assert stored.status == "paused"
-    assert stored.pause_reason == "worker_lost"
-    assert deps.queue.done == [SID]
+    assert stored.status == "running" and stored.pause_reason is None
+    assert "spawn exited code=-15" not in stored.logs
+    assert deps.checkpoints.data == {}
+    assert deps.queue.done == []
     assert deps.lease.ops("release") == 0  # not ours any more
 
 
@@ -438,7 +526,7 @@ def test_cancelled_status_stops_cli_within_one_beat(tmp_path, clock):
     assert run_session(SID, deps=deps) == EXIT_DONE
     assert cli.killed
     interval = deps.lease_ttl_sec / 3
-    assert cli.killed_at - cli.cancelled_at <= interval
+    assert cli.killed_at - cli.cancelled_at <= interval + deps.tick_sec
     assert store.get(SID).status == "cancelled"  # the worker's own exit never overwrites it
     assert deps.queue.done == [SID]
 
@@ -511,10 +599,23 @@ def test_resume_rebuilds_handoff_from_checkpoint(tmp_path, clock):
 
 
 def test_resume_without_pushed_branch_starts_from_prod(tmp_path, clock):
+    # a source without branch_exists: falls back after the failed prepare
     deps = make_deps(tmp_path, clock, session=queued_session(resume_count=1),
                      repo_source=FakeRepoSource(missing_branch=True))
     assert run_session(SID, deps=deps) == EXIT_DONE
     assert deps.repo_source.calls == [(REPO, BRANCH), (REPO, None)]
+
+
+def test_new_branch_is_checked_with_ls_remote_and_cloned_once(tmp_path, clock):
+    deps = make_deps(tmp_path, clock, repo_source=ProbingRepoSource(missing_branch=True))
+    assert run_session(SID, deps=deps) == EXIT_DONE
+    assert deps.repo_source.calls == [("ls-remote", BRANCH), (REPO, None)]
+
+
+def test_pushed_branch_is_cloned_once(tmp_path, clock):
+    deps = make_deps(tmp_path, clock, repo_source=ProbingRepoSource(missing_branch=False))
+    assert run_session(SID, deps=deps) == EXIT_DONE
+    assert deps.repo_source.calls == [("ls-remote", BRANCH), (REPO, BRANCH)]
 
 
 def test_fresh_session_prepares_prod_branch_and_attaches_worktree(tmp_path, clock):
@@ -566,7 +667,8 @@ def test_store_unavailable_at_claim_exits_11(tmp_path, clock):
     store.down = True
     assert run_session(SID, deps=deps) == EXIT_STORE_UNAVAILABLE
     assert deps.runtime.spawned == []
-    assert deps.queue.done == [SID]
+    # the claim may have succeeded for another worker: never free a slot blind
+    assert deps.queue.done == []
 
 
 def test_lease_full_at_start_requeues(tmp_path, clock):
@@ -689,7 +791,7 @@ def test_real_runtime_commits_and_pushes_session_branch(tmp_path, monkeypatch):
         tick_sec=0.05,
         wip_commit=wip_commit,
     )
-    deps.clock, deps.sleep = time.monotonic, time.sleep
+    _real_time(deps)
     assert run_session(SID, deps=deps) == EXIT_DONE
     stored = deps.store.get(SID)
     assert stored.status == "coding_done", stored.logs[-5:]
@@ -697,3 +799,505 @@ def test_real_runtime_commits_and_pushes_session_branch(tmp_path, monkeypatch):
     pushed = _git(bare, "ls-tree", "--name-only", f"refs/heads/{BRANCH}")
     assert "made.txt" in pushed.split()
     assert _git(bare, "rev-parse", "main") == _git(bare, "rev-parse", f"{BRANCH}~1")
+
+
+def _real_time(deps: WorkerDeps) -> None:
+    from am_dev_agent.adapters.coding import proc_group
+    from am_dev_agent.worker.heartbeat import start_thread
+
+    deps.clock, deps.sleep = time.monotonic, time.sleep
+    deps.start_heartbeat = start_thread
+    deps.terminate_tree, deps.kill_tree = proc_group.terminate_tree, proc_group.kill_tree
+
+
+# ---------------------------------------------------------------- review round 1
+
+
+class ExpiringLease(RecordingLease):
+    """Memory lease with a TTL on the fake clock, like the Redis one."""
+
+    def __init__(self, clock: FakeClock, ttl: float) -> None:
+        super().__init__()
+        self.clock, self.ttl = clock, ttl
+        self.expires: dict[str, float] = {}
+
+    def acquire(self, repo, session_id):
+        rec = super().acquire(repo, session_id)
+        self.expires[session_id] = self.clock() + self.ttl
+        return rec
+
+    def renew(self, repo, session_id):
+        self.log.append(("renew", repo, session_id))
+        if self.clock() > self.expires.get(session_id, 0):
+            return False
+        self.expires[session_id] = self.clock() + self.ttl
+        return True
+
+
+def test_slow_prepare_keeps_the_lease(tmp_path, clock):
+    lease = ExpiringLease(clock, ttl=60)
+    deps = make_deps(tmp_path, clock, lease=lease,
+                     repo_source=FakeRepoSource(delay=200, clock=clock),
+                     runtime=FakeCli(clock, duration=30))
+    assert run_session(SID, deps=deps) == EXIT_DONE
+    assert lease.ops("renew") >= 9  # beats every 20s during the 200s clone
+    assert not deps.runtime.killed
+    assert deps.store.get(SID).status == "coding_done"
+
+
+class TakenOver(FakeCli):
+    """At t+10 the lease is gone and a new worker owns the session."""
+
+    def __init__(self, clock, store, lease, checkpoints) -> None:
+        super().__init__(clock, duration=500)
+        self.store, self.lease, self.cps = store, lease, checkpoints
+        self.taken = False
+
+    def tick(self) -> None:
+        if not self.taken and self.clock() >= self.started + 10:
+            self.taken = True
+            self.lease.renew_result = False
+            self.store.patch(SID, {"result": {"owner": "new"}}, append_logs=["new owner runs"])
+            self.cps.write(SID, {"owner": "new"})
+
+
+def test_stale_worker_leaves_new_owner_untouched(tmp_path, clock):
+    store, lease, cps = MemorySessionStore(), RecordingLease(), MemCheckpoints()
+    events = MemEvents()
+    cli = TakenOver(clock, store, lease, cps)
+    deps = make_deps(tmp_path, clock, store=store, lease=lease, checkpoints=cps,
+                     runtime=cli, events=events, wip_commit=FakeTree(dirty=True).commit)
+    assert run_session(SID, deps=deps) == EXIT_LOST_LEASE
+    stored = store.get(SID)
+    assert stored.status == "running" and stored.result == {"owner": "new"}
+    assert stored.logs[-1] == "new owner runs"
+    assert cps.data[SID] == {"owner": "new"}
+    assert deps.queue.done == [] and lease.ops("release") == 0
+    assert cli.killed
+    assert not any(e.get("type") in {"worker_lost", "paused"} for e in events.rows.get(SID, []))
+
+
+def test_cli_ignoring_terminate_is_killed_after_grace(tmp_path, clock):
+    store = MemorySessionStore()
+    cli = CancelledMidRun(clock, store, at=30)
+    cli.ignore_term = True
+    deps = make_deps(tmp_path, clock, store=store, runtime=cli, kill_grace_sec=10.0)
+    assert run_session(SID, deps=deps) == EXIT_DONE
+    assert cli.force_killed_at is not None
+    assert cli.force_killed_at - cli.terminated_at >= 10.0
+
+
+def test_autosave_skipped_off_branch_or_mid_merge(tmp_path, clock):
+    gd = tmp_path / "gitdir"
+    gd.mkdir()
+    (gd / "MERGE_HEAD").write_text("x", encoding="utf-8")
+    for git in (FakeGit(head="main"), FakeGit(git_dir=str(gd))):
+        tree = FakeTree(dirty=True)
+        deps = make_deps(tmp_path / str(id(git)), clock, git=git, wip_commit=tree.commit,
+                         runtime=FakeCli(clock, duration=250))
+        assert run_session(SID, deps=deps) == EXIT_DONE
+        assert not any("autosave" in m for m in tree.messages)
+
+
+def test_push_timeout_below_half_ttl(tmp_path, clock):
+    for ttl in (60.0, 5.0):
+        deps = make_deps(tmp_path / str(int(ttl)), clock, lease_ttl_sec=ttl,
+                         wip_commit=FakeTree(dirty=True).commit)
+        run_session(SID, deps=deps)
+        assert deps.git.timeouts and all(0 < t < ttl / 2 for t in deps.git.timeouts)
+
+
+class AlwaysConflict(MemorySessionStore):
+    def __init__(self) -> None:
+        super().__init__()
+        self.conflict = False
+
+    def patch(self, *a, **kw):
+        if self.conflict:
+            from am_dev_agent.shared.errors import ConflictError
+
+            raise ConflictError("status keeps moving")
+        return super().patch(*a, **kw)
+
+
+class ConflictsMidRun(FakeCli):
+    def __init__(self, clock, store) -> None:
+        super().__init__(clock, duration=5)
+        self.store = store
+
+    def tick(self) -> None:
+        self.store.conflict = True
+
+
+def test_giving_up_on_conflicts_is_not_success(tmp_path, clock):
+    store = AlwaysConflict()
+    deps = make_deps(tmp_path, clock, store=store, runtime=ConflictsMidRun(clock, store))
+    assert run_session(SID, deps=deps) == EXIT_STORE_UNAVAILABLE
+
+
+def test_worker_sets_cli_env_scrub_and_process_group(tmp_path, clock):
+    from am_dev_agent.worker.cli_env import scrub_cli_env
+
+    deps = make_deps(tmp_path, clock)
+    run_session(SID, deps=deps)
+    assert deps.runtime.env_filter is scrub_cli_env
+    assert deps.runtime.new_process_group is True
+
+
+# ---------------------------------------------------------------- heartbeat unit
+
+
+def _hb(lease, clock, ttl=60.0):
+    from am_dev_agent.worker.heartbeat import Heartbeat
+
+    store = MemorySessionStore()
+    store.put(queued_session(status="running"))
+    return Heartbeat(lease=lease, queue=FakeQueue(), store=store, repo=REPO,
+                     session_id=SID, ttl=ttl, clock=clock)
+
+
+class BlipLease:
+    def __init__(self, answers) -> None:
+        self.answers = list(answers)
+
+    def renew(self, repo, sid):
+        a = self.answers.pop(0) if self.answers else True
+        if isinstance(a, Exception):
+            raise a
+        return a
+
+
+def test_heartbeat_survives_a_single_renew_blip(clock):
+    hb = _hb(BlipLease([False, True]), clock)
+    clock.schedule(hb)
+    clock.sleep(100)
+    assert not hb.lost.is_set()
+
+
+def test_heartbeat_declares_loss_only_after_two_thirds_of_ttl(clock):
+    hb = _hb(BlipLease([ConnectionError("redis")] + [False] * 1000), clock)
+    start = clock()
+    clock.schedule(hb)
+    while not hb.lost.is_set() and clock() < start + 200:
+        clock.sleep(1)
+    assert hb.lost.is_set()
+    assert clock() - start >= 40  # 2/3 of 60s with no successful renew
+
+
+def test_heartbeat_thread_keeps_beating_through_exceptions():
+    from am_dev_agent.worker.heartbeat import start_thread
+
+    class Counting:
+        n = 0
+
+        def renew(self, repo, sid):
+            Counting.n += 1
+            if Counting.n % 2:
+                raise ConnectionError("blip")
+            return True
+
+    hb = _hb(Counting(), time.monotonic, ttl=0.3)
+    t = start_thread(hb)
+    time.sleep(0.6)  # main thread blocked: the beat goes on regardless
+    t.stop()
+    assert Counting.n >= 4 and not hb.lost.is_set()
+
+
+# ---------------------------------------------------------------- process group (host OS)
+
+
+def test_stop_tree_escalates_to_kill_after_grace(clock):
+    from am_dev_agent.adapters.coding.proc_group import stop_tree
+
+    cli = FakeCli(clock, duration=1000, ignore_term=True)
+    cli.spawn(queued_session(status="running"))
+    proc = _Proc(cli)
+    assert stop_tree(proc, grace=7, clock=clock, sleep=clock.sleep,
+                     terminate=lambda p: p.terminate(), kill=lambda p: p.kill())
+    assert cli.force_killed_at - cli.terminated_at >= 7
+
+
+def _pid_alive(pid: int) -> bool:
+    import os
+    import subprocess
+
+    if os.name == "nt":
+        out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"],
+                             capture_output=True, text=True).stdout
+        return str(pid) in out
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    try:  # a zombie still answers kill(0)
+        with open(f"/proc/{pid}/stat", encoding="utf-8") as fh:
+            return fh.read().split()[2] != "Z"
+    except OSError:
+        return True
+
+
+def _wait_for(path: Path, timeout: float = 10.0) -> str:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if path.is_file() and path.read_text(encoding="utf-8").strip():
+            return path.read_text(encoding="utf-8").strip()
+        time.sleep(0.05)
+    raise AssertionError(f"{path} not written")
+
+
+def test_kill_tree_kills_child_and_grandchild(tmp_path):
+    import subprocess
+    import sys
+
+    from am_dev_agent.adapters.coding.proc_group import kill_tree, popen_group_kwargs
+
+    pidfile = tmp_path / "gc.pid"
+    script = (
+        "import subprocess, sys, time\n"
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        f"open(r'{pidfile}', 'w').write(str(p.pid))\n"
+        "time.sleep(60)\n"
+    )
+    proc = subprocess.Popen([sys.executable, "-c", script], **popen_group_kwargs())
+    gc = int(_wait_for(pidfile))
+    kill_tree(proc)
+    proc.wait(timeout=10)
+    deadline = time.monotonic() + 10
+    while _pid_alive(gc) and time.monotonic() < deadline:
+        time.sleep(0.1)
+    assert not _pid_alive(gc)
+
+
+@pytest.mark.skipif(__import__("os").name == "nt", reason="SIGTERM cannot be ignored on Windows")
+def test_real_child_ignoring_sigterm_is_killed_after_grace():
+    import signal
+    import subprocess
+    import sys
+
+    from am_dev_agent.adapters.coding.proc_group import popen_group_kwargs, stop_tree
+
+    code = "import signal, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\ntime.sleep(60)\n"
+    proc = subprocess.Popen([sys.executable, "-c", code], **popen_group_kwargs())
+    time.sleep(0.5)
+    start = time.monotonic()
+    assert stop_tree(proc, grace=1.0, clock=time.monotonic, sleep=time.sleep)
+    assert time.monotonic() - start >= 1.0
+    assert proc.returncode == -signal.SIGKILL
+
+
+def test_grandchild_holding_the_pipe_does_not_keep_worker_alive(tmp_path, monkeypatch):
+    import os
+    import sys
+
+    from am_dev_agent.adapters.coding.runtime import CodingRuntime
+
+    pidfile = tmp_path / "gc.pid"
+    gc_py = tmp_path / "gc.py"
+    gc_py.write_text(
+        "import os, time\n"
+        f"open(r'{pidfile}', 'w').write(str(os.getpid()))\n"
+        "print('grandchild up', flush=True)\n"
+        "time.sleep(30)\n",
+        encoding="utf-8",
+    )
+    if os.name == "nt":
+        stub = tmp_path / "cli.cmd"
+        stub.write_text(f'@echo off\nstart "" /b "{sys.executable}" "{gc_py}"\necho cli done\n',
+                        encoding="utf-8")
+    else:
+        stub = tmp_path / "cli.sh"
+        stub.write_text(f'#!/bin/sh\n"{sys.executable}" "{gc_py}" &\necho cli done\n',
+                        encoding="utf-8")
+        stub.chmod(0o755)
+    monkeypatch.setenv("DEV_AGENT_CODEX_BIN", str(stub))
+    deps = make_deps(tmp_path, FakeClock(), session=queued_session(repo=None, branch=None),
+                     runtime=CodingRuntime(), tick_sec=0.05, pump_grace_sec=1.0,
+                     kill_grace_sec=2.0)
+    _real_time(deps)
+    start = time.monotonic()
+    try:
+        assert run_session(SID, deps=deps) == EXIT_DONE
+        assert time.monotonic() - start < 15
+        assert deps.store.get(SID).status == "coding_done"
+    finally:
+        if pidfile.is_file():
+            gc = int(pidfile.read_text(encoding="utf-8").strip() or 0)
+            if gc and _pid_alive(gc):
+                if os.name == "nt":
+                    __import__("subprocess").run(["taskkill", "/F", "/PID", str(gc)],
+                                                 capture_output=True)
+                else:
+                    os.kill(gc, 9)
+
+
+# ---------------------------------------------------------------- credentials
+
+
+def test_cli_env_has_no_worker_credentials(monkeypatch, tmp_path):
+    import am_dev_agent.adapters.coding.runtime as rt
+    from am_dev_agent.worker.cli_env import scrub_cli_env
+
+    secrets = {
+        "DEV_AGENT_PG_URL": "postgresql://u:p@h/db", "DEV_AGENT_REDIS_URL": "redis://:p@h",
+        "DEV_AGENT_REDIS_PASSWORD": "p", "GIT_TOKEN": "tok", "VAULT_TOKEN": "v",
+        "VAULT_ADDR": "https://vault", "GH_TOKEN": "g",
+    }
+    for k, v in secrets.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "cli-login-stays")
+    stub = tmp_path / "codex-stub"
+    stub.write_text("", encoding="utf-8")
+    monkeypatch.setenv("DEV_AGENT_CODEX_BIN", str(stub))
+    seen: dict = {}
+
+    class _P:
+        pid = 1
+        stdout = iter(())
+
+        def wait(self):
+            return 0
+
+        def poll(self):
+            return 0
+
+    def fake_popen(cmd, **kw):
+        seen.update(kw)
+        return _P()
+
+    monkeypatch.setattr(rt.subprocess, "Popen", fake_popen)
+    runtime = rt.CodingRuntime(env_filter=scrub_cli_env, new_process_group=True)
+    handle = runtime.spawn(queued_session(worktree_path=str(tmp_path)))
+    handle.thread.join(timeout=5)
+    env = seen["env"]
+    assert not set(secrets) & set(env)
+    assert env["ANTHROPIC_API_KEY"] == "cli-login-stays"
+    assert env["DEV_AGENT_SESSION_ID"] == SID and "PATH" in {k.upper() for k in env}
+    assert ("start_new_session" in seen) or ("creationflags" in seen)
+
+
+def test_git_runner_holds_the_token_and_gives_it_only_to_network_calls(monkeypatch, tmp_path):
+    import am_dev_agent.adapters.repo_source.gitcmd as gc
+
+    monkeypatch.setenv("GIT_TOKEN", "tok-at-start")
+    runner = gc.GitRunner()
+    monkeypatch.delenv("GIT_TOKEN")  # the worker scrubs it; pushes must still work
+    envs: list[dict] = []
+
+    class _R:
+        returncode, stdout, stderr = 0, "", ""
+
+    def fake_run(cmd, **kw):
+        envs.append(kw["env"])
+        return _R()
+
+    monkeypatch.setattr(gc.subprocess, "run", fake_run)
+    try:
+        runner.run(["push", "origin", "HEAD:refs/heads/x"], cwd=tmp_path, network=True)
+        runner.run(["status"], cwd=tmp_path)
+    finally:
+        runner.close()
+    assert envs[0]["GIT_TOKEN"] == "tok-at-start" and "GIT_ASKPASS" in envs[0]
+    assert "GIT_TOKEN" not in envs[1]
+
+
+# ---------------------------------------------------------------- signals
+
+
+class SignalledMidRun(FakeCli):
+    def __init__(self, clock, stop, signum, *, ignore_term=False) -> None:
+        super().__init__(clock, duration=500, ignore_term=ignore_term)
+        self.stop, self.signum = stop, signum
+        self.sent_at: float | None = None
+
+    def tick(self) -> None:
+        if self.sent_at is None and self.clock() >= self.started + 15:
+            self.sent_at = self.clock()
+            self.stop.request(self.signum)
+
+
+@pytest.mark.parametrize("signame,code", [("SIGTERM", 143), ("SIGINT", 130)])
+def test_signal_stops_gracefully_and_pauses_worker_terminated(tmp_path, clock, signame, code):
+    import signal
+
+    from am_dev_agent.worker.run_session import StopSignal
+
+    stop = StopSignal()
+    cli = SignalledMidRun(clock, stop, getattr(signal, signame))
+    deps = make_deps(tmp_path, clock, runtime=cli, stop_signal=stop,
+                     wip_commit=FakeTree(dirty=True).commit)
+    assert run_session(SID, deps=deps) == code
+    stored = deps.store.get(SID)
+    assert stored.status == "paused" and stored.pause_reason == "worker_terminated"
+    assert cli.killed and deps.git.pushes
+    assert deps.queue.done == [SID] and deps.lease.log[-1] == ("release", REPO, SID)
+
+
+def test_signal_stop_is_bounded_even_when_cli_ignores_terminate(tmp_path, clock):
+    import signal
+
+    from am_dev_agent.worker.run_session import StopSignal
+
+    stop = StopSignal()
+    cli = SignalledMidRun(clock, stop, signal.SIGTERM, ignore_term=True)
+    deps = make_deps(tmp_path, clock, runtime=cli, stop_signal=stop, stop_grace_sec=6.0,
+                     kill_grace_sec=10.0)
+    assert run_session(SID, deps=deps) == 143
+    assert clock() - cli.sent_at < 6.0
+
+
+def test_signal_handler_requests_stop_and_arms_watchdog():
+    import signal
+
+    from am_dev_agent.worker.run_session import StopSignal, make_signal_handler
+
+    armed: list = []
+
+    class _Timer:
+        def __init__(self, delay, fn, args=()):
+            armed.append((delay, fn, args))
+            self.daemon = False
+
+        def start(self):
+            armed.append("started")
+
+    stop = StopSignal()
+    handler = make_signal_handler(stop, grace=20, hard_exit=lambda c: None, timer=_Timer)
+    handler(signal.SIGTERM, None)
+    handler(signal.SIGTERM, None)  # a second signal does not arm a second watchdog
+    assert stop.requested and stop.exit_code() == 143
+    assert armed[0][0] == 20 and armed[0][2] == (143,) and armed.count("started") == 1
+
+
+@pytest.mark.skipif(__import__("os").name == "nt", reason="no catchable SIGTERM on Windows")
+def test_real_sigterm_reaches_the_stop_signal():
+    import os
+    import signal
+
+    from am_dev_agent.worker.run_session import StopSignal, install_signal_handlers
+
+    previous = signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)
+    stop = StopSignal()
+    try:
+        install_signal_handlers(stop, grace=20, hard_exit=lambda c: None)
+        os.kill(os.getpid(), signal.SIGTERM)
+        deadline = time.monotonic() + 2
+        while not stop.requested and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert stop.requested and stop.exit_code() == 143
+    finally:
+        signal.signal(signal.SIGTERM, previous[0])
+        signal.signal(signal.SIGINT, previous[1])
+
+
+def test_main_frees_slot_when_deps_cannot_be_built(monkeypatch):
+    import am_dev_agent.adapters.queue.factory as qf
+    import am_dev_agent.shared.dotenv_load as dl
+    import am_dev_agent.worker.run_session as rs
+
+    queue = FakeQueue()
+    monkeypatch.setattr(dl, "load_dotenv_once", lambda: None)
+    monkeypatch.setattr(rs, "build_worker_deps", lambda: (_ for _ in ()).throw(OSError("pg")))
+    monkeypatch.setattr(qf, "build_spawn_queue", lambda: queue)
+    monkeypatch.setattr(rs, "install_signal_handlers", lambda *a, **k: None, raising=False)
+    assert rs.main([SID]) == EXIT_STORE_UNAVAILABLE
+    assert queue.done == [SID]

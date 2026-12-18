@@ -57,7 +57,9 @@ def remote_url(base_url: str, repo: str) -> str:
 class GitRunner:
     """Runs git with hooks off, no terminal prompts, and the askpass helper for network calls."""
 
-    def __init__(self) -> None:
+    def __init__(self, token: str | None = None) -> None:
+        # Held here, read once: the worker strips GIT_TOKEN from the CLI's environment.
+        self._token = os.environ.get(TOKEN_ENV, "") if token is None else token
         self._dir: Path | None = None
         self._finalizer: weakref.finalize | None = None
 
@@ -91,14 +93,16 @@ class GitRunner:
         timeout: float | None = None,
     ) -> str:
         """timeout: seconds before git is killed (subprocess.TimeoutExpired is raised)."""
-        token = os.environ.get(TOKEN_ENV, "")
+        token = self._token
         cmd = ["git", "-c", "core.hooksPath="]
         env = dict(os.environ)
+        env.pop(TOKEN_ENV, None)  # only network calls get the token, via askpass
         env["GIT_TERMINAL_PROMPT"] = "0"
         if network and token:
             # Only our helper answers: no credential manager, no tty prompt.
             cmd += ["-c", "credential.helper="]
             env["GIT_ASKPASS"] = str(self.askpass_path())
+            env[TOKEN_ENV] = token
         cmd += args
         proc = subprocess.run(
             cmd,

@@ -344,6 +344,11 @@ def autosave_sec() -> float:
     return _float_min("DEV_AGENT_AUTOSAVE_SEC", 120.0, 10.0)
 
 
+def worker_stop_grace_sec() -> float:
+    """Seconds a worker gets to stop on SIGTERM; keep below the pod's termination grace."""
+    return _float_min("DEV_AGENT_WORKER_STOP_GRACE_SEC", 20.0, 1.0)
+
+
 def min_free_gb() -> float:
     """Free disk on the worker workspace below which a worker refuses to start a session."""
     return _float_min("DEV_AGENT_MIN_FREE_GB", 2.0, 0.0)

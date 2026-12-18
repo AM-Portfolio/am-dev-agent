@@ -2,29 +2,39 @@
 
 Launched as a Kubernetes Job by the dispatcher (remote execution), which leaves the
 session `queued`. The worker claims it, prepares its own checkout, runs the coding CLI
-in this process through CodingRuntime, and is the only writer of the run's outcome.
+in this process through CodingRuntime (own process group, credentials scrubbed from
+its environment), and is the only writer of the run's outcome.
 
-Exit codes: 0 done (the session reached an end state the worker recorded), 2 bad usage
-(`--op` until Task 10), 10 lost lease, 11 store unavailable, 12 not claimable.
+Exit codes: 0 done (the session reached an end state the worker recorded), 1 worker
+error, 2 bad usage (`--op` until Task 10), 10 lost lease, 11 store unavailable,
+12 not claimable, 143/130 stopped by SIGTERM/SIGINT.
+
+Ownership: the repo lease is the authority. Once it is lost the worker writes nothing
+shared (no session write, checkpoint, event, queue or lease call): it kills the CLI,
+pushes its own branch without force and exits 10; the reaper pauses the session.
+Every store write is patch/claim (pg put() is compare-and-swap on version): the
+runtime mutates the session object in place, so the worker diffs it against a
+snapshot and patches what changed.
 
 It never calls create_app()/check_remote_config() and never uses registry paths that
 branch on DEV_AGENT_EXECUTION (the Job inherits `remote`, yet runs the CLI in-process).
-Every store write is patch/claim (pg put() is compare-and-swap on version): the
-runtime mutates the session object in place, so the worker diffs it against a snapshot
-and patches what changed.
 """
 
 from __future__ import annotations
 
 import argparse
 import copy
+import os
+import signal
 import sys
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from am_dev_agent.adapters.coding import proc_group
 from am_dev_agent.adapters.coding.checkpoint import (
     build_handoff,
     configure_checkpoint_store,
@@ -37,8 +47,9 @@ from am_dev_agent.adapters.coding.session_fields import delta, draft
 from am_dev_agent.adapters.session_store.codec import session_from_dict, session_to_dict
 from am_dev_agent.shared.errors import ConflictError
 from am_dev_agent.shared.logging_setup import get_logger
+from am_dev_agent.worker.cli_env import scrub_cli_env
 from am_dev_agent.worker.event_spool import DEFAULT_MAX_PENDING, EventSpool
-from am_dev_agent.worker.heartbeat import Beat, Every, Heartbeat
+from am_dev_agent.worker.heartbeat import Every, Heartbeat, start_thread
 from am_dev_agent.worker.workspace import (
     GIB,
     WorkspaceSaver,
@@ -57,7 +68,26 @@ EXIT_NOT_CLAIMABLE = 12
 
 _LIVE = frozenset({"running", "waiting_for_user"})  # statuses the worker may overwrite
 _STATUS_KEYS = frozenset({"status", "pause_reason", "error"})
-_KILL_WAIT_SEC = 30.0
+
+
+class StopSignal:
+    """Set from a signal handler; the main loop turns it into a graceful stop."""
+
+    def __init__(self) -> None:
+        self._event = threading.Event()
+        self.signum: int | None = None
+
+    def request(self, signum: int) -> None:
+        if not self._event.is_set():
+            self.signum = signum
+            self._event.set()
+
+    @property
+    def requested(self) -> bool:
+        return self._event.is_set()
+
+    def exit_code(self) -> int:
+        return 130 if self.signum == signal.SIGINT else 143
 
 
 @dataclass
@@ -79,17 +109,32 @@ class WorkerDeps:
     min_free_gb: float = 2.0
     tick_sec: float = 1.0
     spool_max: int = DEFAULT_MAX_PENDING
+    kill_grace_sec: float = 10.0  # terminate -> kill of the CLI process group
+    pump_grace_sec: float = 5.0  # wait for CLI output after its exit
+    stop_grace_sec: float = 20.0  # whole SIGTERM stop (watchdog hard-exits after it)
     clock: Callable[[], float] = time.monotonic
     sleep: Callable[[float], None] = time.sleep
     disk_free_bytes: Callable[[Path], int] = free_bytes
     wip_commit: Callable[[str | None, str], str | None] = field(default=wip_commit)
+    start_heartbeat: Callable[[Heartbeat], Any] = start_thread
+    terminate_tree: Callable[[Any], None] = proc_group.terminate_tree
+    kill_tree: Callable[[Any], None] = proc_group.kill_tree
+    stop_signal: StopSignal = field(default_factory=StopSignal)
+
+
+def push_timeout(ttl: float) -> float:
+    """Below ttl/2, with a floor that still lets a small push finish."""
+    return max(1.0, min(60.0, 0.45 * ttl))
 
 
 def run_session(session_id: str, *, deps: WorkerDeps) -> int:
     spool = EventSpool(deps.events, max_pending=deps.spool_max, sleep=deps.sleep)
     configure_event_log(spool, deps.live)
     configure_checkpoint_store(deps.checkpoints)
-    deps.runtime.on_exit = None  # the worker persists the outcome itself (patch, not put)
+    runtime = deps.runtime
+    runtime.on_exit = None  # the worker persists the outcome itself (patch, not put)
+    runtime.env_filter = scrub_cli_env
+    runtime.new_process_group = True
     try:
         return _SessionRun(session_id, deps, spool).run()
     finally:
@@ -106,11 +151,12 @@ class _SessionRun:
         self.work: Any = None  # the worker's copy; the runtime mutates it in place
         self.snap: dict[str, Any] = {}  # what the store holds of `work`
         self.handle: Any = None
+        self.hb: Heartbeat | None = None
+        self._hb_runner: Any = None
         self.exit_code = EXIT_DONE  # set when the claim fails
-        push_timeout = max(5.0, deps.lease_ttl_sec / 2)  # a beat is never late past the TTL
         self.saver = WorkspaceSaver(
             git=deps.git, tracker=deps.tracker, wip_commit=deps.wip_commit,
-            push_timeout=push_timeout,
+            push_timeout=push_timeout(deps.lease_ttl_sec),
         )
 
     # ------------------------------------------------------------ flow
@@ -123,6 +169,8 @@ class _SessionRun:
         except Exception as exc:  # noqa: BLE001 - record it, free the slot, then exit
             log.exception("worker error session_id=%s", self.sid)
             return self._crash(exc)
+        finally:
+            self._stop_heartbeat()
 
     def _claim(self) -> bool:
         store = self.d.store
@@ -133,9 +181,8 @@ class _SessionRun:
             )
             if claimed:
                 self.work, self.snap = draft(store.get(self.sid))
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - the slot may be someone else's: leave it
             log.exception("store unavailable at claim session_id=%s", self.sid)
-            self._free_slot()
             self.exit_code = EXIT_STORE_UNAVAILABLE
             return False
         if not claimed:
@@ -151,10 +198,12 @@ class _SessionRun:
                 d.lease.acquire(work.repo, self.sid)  # idempotent for this session id
             except Exception as exc:  # noqa: BLE001 - full or Redis down
                 return self._requeue(f"lease not available: {exc}", EXIT_LOST_LEASE)
+        self._start_heartbeat()  # covers the clone, the worktree and the spawn
         free = d.disk_free_bytes(d.workspace_root)
         if free < d.min_free_gb * GIB:
             note = f"low disk: {free / GIB:.1f} GB free < {d.min_free_gb} GB"
             code = self._requeue(note, EXIT_NOT_CLAIMABLE)
+            self._stop_heartbeat()
             self._release_lease()
             return code
         if work.repo:
@@ -166,6 +215,13 @@ class _SessionRun:
                 work.error = f"workspace_failed: {str(exc)[:300]}"
                 work.logs.append(f"worker: {work.error}")
                 return self._finish()
+        if self.hb.lost.is_set():
+            return self._lost()
+        if d.stop_signal.requested:  # nothing ran yet: hand it back to the queue
+            code = self._requeue("worker stopped before the CLI started", d.stop_signal.exit_code())
+            self._stop_heartbeat()
+            self._release_lease()
+            return code
         self._persist()
         self.handle = d.runtime.spawn(work, prompt=self._resume_prompt())
         if self.handle is None:  # binary missing / not spawnable: runtime logged why
@@ -175,27 +231,27 @@ class _SessionRun:
         return self._supervise()
 
     def _supervise(self) -> int:
-        d, work = self.d, self.work
-        heartbeat = Heartbeat(
-            lease=d.lease, queue=d.queue, store=d.store, repo=work.repo,
-            session_id=self.sid, interval=d.lease_ttl_sec / 3, clock=d.clock,
-        )
+        d, work, hb = self.d, self.work, self.hb
         autosave = Every(d.autosave_sec, d.clock)
-        cancelled = False
+        killed = False
         while self._cli_alive():
+            if hb.lost.is_set():
+                return self._lost()
+            if d.stop_signal.requested:
+                return self._terminated()
             if self.spool.overflowed:
                 return self._stop("store_unavailable", EXIT_STORE_UNAVAILABLE)
-            if heartbeat.due():
-                beat = heartbeat.beat()
-                if beat is Beat.LOST:
-                    return self._stop("worker_lost", EXIT_LOST_LEASE)
-                if beat is Beat.CANCELLED and not cancelled:
-                    cancelled = True
-                    work.logs.append("worker: session cancelled, stopping the CLI")
-                    d.runtime.cancel(self.sid)
-            if autosave.due() and not cancelled:
+            if hb.cancelled.is_set() and not killed:
+                killed = True
+                work.logs.append("worker: session cancelled, stopping the CLI")
+                self._kill_cli()
+                continue
+            if autosave.due() and not killed:
                 self._autosave()
             d.sleep(d.tick_sec)
+        self._drain_pump()
+        if hb.lost.is_set():
+            return self._lost()
         if self.spool.overflowed:
             return self._stop("store_unavailable", EXIT_STORE_UNAVAILABLE)
         return self._finish()
@@ -231,6 +287,8 @@ class _SessionRun:
     def _autosave(self) -> None:
         work = self.work
         sha = self.saver.autosave(work)
+        if self.hb.lost.is_set():
+            return
         if sha:
             try:
                 write_checkpoint(
@@ -241,12 +299,56 @@ class _SessionRun:
             self.saver.refresh_changes(work)
         self._persist()  # failure is retried at the next save (snapshot does not advance)
 
+    def _lost(self) -> int:
+        """Lease lost: kill the CLI, push our own branch, write nothing shared, exit 10."""
+        self.spool.mute()
+        self._stop_heartbeat()
+        self._kill_cli()
+        self._drain_pump()
+        work = self.work
+        if work.worktree_path:
+            self.saver.commit(work, "wip before lost lease")
+            self.saver.push(work)
+        log.error(
+            "lease lost session_id=%s; CLI stopped, branch pushed, session left to the reaper",
+            self.sid,
+        )
+        return EXIT_LOST_LEASE
+
     def _stop(self, reason: str, code: int) -> int:
         """Kill the CLI, pause with a checkpoint, push, record, free the slot."""
         self._kill_cli()
+        self._drain_pump()
+        if not self._lease_ours():
+            return self._lost()
+        self._pause(reason, detail=f"worker exit {code}")
+        persisted = self._persist()
+        self._free_slot()
+        self._release_lease()
+        log.warning("worker stopped session_id=%s reason=%s exit=%s", self.sid, reason, code)
+        return code if persisted else EXIT_STORE_UNAVAILABLE
+
+    def _terminated(self) -> int:
+        """SIGTERM/SIGINT: the same stop, inside stop_grace_sec (the watchdog backs it up)."""
+        d = self.d
+        code = d.stop_signal.exit_code()
+        budget = max(1.0, d.stop_grace_sec)
+        self._kill_cli(grace=min(d.kill_grace_sec, budget / 3))
+        self._drain_pump(timeout=min(d.pump_grace_sec, budget / 6))
+        self._stop_heartbeat()
+        if not self._lease_quick():
+            return self._lost()
+        self._pause("worker_terminated", detail=f"signal {d.stop_signal.signum}")
+        persisted = self._persist()
+        self._free_slot()
+        self._release_lease()
+        log.warning("worker terminated session_id=%s exit=%s", self.sid, code)
+        return code if persisted else EXIT_STORE_UNAVAILABLE
+
+    def _pause(self, reason: str, *, detail: str) -> None:
         work = self.work
         try:
-            pause_session(work, reason=reason, detail=f"worker exit {code}")
+            pause_session(work, reason=reason, detail=detail)
         except Exception:  # noqa: BLE001 - store down: still record what we can
             log.exception("pause checkpoint failed session_id=%s", self.sid)
             work.status, work.pause_reason, work.error = "paused", reason, None
@@ -254,12 +356,6 @@ class _SessionRun:
         self.saver.commit(work, f"paused ({reason})")
         self.saver.push(work)  # pause_session's own WIP commit is not tracked by the saver
         self.saver.refresh_changes(work)
-        persisted = self._persist()
-        self._free_slot()
-        if reason != "worker_lost":  # a lost lease is no longer ours to release
-            self._release_lease()
-        log.warning("worker stopped session_id=%s reason=%s exit=%s", self.sid, reason, code)
-        return code if persisted else EXIT_STORE_UNAVAILABLE
 
     def _finish(self) -> int:
         work = self.work
@@ -268,6 +364,8 @@ class _SessionRun:
             if self.saver.unpushed:
                 self.saver.push(work)
             self.saver.refresh_changes(work)
+        if not self._lease_ours():
+            return self._lost()
         persisted = self._persist()
         self._free_slot()
         self._release_lease()
@@ -276,6 +374,8 @@ class _SessionRun:
 
     def _crash(self, exc: Exception) -> int:
         self._kill_cli()
+        if self.hb is not None and self.hb.lost.is_set():
+            return self._lost()
         self.work.status = "failed"
         self.work.error = f"worker_error: {type(exc).__name__}"
         self._persist()
@@ -309,35 +409,102 @@ class _SessionRun:
             current = None
         status = current.status if current else None
         log.info("session not claimable session_id=%s status=%s", self.sid, status)
-        if status not in _LIVE:  # a live session's slot belongs to the worker running it
-            self._free_slot()
+        if current is not None and status not in _LIVE:
+            self._free_slot()  # nobody runs it: the dispatcher's slot is stale
         return EXIT_NOT_CLAIMABLE
 
-    # ------------------------------------------------------------ plumbing
+    # ------------------------------------------------------------ lease
+
+    def _start_heartbeat(self) -> None:
+        d = self.d
+        self.hb = Heartbeat(
+            lease=d.lease, queue=d.queue, store=d.store, repo=self.work.repo,
+            session_id=self.sid, ttl=d.lease_ttl_sec, clock=d.clock,
+        )
+        self._hb_runner = d.start_heartbeat(self.hb)
+
+    def _stop_heartbeat(self) -> None:
+        if self._hb_runner is not None:
+            self._hb_runner.stop()
+            self._hb_runner = None
+
+    def _lease_ours(self) -> bool:
+        """One lease check right before a final write (retries like a beat)."""
+        if self.hb is None:
+            return True
+        self._stop_heartbeat()
+        return self.hb.confirm(self.d.sleep)
+
+    def _lease_quick(self) -> bool:
+        """Lease check without waiting (shutdown): one beat, no backoff."""
+        if self.hb is None:
+            return True
+        if self.hb.lost.is_set():
+            return False
+        self.hb.step()
+        return self.hb.last_beat_ok and not self.hb.lost.is_set()
+
+    # ------------------------------------------------------------ CLI process
+
+    def _proc(self) -> Any:
+        return getattr(self.handle, "process", None)
 
     def _cli_alive(self) -> bool:
+        """Liveness is the CLI process itself, not its output pump."""
+        proc = self._proc()
+        if proc is not None:
+            return proc.poll() is None
         thread = getattr(self.handle, "thread", None)
         if thread is not None:
             return thread.is_alive()
         return bool(self.handle) and self.d.runtime.is_alive(self.sid)
 
-    def _kill_cli(self) -> None:
-        if self.handle is None or not self._cli_alive():
+    def _kill_cli(self, grace: float | None = None) -> None:
+        """terminate the CLI's process group, wait `grace`, then kill the group."""
+        proc = self._proc()
+        if proc is None:
+            if self.handle is not None:
+                self.d.runtime.cancel(self.sid)
             return
-        self.d.runtime.cancel(self.sid)
-        deadline = self.d.clock() + _KILL_WAIT_SEC
-        while self._cli_alive() and self.d.clock() < deadline:
-            self.d.sleep(min(self.d.tick_sec, 0.5))
-        proc = getattr(self.handle, "process", None)
-        if self._cli_alive() and proc is not None:
-            log.warning("CLI ignored terminate session_id=%s; killing", self.sid)
-            proc.kill()
-            thread = getattr(self.handle, "thread", None)
-            if thread is not None:
-                thread.join(timeout=10)
+        if proc.poll() is not None:
+            return
+        d = self.d
+        proc_group.stop_tree(
+            proc, grace=d.kill_grace_sec if grace is None else grace,
+            clock=d.clock, sleep=d.sleep, terminate=d.terminate_tree, kill=d.kill_tree,
+            step=min(d.tick_sec, 0.1),
+        )
+
+    def _drain_pump(self, timeout: float | None = None) -> None:
+        """Let the pump finish the CLI's output; a grandchild holding the pipe is killed."""
+        thread = getattr(self.handle, "thread", None)
+        if thread is None:
+            return
+        d = self.d
+        deadline = d.clock() + (d.pump_grace_sec if timeout is None else timeout)
+        while thread.is_alive() and d.clock() < deadline:
+            d.sleep(min(d.tick_sec, 0.1))
+        proc = self._proc()
+        if thread.is_alive() and proc is not None:
+            log.warning("CLI output still open after exit session_id=%s; killing its group", self.sid)
+            d.kill_tree(proc)
+            thread.join(timeout=2)
+        if thread.is_alive():
+            log.warning("CLI output pump abandoned session_id=%s", self.sid)
+            if self.work.status == "running" and proc is not None:
+                rc = proc.poll()
+                self.work.status = "coding_done" if rc == 0 else "failed"
+                if rc != 0:
+                    self.work.error = f"exit_{rc}"
+                self.work.logs.append(f"spawn exited code={rc} (output not drained)")
+
+    # ------------------------------------------------------------ store
 
     def _persist(self) -> bool:
-        """Patch what changed on `work` since the last successful write; False if the store is down."""
+        """Patch what changed on `work` since the last write; False if not written."""
+        if self.hb is not None and self.hb.lost.is_set():
+            log.warning("lease lost: not writing session_id=%s", self.sid)
+            return False
         frozen = session_from_dict(copy.deepcopy(session_to_dict(self.work)))
         fields, lines = delta(self.snap, frozen)
         if not fields and not lines:
@@ -374,8 +541,8 @@ class _SessionRun:
             except Exception:  # noqa: BLE001
                 log.exception("store write failed session_id=%s", self.sid)
                 return False
-        log.warning("gave up writing worker outcome session_id=%s (status keeps moving)", self.sid)
-        return True
+        log.error("gave up writing worker outcome session_id=%s (status keeps moving)", self.sid)
+        return False
 
     def _free_slot(self) -> None:
         try:
@@ -391,6 +558,40 @@ class _SessionRun:
             self.d.lease.release(repo, self.sid)
         except Exception:  # noqa: BLE001 - expires after the TTL
             log.warning("lease release failed session_id=%s", self.sid, exc_info=True)
+
+
+# ---------------------------------------------------------------- signals
+
+
+def make_signal_handler(
+    stop: StopSignal,
+    *,
+    grace: float,
+    hard_exit: Callable[[int], Any] = os._exit,
+    timer: Any = threading.Timer,
+) -> Callable[[int, Any], None]:
+    """Request a graceful stop; a watchdog hard-exits if it takes longer than `grace`."""
+
+    def handler(signum: int, _frame: Any) -> None:
+        first = not stop.requested
+        stop.request(signum)
+        if first:
+            log.warning("signal %s: stopping within %.0fs", signum, grace)
+            watchdog = timer(grace, hard_exit, args=(stop.exit_code(),))
+            watchdog.daemon = True
+            watchdog.start()
+
+    return handler
+
+
+def install_signal_handlers(
+    stop: StopSignal, *, grace: float, hard_exit: Callable[[int], Any] = os._exit
+) -> None:
+    handler = make_signal_handler(stop, grace=grace, hard_exit=hard_exit)
+    for name in ("SIGTERM", "SIGINT", "SIGBREAK"):  # SIGBREAK: Windows console close
+        sig = getattr(signal, name, None)
+        if sig is not None:
+            signal.signal(sig, handler)
 
 
 # ---------------------------------------------------------------- wiring
@@ -418,8 +619,8 @@ def build_worker_deps() -> WorkerDeps:
     root = config.workspace_root()
     worktrees = GitWorktreeManager(root=root)
     tracker = ChangeTracker()
-    repo_source = build_repo_source()
-    runtime = CodingRuntime()
+    repo_source = build_repo_source()  # its GitRunner reads GIT_TOKEN once, here
+    runtime = CodingRuntime(new_process_group=True, env_filter=scrub_cli_env)
     # Only for the CLI ask bridge (submit_ask: patch-based, no execution-mode branch).
     CodingBackendRegistry(
         store=store, lease=lease, worktrees=worktrees, tracker=tracker,
@@ -442,7 +643,17 @@ def build_worker_deps() -> WorkerDeps:
         lease_ttl_sec=float(config.lease_ttl_sec()),
         autosave_sec=config.autosave_sec(),
         min_free_gb=config.min_free_gb(),
+        stop_grace_sec=config.worker_stop_grace_sec(),
     )
+
+
+def _free_slot_best_effort(session_id: str) -> None:
+    try:
+        from am_dev_agent.adapters.queue.factory import build_spawn_queue
+
+        build_spawn_queue().mark_done(session_id)
+    except Exception:  # noqa: BLE001 - the running slot expires on its own
+        log.warning("could not free queue slot session_id=%s", session_id, exc_info=True)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -454,16 +665,18 @@ def main(argv: list[str] | None = None) -> int:
         print(f"op {args.op!r} not supported yet (session {args.session_id})", file=sys.stderr)
         return EXIT_USAGE
 
-    from am_dev_agent.shared.dotenv_load import load_dotenv_once
+    from am_dev_agent.shared import dotenv_load
     from am_dev_agent.shared.logging_setup import configure_logging
 
-    load_dotenv_once()
+    dotenv_load.load_dotenv_once()
     configure_logging("worker")
     try:
         deps = build_worker_deps()
     except Exception:  # noqa: BLE001
         log.exception("worker cannot build its stores session_id=%s", args.session_id)
+        _free_slot_best_effort(args.session_id)
         return EXIT_STORE_UNAVAILABLE
+    install_signal_handlers(deps.stop_signal, grace=deps.stop_grace_sec)
     return run_session(args.session_id, deps=deps)
 
 
