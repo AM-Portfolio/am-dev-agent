@@ -4,6 +4,8 @@ replicaCount: 1
 # dev: shared Postgres/Redis + detached worker Jobs.
 vault:
   enabled: true
+  role: "am-backend-role-dev"
+  authPath: "auth/jwt-nonprod"
   secretPaths:
     temporal:
       path: "apps/data/dev/services/am-dev-agent"
