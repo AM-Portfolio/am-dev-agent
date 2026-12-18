@@ -33,6 +33,8 @@ env:
   DEV_AGENT_GIT_BASE_URL: "https://github.com/AM-Portfolio"
   DEV_AGENT_WORKER_IMAGE: "ghcr.io/am-portfolio/am-dev-agent/am-dev-agent-worker:latest"
   DEV_AGENT_WORKER_NAMESPACE: "am-apps-dev"
+  DEV_AGENT_WORKER_SERVICE_ACCOUNT: "am-backend-sa"
+  DEV_AGENT_WORKER_SECRET: "am-dev-agent-worker-secrets"
   DEV_AGENT_WORKER_SECRET_NAME: "am-dev-agent-worker-secrets"
 
 # API stays under /api/v1/dev-agent (no prefix strip needed).
