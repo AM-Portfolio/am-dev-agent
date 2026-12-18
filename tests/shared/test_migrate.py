@@ -1,6 +1,6 @@
-from am_dev_agent.shared.migrate import migrate
+from am_dev_agent.shared.migrate import migrate, migrations_dir
 
-TABLES = {"sessions", "events", "checkpoints", "idempotency", "schema_migrations"}
+TABLES = {"sessions", "events", "checkpoints", "idempotency", "schema_migrations", "work_items"}
 
 
 def _tables(pool, schema):
@@ -13,7 +13,7 @@ def _tables(pool, schema):
 
 
 def test_migrate_is_idempotent(pg_pool_fixture):
-    assert migrate(pg_pool_fixture) == 1
+    assert migrate(pg_pool_fixture) == len(list(migrations_dir().glob("*.sql")))
     assert migrate(pg_pool_fixture) == 0
     assert _tables(pg_pool_fixture, "dev_agent") == TABLES
     assert not (_tables(pg_pool_fixture, "public") & TABLES)
@@ -45,8 +45,8 @@ def test_concurrent_migrate_does_not_race(pg_pool_fixture, monkeypatch):
 def test_migrate_is_not_capped_by_the_pool_statement_timeout(monkeypatch, request, tmp_path):
     """Pool statement_timeout=100ms: a 0.5s migration and a second migrate() waiting
     on the advisory lock both succeed, and pooled connections keep the pool value."""
-    from concurrent.futures import ThreadPoolExecutor
     import threading
+    from concurrent.futures import ThreadPoolExecutor
 
     monkeypatch.setenv("DEV_AGENT_PG_STATEMENT_TIMEOUT_MS", "100")
     pool = request.getfixturevalue("pg_pool_fixture")

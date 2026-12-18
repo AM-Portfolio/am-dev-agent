@@ -146,6 +146,17 @@ def session_store_mode() -> str:
     return "memory"
 
 
+def work_store_mode() -> str:
+    """DEV_AGENT_WORK_STORE (memory | pg); unset or unknown follows the session store
+    (pg when DEV_AGENT_SESSION_STORE is pg, else memory)."""
+    raw = env("DEV_AGENT_WORK_STORE", "").lower()
+    if raw in {"pg", "postgres"}:
+        return "pg"
+    if raw == "memory":
+        return "memory"
+    return "pg" if session_store_mode() == "pg" else "memory"
+
+
 def global_parallel_max() -> int:
     try:
         return max(1, int(env("DEV_AGENT_GLOBAL_PARALLEL_MAX", "8")))
