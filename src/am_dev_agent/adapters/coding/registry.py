@@ -133,6 +133,8 @@ class CodingBackendRegistry:
     def _on_cli_exit(self, session: CodingSession) -> None:
         """Every CLI exit frees its global spawn slot and persists the final state."""
         self.spawn_queue.mark_done(session.id)
+        if session.repo:
+            self.lease.release(session.repo, session.id)
         stored = self._store.put(session)
         if stored.work_id and stored.status not in {"cancelled", "paused"}:
             self._advance_on_finish(stored)
