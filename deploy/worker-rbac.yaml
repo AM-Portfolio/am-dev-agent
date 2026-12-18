@@ -1,10 +1,10 @@
 # RBAC for the am-dev-agent API (am-backend-sa) to launch and inspect worker Jobs
-# in am-agents-preprod.
+# in am-apps-preprod.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: am-dev-agent-worker-dispatcher
-  namespace: am-agents-preprod
+  namespace: am-apps-preprod
 rules:
   - apiGroups: ["batch"]
     resources: ["jobs"]
@@ -17,11 +17,11 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: am-dev-agent-worker-dispatcher
-  namespace: am-agents-preprod
+  namespace: am-apps-preprod
 subjects:
   - kind: ServiceAccount
     name: am-backend-sa
-    namespace: am-agents-preprod
+    namespace: am-apps-preprod
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
