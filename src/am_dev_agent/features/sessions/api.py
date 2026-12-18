@@ -19,7 +19,12 @@ from am_dev_agent.features.sessions.models import (
 from am_dev_agent.shared.auth import UserContext, require_mutate, require_read
 from am_dev_agent.shared.config import sse_idle_sec, sse_keepalive_sec
 from am_dev_agent.shared.deps import AppDeps
-from am_dev_agent.shared.errors import BadRequestError, ConflictError, NotFoundError
+from am_dev_agent.shared.errors import (
+    BadRequestError,
+    ConflictError,
+    GuardrailBlockedError,
+    NotFoundError,
+)
 from am_dev_agent.shared.logging_setup import get_logger
 
 router = APIRouter(tags=["sessions"])
@@ -74,10 +79,16 @@ def start_session(
         gates=body.gates,
         skills=body.skills,
         slug=body.slug,
+        priority=body.priority if body.priority is not None else 50,
         idempotency_key=(idem or "").strip() or None,
     )
     try:
         result = _deps(request).intake.accept(req)
+    except GuardrailBlockedError as exc:
+        log.warning("start_session blocked by guardrails: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc)
+        ) from exc
     except NotFoundError as exc:
         log.warning("start_session not found: %s", exc)
         raise HTTPException(
@@ -170,6 +181,10 @@ def approve_session(
     coding = _deps(request).coding
     try:
         session = coding.resume_session(session_id)
+    except GuardrailBlockedError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc)
+        ) from exc
     except NotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)
@@ -371,6 +386,10 @@ def resume_session(
             session_id,
             backend=(body.backend if body else None),
         )
+    except GuardrailBlockedError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc)
+        ) from exc
     except NotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)

@@ -14,7 +14,7 @@ from am_dev_agent.adapters.intake.models import WorkRequest
 from am_dev_agent.features.webhooks.models import N8nWorkBody, WebhookWorkBody
 from am_dev_agent.shared.config import bypass_auth, webhook_max_body, webhook_secret
 from am_dev_agent.shared.deps import AppDeps
-from am_dev_agent.shared.errors import BadRequestError, NotFoundError
+from am_dev_agent.shared.errors import BadRequestError, GuardrailBlockedError, NotFoundError
 from am_dev_agent.shared.logging_setup import get_logger
 
 router = APIRouter(tags=["webhooks"])
@@ -55,6 +55,8 @@ def _verify_signature(raw: bytes, signature: str | None) -> None:
 
 
 def _http(exc: Exception) -> HTTPException:
+    if isinstance(exc, GuardrailBlockedError):
+        return HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc))
     if isinstance(exc, NotFoundError):
         return HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
     if isinstance(exc, BadRequestError):
@@ -118,7 +120,7 @@ async def webhook_work(
     )
     try:
         result = _deps(request).intake.accept(req)
-    except (BadRequestError, NotFoundError) as exc:
+    except (BadRequestError, NotFoundError, GuardrailBlockedError) as exc:
         log.warning("webhook_work rejected: %s", exc)
         raise _http(exc) from exc
 
@@ -187,7 +189,7 @@ async def webhook_n8n(
     )
     try:
         result = _deps(request).intake.accept(req)
-    except (BadRequestError, NotFoundError) as exc:
+    except (BadRequestError, NotFoundError, GuardrailBlockedError) as exc:
         log.warning("webhook_n8n rejected: %s", exc)
         raise _http(exc) from exc
 
@@ -339,7 +341,7 @@ async def webhook_github_failure(
     )
     try:
         result = _deps(request).intake.accept(req)
-    except (BadRequestError, NotFoundError) as exc:
+    except (BadRequestError, NotFoundError, GuardrailBlockedError) as exc:
         raise _http(exc) from exc
 
     return JSONResponse(

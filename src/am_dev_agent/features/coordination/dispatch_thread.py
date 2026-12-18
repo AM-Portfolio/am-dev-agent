@@ -96,6 +96,7 @@ def build_dispatch_thread(registry: Any) -> DispatchThread:
             dispatcher,
             repo_source,
             attempts=attempts,
+            guardrails=registry.guardrails,
         )
 
     def reap() -> list[str]:

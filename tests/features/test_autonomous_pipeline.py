@@ -59,6 +59,7 @@ def test_autonomous_mode_bypasses_plan_gate(monkeypatch) -> None:
         repo="am-x",
         phase="plan",
         autonomy="autonomous",
+        priority=50,
         slug="feat-z",
         gates={"plan": "require_approval"},
     )

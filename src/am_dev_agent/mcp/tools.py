@@ -186,4 +186,48 @@ def dev_agent_approve_session(session_id: str) -> dict[str, Any]:
         session = deps.coding.resume_session(session_id)
     except (NotFoundError, BadRequestError) as exc:
         return {"ok": False, "error": str(exc)}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
     return {"ok": True, "item": session.to_dict()}
+
+
+@mcp.tool(name="dev_agent_get_controls")
+def dev_agent_get_controls() -> dict[str, Any]:
+    """Inspect guardrail config (minPriority, maxDailyFeatures, blockedIntervals, paused) & daily usage."""
+    return {"ok": True, **get_deps().coding.guardrails.status()}
+
+
+@mcp.tool(name="dev_agent_update_controls")
+def dev_agent_update_controls(
+    paused: Optional[bool] = None,
+    pause_reason: Optional[str] = None,
+    max_daily_features: Optional[int] = None,
+    min_priority: Optional[int] = None,
+    max_sessions_per_feature: Optional[int] = None,
+    max_concurrent_sessions: Optional[int] = None,
+    timezone: Optional[str] = None,
+    blocked_intervals: Optional[list[Any]] = None,
+) -> dict[str, Any]:
+    """Update token-saving guardrails (priority threshold, daily feature cap, quiet intervals, pause)."""
+    patch: dict[str, Any] = {}
+    if paused is not None:
+        patch["paused"] = paused
+    if pause_reason is not None:
+        patch["pauseReason"] = pause_reason
+    if max_daily_features is not None:
+        patch["maxDailyFeatures"] = max_daily_features
+    if min_priority is not None:
+        patch["minPriority"] = min_priority
+    if max_sessions_per_feature is not None:
+        patch["maxSessionsPerFeature"] = max_sessions_per_feature
+    if max_concurrent_sessions is not None:
+        patch["maxConcurrentSessions"] = max_concurrent_sessions
+    if timezone is not None:
+        patch["timezone"] = timezone
+    if blocked_intervals is not None:
+        patch["blockedIntervals"] = blocked_intervals
+    try:
+        get_deps().coding.guardrails.update_config(patch)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    return {"ok": True, **get_deps().coding.guardrails.status()}

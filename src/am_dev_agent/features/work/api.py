@@ -16,7 +16,12 @@ from am_dev_agent.adapters.workflow.service import (
 )
 from am_dev_agent.shared.auth import UserContext, require_mutate, require_read
 from am_dev_agent.shared.deps import AppDeps
-from am_dev_agent.shared.errors import BadRequestError, ConflictError, NotFoundError
+from am_dev_agent.shared.errors import (
+    BadRequestError,
+    ConflictError,
+    GuardrailBlockedError,
+    NotFoundError,
+)
 
 router = APIRouter(tags=["work"])
 
@@ -26,6 +31,8 @@ def _deps(request: Request) -> AppDeps:
 
 
 def _http(exc: Exception) -> HTTPException:
+    if isinstance(exc, GuardrailBlockedError):
+        return HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc))
     if isinstance(exc, NotFoundError):
         return HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
     if isinstance(exc, ConflictError):
@@ -140,7 +147,7 @@ def retrigger_work_stage(
             work_store=coding.work_store,
             launch_stage=_launch,
         )
-    except (NotFoundError, BadRequestError, ConflictError) as exc:
+    except (NotFoundError, BadRequestError, ConflictError, GuardrailBlockedError) as exc:
         raise _http(exc) from exc
     return {"item": _serialize(item)}
 
@@ -161,6 +168,6 @@ def skip_work_stage(
             by=_caller_identity(user),
             work_store=coding.work_store,
         )
-    except (NotFoundError, BadRequestError, ConflictError) as exc:
+    except (NotFoundError, BadRequestError, ConflictError, GuardrailBlockedError) as exc:
         raise _http(exc) from exc
     return {"item": _serialize(item)}
