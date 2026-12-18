@@ -46,8 +46,14 @@ def run_once(
     repo_source: Any,
     *,
     attempts: dict[str, int] | None = None,
+    guardrails: Any = None,
 ) -> int:
-    """Launch while the global cap and repo occupancy allow; returns how many launched."""
+    """Launch while the global cap, guardrails, and repo occupancy allow; returns how many launched."""
+    if guardrails is not None:
+        ok, reason = guardrails.can_dispatch_now()
+        if not ok:
+            log.info("dispatch blocked by guardrails: %s", reason)
+            return 0
     cap = repo_parallel_max()
     attempts = {} if attempts is None else attempts
     mirrored: dict[str, bool | None] = {}  # None: the check itself failed

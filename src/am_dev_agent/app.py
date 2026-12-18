@@ -16,6 +16,7 @@ from am_dev_agent.adapters.intake.service import WorkIntake
 from am_dev_agent.adapters.merge.manager import MergeManager, build_pr_opener
 from am_dev_agent.features import (
     backends,
+    controls,
     coordination,
     health,
     merge,
@@ -109,6 +110,7 @@ def create_app(
     for feature in (
         health,
         backends,
+        controls,
         sessions,
         coordination,
         merge,

@@ -27,6 +27,10 @@ class StartCodingSessionBody(BaseModel):
         default=None,
         description="work slug -> branch feature/<slug> or fix/<slug> (default: from task)",
     )
+    priority: int | None = Field(
+        default=None,
+        description="100=P0, 50=P1, 0=P2 (default 50 for interactive)",
+    )
 
 
 class SubmitAskBody(BaseModel):

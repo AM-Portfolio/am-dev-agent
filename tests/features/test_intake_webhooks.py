@@ -81,6 +81,7 @@ def test_webhook_accepts_valid_hmac(tmp_path) -> None:
         "backend": "openhands",
         "task": "fix webhook bug",
         "repo": "demo-repo",
+        "priority": 50,
         "idempotencyKey": "wh-1",
     }
     raw = json.dumps(body).encode("utf-8")
@@ -119,6 +120,7 @@ def test_webhook_idempotent_replay(tmp_path) -> None:
         "backend": "openhands",
         "task": "same key twice",
         "repo": "demo-repo",
+        "priority": 50,
         "idempotencyKey": "wh-dup",
     }
     raw = json.dumps(body).encode("utf-8")
@@ -156,6 +158,7 @@ def test_temporal_accept_work_activity(tmp_path) -> None:
             "backend": "openhands",
             "task": "from temporal",
             "repo": "demo-repo",
+            "priority": 50,
             "idempotencyKey": "tmp-1",
             "workflowId": "wf-1",
         },

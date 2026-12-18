@@ -30,6 +30,7 @@ from am_dev_agent.adapters.git_worktree.naming import (
     derive_slug,
     kind_for,
 )
+from am_dev_agent.adapters.guardrails.service import GuardrailService, resolve_feature_key
 from am_dev_agent.adapters.queue.factory import build_spawn_queue
 from am_dev_agent.adapters.queue.port import SpawnQueuePort
 from am_dev_agent.adapters.repo_lease.factory import build_repo_lease
@@ -77,7 +78,7 @@ from am_dev_agent.shared.config import (
     hub_sse_url,
     max_auto_resumes,
 )
-from am_dev_agent.shared.errors import BadRequestError, ConflictError, NotFoundError
+from am_dev_agent.shared.errors import BadRequestError, ConflictError, GuardrailBlockedError, NotFoundError
 from am_dev_agent.shared.logging_setup import get_logger
 
 log = get_logger("coding.registry")
@@ -104,6 +105,7 @@ class CodingBackendRegistry:
         spawn_queue: SpawnQueuePort | None = None,
         work_store: WorkItemStorePort | None = None,
         workflow_engine: WorkflowEngine | None = None,
+        guardrails: GuardrailService | None = None,
     ) -> None:
         self._store = store or build_session_store()
         self.lease = lease or build_repo_lease()
@@ -118,6 +120,7 @@ class CodingBackendRegistry:
         self.spawn_queue = spawn_queue or build_spawn_queue()
         self.work_store = work_store or build_work_store()
         self.workflow_engine = workflow_engine or WorkflowEngine(default_specs())
+        self.guardrails = guardrails or GuardrailService()
         self.runtime.on_ask = self._on_cli_ask
         self.runtime.on_exit = self._on_cli_exit
         self._adapters: dict[str, CodingBackendAdapter] = {}
@@ -244,11 +247,14 @@ class CodingBackendRegistry:
     ) -> CodingSession:
         chosen_backend = backend or next(iter(self._adapters), "claude_code")
         orig_task = ""
+        prior_priority = 50
         for st in item.stages.values():
             if st.session_ids:
                 prior = self._store.get(st.session_ids[0])
-                if prior is not None and prior.task:
-                    orig_task = prior.task.split("\n\nStage requirements (", 1)[0]
+                if prior is not None:
+                    prior_priority = prior.priority
+                    if prior.task:
+                        orig_task = prior.task.split("\n\nStage requirements (", 1)[0]
                     break
         task = build_stage_task(
             stage, item.slug, original_task=orig_task, addendum=addendum
@@ -259,6 +265,7 @@ class CodingBackendRegistry:
             requester=requester,
             repo=item.repo,
             phase=stage,
+            priority=prior_priority,
             slug=item.slug,
             work_id=item.id,
             branch=item.branch,
@@ -375,6 +382,20 @@ class CodingBackendRegistry:
             self._reject_if_same_work_live(
                 repo=repo_name, task=task_clean, slug=slug, branch=branch
             )
+
+        effective_slug = slug or (
+            derive_slug(task_clean, slug, kind=kind_for(task_clean)) if repo_name else None
+        )
+        feature_key = resolve_feature_key(
+            slug=effective_slug, work_id=work_id, session_id=session_id
+        )
+        active_count = sum(1 for s in self._store.list(limit=200) if s.status == "running")
+        self.guardrails.check_and_record(
+            feature_key,
+            priority=priority,
+            session_id=session_id,
+            active_sessions=active_count,
+        )
 
         if execution_mode() == "remote":
             session = new_remote_session(
@@ -872,6 +893,17 @@ class CodingBackendRegistry:
             and not Path(session.worktree_path).is_dir()
         ):
             raise BadRequestError("worktree is gone; start a new session on the same branch")
+
+        feature_key = resolve_feature_key(
+            slug=session.slug, work_id=session.work_id, session_id=session.id
+        )
+        active_count = sum(1 for s in self._store.list(limit=200) if s.status == "running")
+        self.guardrails.check_and_record(
+            feature_key,
+            priority=session.priority,
+            session_id=session.id,
+            active_sessions=active_count,
+        )
 
         cp = read_checkpoint(session.id)
         prev_backend = session.backend
