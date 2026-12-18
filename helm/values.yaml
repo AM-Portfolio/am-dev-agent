@@ -54,6 +54,7 @@ vault:
         DEV_AGENT_REDIS_PASSWORD: "password"
 
 env:
+  HOME: "/tmp"
   DEV_AGENT_CODING_DRY_RUN: "1"
   DEV_AGENT_BYPASS_AUTH: "0"
   # Pod stdout/stderr is shipped to Loki by Alloy; keep file logging off in k8s.
