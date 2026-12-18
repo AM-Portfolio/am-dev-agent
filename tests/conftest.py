@@ -14,6 +14,13 @@ import pytest
 from store_guards import check_pg_test_url, check_redis_test_url
 
 
+@pytest.fixture(autouse=True)
+def _default_guardrails_for_legacy_tests(monkeypatch):
+    """Legacy unit tests omit priority and create >10 sessions; test_guardrails_controls unsets these."""
+    monkeypatch.setenv("DEV_AGENT_MIN_PRIORITY", "0")
+    monkeypatch.setenv("DEV_AGENT_MAX_DAILY_FEATURES", "0")
+
+
 @pytest.fixture
 def pg_pool_fixture(monkeypatch):
     url = os.environ.get("DEV_AGENT_TEST_PG_URL", "").strip()
