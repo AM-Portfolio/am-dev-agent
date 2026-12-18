@@ -145,6 +145,9 @@ def test_github_failure_webhook_assigns_p0_for_main_and_p1_for_develop(monkeypat
         "repo": "am-x", "branch": "feature/abc", "sha": "111", "url": "https://gh/1",
     })
     assert r_feat.status_code == 202 and r_feat.json()["priorityLabel"] == "P2"
+    assert r_feat.json()["status"] == "paused"
+    assert r_feat.json()["pauseReason"] == "awaiting_approval"
+    assert r_feat.json()["approvalRequired"] is True
 
     r_dev = client.post("/api/v1/dev-agent/webhooks/github-failure", json={
         "repo": "am-x", "branch": "develop", "sha": "222", "url": "https://gh/2",
@@ -157,3 +160,16 @@ def test_github_failure_webhook_assigns_p0_for_main_and_p1_for_develop(monkeypat
     assert r_main.status_code == 202 and r_main.json()["priorityLabel"] == "P0"
 
     assert r_main.json()["priority"] > r_dev.json()["priority"] > r_feat.json()["priority"]
+
+    # Approving the paused awaiting_approval session queues/resumes it
+    import base64, json as _json
+    hdr = base64.urlsafe_b64encode(b'{"alg":"none"}').rstrip(b"=").decode()
+    pay = base64.urlsafe_b64encode(_json.dumps({"sub": "alice", "roles": ["dev-agent-operator"]}).encode()).rstrip(b"=").decode()
+    monkeypatch.setenv("DEV_AGENT_EXECUTION", "remote")
+    r_app = client.post(
+        f"/api/v1/dev-agent/sessions/{r_main.json()['sessionId']}/approve",
+        headers={"Authorization": f"Bearer {hdr}.{pay}."},
+    )
+    assert r_app.status_code == 200
+    assert r_app.json()["item"]["status"] == "queued"
+    assert r_app.json()["approvedBy"] == "alice"

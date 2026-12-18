@@ -160,6 +160,32 @@ def cancel_session(
     return {"item": session.to_dict(), "userId": _user.user_id}
 
 
+@router.post("/api/v1/dev-agent/sessions/{session_id}/approve")
+def approve_session(
+    session_id: str,
+    request: Request,
+    _user: UserContext = Depends(require_mutate),
+) -> dict[str, Any]:
+    """Approve an awaiting_approval session so it is queued/launched."""
+    coding = _deps(request).coding
+    try:
+        session = coding.resume_session(session_id)
+    except NotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)
+        ) from exc
+    except BadRequestError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+    except ConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail=str(exc)
+        ) from exc
+    log.info("approve_session session_id=%s by=%s status=%s", session_id, _user.user_id, session.status)
+    return {"item": session.to_dict(), "approvedBy": _user.user_id}
+
+
 @router.get("/api/v1/dev-agent/sessions/{session_id}/logs")
 def session_logs(
     session_id: str,

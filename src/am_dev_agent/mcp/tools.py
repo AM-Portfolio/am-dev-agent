@@ -176,3 +176,14 @@ def dev_agent_answer(
     except BadRequestError as exc:
         return {"ok": False, "error": str(exc)}
     return {"ok": True, "item": session.to_dict()}
+
+
+@mcp.tool(name="dev_agent_approve_session")
+def dev_agent_approve_session(session_id: str) -> dict[str, Any]:
+    """Approve a paused/awaiting_approval session (e.g. from CI failure) to run."""
+    deps = get_deps()
+    try:
+        session = deps.coding.resume_session(session_id)
+    except (NotFoundError, BadRequestError) as exc:
+        return {"ok": False, "error": str(exc)}
+    return {"ok": True, "item": session.to_dict()}
