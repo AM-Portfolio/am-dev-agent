@@ -903,6 +903,7 @@ class CodingBackendRegistry:
             priority=session.priority,
             session_id=session.id,
             active_sessions=active_count,
+            enforce_priority=False,
         )
 
         cp = read_checkpoint(session.id)

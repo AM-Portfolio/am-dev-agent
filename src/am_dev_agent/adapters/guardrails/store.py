@@ -202,7 +202,10 @@ class PgGuardrailStore:
 
 def build_guardrail_store() -> GuardrailStorePort:
     if work_store_mode() == "pg":
-        from am_dev_agent.shared.pg import pg_pool
+        from am_dev_agent.shared.config import pg_url
 
-        return PgGuardrailStore(pg_pool())
+        if pg_url():
+            from am_dev_agent.shared.pg import pg_pool
+
+            return PgGuardrailStore(pg_pool())
     return MemoryGuardrailStore()
