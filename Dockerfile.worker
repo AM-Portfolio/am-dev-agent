@@ -29,4 +29,6 @@ RUN pip install --no-cache-dir ".[pg,redis,k8s,mcp]"
 ENV TZ=Asia/Kolkata \
     DEV_AGENT_FILE_LOG=0
 
+LABEL org.opencontainers.image.source="https://github.com/AM-Portfolio/am-dev-agent"
+
 ENTRYPOINT ["python", "-m", "am_dev_agent.worker.run_session"]
