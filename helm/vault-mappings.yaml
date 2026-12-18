@@ -20,4 +20,5 @@ vault:
       mappings:
         DEV_AGENT_REDIS_HOST: "host"
         DEV_AGENT_REDIS_PORT: "port"
+        DEV_AGENT_REDIS_USERNAME: "username"
         DEV_AGENT_REDIS_PASSWORD: "password"

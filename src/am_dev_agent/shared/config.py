@@ -281,8 +281,13 @@ def redis_url() -> str:
         return ""
     port = _int_min("DEV_AGENT_REDIS_PORT", 6379, 1)
     db = _int_min("DEV_AGENT_REDIS_DB", 5, 0)
+    username = env("DEV_AGENT_REDIS_USERNAME")
     password = env("DEV_AGENT_REDIS_PASSWORD")
-    auth = f":{quote(password, safe='')}@" if password else ""
+    if password:
+        user_part = quote(username, safe="") if username else ""
+        auth = f"{user_part}:{quote(password, safe='')}@"
+    else:
+        auth = ""
     return f"redis://{auth}{host_name}:{port}/{db}"
 
 
