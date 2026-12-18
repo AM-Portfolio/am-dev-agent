@@ -353,12 +353,15 @@ def test_resumed_session_gets_its_own_job_name(monkeypatch) -> None:
 
 def test_op_and_mirror_manifests(monkeypatch) -> None:
     _worker_env(monkeypatch)
-    op = op_job_manifest("rebase", "code-abc123")
+    op = op_job_manifest("rebase", "code-abc123", 2)
     assert op["spec"]["template"]["spec"]["containers"][0]["command"] == [
-        "python", "-m", "am_dev_agent.worker.run_session", "code-abc123", "--op", "rebase",
+        "python", "-m", "am_dev_agent.worker.run_op", "rebase", "code-abc123", "--seq", "2",
     ]
     assert op["metadata"]["labels"]["op"] == "rebase"
+    assert op["metadata"]["name"] == "dev-agent-op-rebase-code-abc123-a2"
     assert _DNS1123.match(op["metadata"]["name"])
+    assert op["spec"]["template"]["spec"]["automountServiceAccountToken"] is False
+    assert "GIT_TOKEN" in _secret_refs(op) and "GIT_TOKEN" not in _literal_env(op)
     mirror = mirror_job_manifest("am-Dev_Agent")
     assert mirror["spec"]["template"]["spec"]["containers"][0]["command"] == [
         "python", "-m", "am_dev_agent.mirror", "--repo", "am-Dev_Agent",

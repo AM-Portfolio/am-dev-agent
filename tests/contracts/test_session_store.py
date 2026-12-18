@@ -106,6 +106,52 @@ def test_patch_with_wrong_expected_status_raises_conflict(store):
     assert out.last_answer == "y"
 
 
+def test_patch_with_expected_fields(store):
+    store.put(make_session("code-f1", status="coding_done"))
+    with pytest.raises(ConflictError):
+        store.patch("code-f1", {"op_running": "rebase"}, expect_fields={"op_seq": 4})
+    with pytest.raises(ConflictError):  # both guards must hold
+        store.patch(
+            "code-f1", {"op_running": "rebase"}, expect_status=frozenset({"running"}),
+            expect_fields={"op_running": None},
+        )
+    assert store.get("code-f1").op_running is None
+    out = store.patch(
+        "code-f1", {"op_running": "rebase", "op_seq": 1, "op_started_at": 5.5},
+        expect_status=frozenset({"coding_done"}), expect_fields={"op_running": None, "op_seq": 0},
+        append_logs=["op queued"],
+    )
+    assert (out.op_running, out.op_seq, out.op_started_at) == ("rebase", 1, 5.5)
+    out = store.patch(
+        "code-f1", {"op_running": None, "op_result": {"status": "rebased", "files": ["a"]}},
+        expect_fields={"op_running": "rebase", "op_seq": 1},
+    )
+    got = store.get("code-f1")
+    assert got.op_running is None and got.op_result == {"status": "rebased", "files": ["a"]}
+    assert got.logs[-1] == "op queued"
+    with pytest.raises(ValueError):
+        store.patch("code-f1", {}, expect_fields={"nope": 1})
+    with pytest.raises(NotFoundError):
+        store.patch("code-nope", {}, expect_fields={"op_running": None})
+
+
+def test_expected_fields_let_exactly_one_writer_take_a_marker(store):
+    for r in range(ROUNDS):
+        sid = f"code-m{r}"
+        store.put(make_session(sid, status="coding_done"))
+
+        def take(sid=sid):
+            try:
+                store.patch(sid, {"op_running": "rebase", "op_seq": 1},
+                            expect_fields={"op_running": None, "op_seq": 0})
+                return True
+            except ConflictError:
+                return False
+
+        assert sorted(run_together(take, take)) == [False, True], r
+        assert store.get(sid).op_seq == 1
+
+
 def test_patch_unknown_id_raises_not_found(store):
     with pytest.raises(NotFoundError):
         store.patch("code-nope", {"status": "running"})

@@ -70,8 +70,8 @@ class K8sJobDispatcher:
     def launch_mirror(self, repo: str) -> None:
         self._submit(mirror_job_manifest(repo))
 
-    def launch_op(self, op: str, session_id: str) -> None:
-        self._submit(op_job_manifest(op, session_id))
+    def launch_op(self, op: str, session_id: str, attempt: int = 0) -> None:
+        self._submit(op_job_manifest(op, session_id, attempt))
 
     def _submit(self, manifest: dict[str, Any]) -> None:
         if self._create_job is None:

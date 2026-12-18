@@ -164,11 +164,16 @@ def session_job_manifest(session: Any) -> dict[str, Any]:
     )
 
 
-def op_job_manifest(op: str, session_id: str) -> dict[str, Any]:
+def op_job_manifest(op: str, session_id: str, attempt: int = 0) -> dict[str, Any]:
+    """One Job per op attempt: a later attempt within the TTL must not hit the old name.
+
+    The attempt is the session's op_seq; run_op does nothing unless it still matches.
+    """
+    seq = max(0, int(attempt))
     return _job(
-        job_name("dev-agent-op", op, session_id),
+        job_name("dev-agent-op", op, session_id, f"a{seq}"),
         {"app": WORKER_APP, "session": session_id, "op": op},
-        ["python", "-m", "am_dev_agent.worker.run_session", session_id, "--op", op],
+        ["python", "-m", "am_dev_agent.worker.run_op", op, session_id, "--seq", str(seq)],
         mirror_rw=False,
     )
 

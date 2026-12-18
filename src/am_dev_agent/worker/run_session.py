@@ -6,7 +6,7 @@ in this process through CodingRuntime (own process group, credentials scrubbed f
 its environment), and is the only writer of the run's outcome.
 
 Exit codes: 0 done (the session reached an end state the worker recorded), 1 worker
-error, 2 bad usage (`--op` until Task 10), 10 lost lease, 11 store unavailable,
+error, 2 bad usage (`--op`: ops run in am_dev_agent.worker.run_op), 10 lost lease, 11 store unavailable,
 12 not claimable, 143/130 stopped by SIGTERM/SIGINT.
 
 Ownership: the repo lease is the authority. Once it is lost the worker writes nothing
@@ -699,10 +699,14 @@ def _free_slot_best_effort(session_id: str) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m am_dev_agent.worker.run_session")
     parser.add_argument("session_id")
-    parser.add_argument("--op", default=None, help="one-shot operation (Task 10)")
+    parser.add_argument("--op", default=None, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.op:
-        print(f"op {args.op!r} not supported yet (session {args.session_id})", file=sys.stderr)
+        print(
+            f"ops do not run here; use: python -m am_dev_agent.worker.run_op "
+            f"{args.op} {args.session_id} --seq <n>",
+            file=sys.stderr,
+        )
         return EXIT_USAGE
 
     from am_dev_agent.shared import dotenv_load

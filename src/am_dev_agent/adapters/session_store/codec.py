@@ -94,6 +94,12 @@ def session_from_dict(data: dict[str, Any]) -> CodingSession:
         vendor_session_id=data.get("vendor_session_id"),
         pause_reason=data.get("pause_reason"),
         resume_count=int(data.get("resume_count") or 0),
+        op_running=data.get("op_running"),
+        op_seq=int(data.get("op_seq") or 0),
+        op_started_at=(
+            float(data["op_started_at"]) if data.get("op_started_at") is not None else None
+        ),
+        op_result=data.get("op_result"),
         version=int(data.get("version") or 0),
     )
 
@@ -124,6 +130,10 @@ def session_to_dict(session: CodingSession) -> dict[str, Any]:
         "vendor_session_id": session.vendor_session_id,
         "pause_reason": session.pause_reason,
         "resume_count": session.resume_count,
+        "op_running": session.op_running,
+        "op_seq": session.op_seq,
+        "op_started_at": session.op_started_at,
+        "op_result": session.op_result,
         "base_sha": session.base_sha,
         "changed_files": list(session.changed_files),
         "touched_symbols": list(session.touched_symbols),

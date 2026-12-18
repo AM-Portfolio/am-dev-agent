@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from dataclasses import fields as dc_fields
 from functools import lru_cache
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from am_dev_agent.shared.errors import ConflictError
@@ -41,6 +41,28 @@ def prepare_fields(fields: dict[str, Any]) -> dict[str, Any]:
 def check_status(current: str, expect_status: frozenset[str] | None) -> None:
     if expect_status is not None and current not in expect_status:
         raise ConflictError(f"session status is {current}, expected one of {sorted(expect_status)}")
+
+
+def prepare_expect_fields(expect_fields: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """Validate the keys of an expect_fields guard (same names patch accepts)."""
+    if expect_fields is None:
+        return None
+    bad = sorted(set(expect_fields) - patchable_keys())
+    if bad:
+        raise ValueError(f"cannot guard on session keys: {bad}")
+    return dict(expect_fields)
+
+
+def check_fields(stored: CodingSession, expect_fields: dict[str, Any] | None) -> None:
+    """ConflictError unless every named key currently equals its expected value."""
+    if not expect_fields:
+        return
+    from am_dev_agent.adapters.session_store.codec import session_to_dict
+
+    current = session_to_dict(stored)
+    wrong = sorted(k for k, v in expect_fields.items() if current.get(k) != v)
+    if wrong:
+        raise ConflictError(f"session fields changed: {wrong}")
 
 
 def apply_fields(

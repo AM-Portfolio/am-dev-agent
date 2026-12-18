@@ -36,9 +36,9 @@ class InProcessDispatcher:
         log.info("inprocess mirror refresh repo=%s", repo)
         self._repo_source.refresh(repo)  # creates the mirror when missing
 
-    def launch_op(self, op: str, session_id: str) -> None:
+    def launch_op(self, op: str, session_id: str, attempt: int = 0) -> None:
         handler = self._ops.get(op)
         if handler is None:
             raise BadRequestError(f"unknown op: {op}")
-        log.info("inprocess op=%s session_id=%s", op, session_id)
+        log.info("inprocess op=%s session_id=%s attempt=%s", op, session_id, attempt)
         handler(session_id)

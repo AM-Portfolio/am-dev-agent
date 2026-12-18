@@ -8,11 +8,11 @@ from __future__ import annotations
 
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from am_dev_agent.adapters.session_store.codec import session_from_dict, session_to_dict
-from am_dev_agent.adapters.session_store.patching import prepare_fields
+from am_dev_agent.adapters.session_store.patching import prepare_expect_fields, prepare_fields
 from am_dev_agent.shared.errors import ConflictError, NotFoundError
 
 if TYPE_CHECKING:
@@ -33,9 +33,11 @@ _PATCH = (
     "coalesce(data -> 'logs', '[]'::jsonb) || %(l)s), "
     "status = (data || %(f)s) ->> 'status', repo = (data || %(f)s) ->> 'repo', "
     "updated_at = %(ts)s, version = version + 1 "
-    "where id = %(id)s and (%(st)s::text[] is null or status = any(%(st)s::text[])) "
-    "returning data, version"
+    "where id = %(id)s and (%(st)s::text[] is null or status = any(%(st)s::text[]))"
+    "{guard} returning data, version"
 )
+# expect_fields: a missing key reads as JSON null. Keys go in as parameters too.
+_GUARD = " and coalesce(data -> %(gk{i})s::text, 'null'::jsonb) = %(gv{i})s::jsonb"
 _CLAIM = (
     "update sessions set status = %(to)s, updated_at = %(ts)s, version = version + 1, "
     "data = data || jsonb_build_object('status', %(to)s::text, 'updated_at', %(ts)s::double precision) "
@@ -85,28 +87,37 @@ class PgSessionStore:
         *,
         expect_status: frozenset[str] | None = None,
         append_logs: Sequence[str] = (),
+        expect_fields: Mapping[str, Any] | None = None,
     ) -> CodingSession:
         from psycopg.types.json import Jsonb
 
         values = prepare_fields(fields)
-        params = {
+        guard = prepare_expect_fields(expect_fields) or {}
+        params: dict[str, Any] = {
             "f": Jsonb(values),
             "l": Jsonb([str(line) for line in append_logs]),
             "ts": float(values["updated_at"]),
             "id": session_id,
             "st": sorted(expect_status) if expect_status is not None else None,
         }
+        clauses = []
+        for i, (key, value) in enumerate(sorted(guard.items())):
+            params[f"gk{i}"], params[f"gv{i}"] = key, Jsonb(value)
+            clauses.append(_GUARD.format(i=i))
+        sql = _PATCH.replace("{guard}", "".join(clauses))  # not format(): '{logs}' is SQL
         with self._pool.connection() as conn:
-            row = conn.execute(_PATCH, params).fetchone()
-            if row is None:  # zero rows: unknown id or wrong status
+            row = conn.execute(sql, params).fetchone()
+            if row is None:  # zero rows: unknown id, wrong status or a changed field
                 current = conn.execute("select status from sessions where id = %s", (session_id,)).fetchone()
         if row is not None:
             return _load(*row)
         if current is None:
             raise NotFoundError("not found")
-        raise ConflictError(
-            f"session status is {current[0]}, expected one of {params['st']}"
-        )
+        if params["st"] is not None and current[0] not in params["st"]:
+            raise ConflictError(
+                f"session status is {current[0]}, expected one of {params['st']}"
+            )
+        raise ConflictError(f"session fields changed: {sorted(guard)}")
 
     def claim(self, session_id: str, *, from_status: str, to_status: str) -> bool:
         params = {"to": to_status, "ts": time.time(), "id": session_id, "from": from_status}

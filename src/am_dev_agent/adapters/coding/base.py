@@ -51,6 +51,12 @@ class CodingSession:
     vendor_session_id: str | None = None  # CLI's own session id (native resume)
     pause_reason: str | None = None  # limit_hit | worker_lost while status == paused
     resume_count: int = 0
+    # One-shot op (remote rebase): the running op's name, its attempt number (also in
+    # the op Job name), when it was launched, and the last op's outcome.
+    op_running: str | None = None
+    op_seq: int = 0
+    op_started_at: float | None = None
+    op_result: dict[str, Any] | None = None
     version: int = 0  # bumped by the store on every write (optimistic concurrency)
 
     def to_dict(self) -> dict[str, Any]:
@@ -77,6 +83,9 @@ class CodingSession:
             "result": self.result,
             "pauseReason": self.pause_reason,
             "resumeCount": self.resume_count,
+            "opRunning": self.op_running,
+            "opSeq": self.op_seq,
+            "opResult": self.op_result,
             "vendorSessionId": self.vendor_session_id,
             "baseSha": self.base_sha,
             "changedFiles": list(self.changed_files),

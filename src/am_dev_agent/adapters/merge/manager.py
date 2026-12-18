@@ -12,10 +12,15 @@ from am_dev_agent.adapters.coding.base import CodingSession
 from am_dev_agent.adapters.git_worktree.manager import GitWorktreeManager
 from am_dev_agent.adapters.repo_lease.memory import RepoLeasePort
 from am_dev_agent.adapters.session_store.memory import MemorySessionStore
-from am_dev_agent.shared.errors import BadRequestError, NotFoundError
+from am_dev_agent.shared.config import execution_mode, prod_branches
+from am_dev_agent.shared.errors import BadRequestError, ConflictError, NotFoundError
 from am_dev_agent.shared.logging_setup import get_logger
 
 log = get_logger("merge")
+
+# A worker may push the session branch in these statuses: no rebase then.
+_WORKER_STATUSES = frozenset({"queued", "running", "waiting_for_user"})
+_OP_STALE_SEC = 1800.0  # an op marker this old belongs to a Job that died
 
 
 class PrOpener(Protocol):
@@ -76,8 +81,12 @@ class MergeManager:
     pr_opener: PrOpener
     lease: RepoLeasePort | None = None
     on_peer_rebase_required: Callable[[CodingSession, CodingSession], None] | None = None
+    dispatcher: Any = None  # DispatcherPort for remote ops; built on first use when None
 
     def refresh_changes(self, session: CodingSession) -> CodingSession:
+        if execution_mode() == "remote":
+            # The API has no checkout: the worker (or the rebase op) patches these sets.
+            return session
         cs = self.tracker.scan(
             worktree_path=session.worktree_path, base_sha=session.base_sha
         )
@@ -291,6 +300,12 @@ class MergeManager:
 
     def _cleanup_worktree_after_merge(self, session: CodingSession) -> None:
         """Delete session wt-* and release lease — never the main clone."""
+        if execution_mode() == "remote":
+            # worktree_path is a worker pod path, gone with the pod: nothing local to delete.
+            session.worktree_path = None
+            if self.lease is not None and session.repo:
+                self.lease.release(session.repo, session.id)
+            return
         shared = any(
             o.id != session.id
             and o.worktree_path
@@ -321,7 +336,12 @@ class MergeManager:
         if session is None:
             raise NotFoundError("not found")
 
-        needs_verify = (
+        if execution_mode() == "remote" and not confirmed:
+            raise BadRequestError(
+                "remote mode has no local checkout to verify the merge — "
+                "merge first, then pass confirmed=true"
+            )
+        needs_verify = execution_mode() != "remote" and (
             self.worktrees.enabled
             and bool(session.branch)
             and bool(session.repo_root)
@@ -391,6 +411,8 @@ class MergeManager:
         session = self.store.get(session_id)
         if session is None:
             raise NotFoundError("not found")
+        if execution_mode() == "remote":
+            return self._rebase_remote(session)
         if not session.worktree_path or not session.repo_root:
             raise BadRequestError("no worktree to rebase")
         log.info(
@@ -409,3 +431,63 @@ class MergeManager:
         session.logs.append(f"rebased onto base; baseSha={new_sha}")
         self.refresh_changes(session)
         return session
+
+    def _rebase_remote(self, session: CodingSession) -> CodingSession:
+        """Launch the rebase op Job once; while it runs, a repeat request launches nothing.
+
+        The op marker (op_running / op_seq) is taken with a compare-and-set patch, so of
+        several concurrent requests (any replica) exactly one launches. run_op clears it.
+        A marker older than _OP_STALE_SEC (Job died before clearing it) is taken over.
+        """
+        if not session.repo or not session.branch:
+            raise BadRequestError("session has no pushed branch to rebase")
+        if session.branch.casefold() in {b.casefold() for b in prod_branches()}:
+            raise BadRequestError(f"refusing to rebase production branch {session.branch}")
+        if session.status in _WORKER_STATUSES:
+            raise BadRequestError(
+                f"session is {session.status}: a worker owns the branch; rebase after it stops"
+            )
+        now = time.time()
+        if session.op_running and now - (session.op_started_at or 0.0) < _OP_STALE_SEC:
+            log.info(
+                "rebase op already running session_id=%s op=%s seq=%s",
+                session.id, session.op_running, session.op_seq,
+            )
+            return session
+        seq = session.op_seq + 1
+        try:
+            marked = self.store.patch(
+                session.id,
+                {"op_running": "rebase", "op_seq": seq, "op_started_at": now},
+                expect_status=frozenset({session.status}),
+                expect_fields={"op_running": session.op_running, "op_seq": session.op_seq},
+                append_logs=[f"rebase op #{seq} launched (remote)"],
+            )
+        except ConflictError:  # another request took the marker (or the status moved)
+            current = self.store.get(session.id) or session
+            log.info("rebase op not launched (marker taken) session_id=%s", session.id)
+            return current
+        try:
+            self._dispatcher().launch_op("rebase", session.id, attempt=seq)
+        except Exception as exc:
+            log.error("rebase op launch failed session_id=%s: %s", session.id, exc)
+            try:
+                self.store.patch(
+                    session.id,
+                    {"op_running": None, "op_started_at": None,
+                     "op_result": {"op": "rebase", "seq": seq, "status": "launch_failed"}},
+                    expect_fields={"op_running": "rebase", "op_seq": seq},
+                    append_logs=[f"rebase op #{seq} not launched: {type(exc).__name__}"],
+                )
+            except ConflictError:
+                pass
+            raise
+        log.info("rebase op launched session_id=%s seq=%s", session.id, seq)
+        return marked
+
+    def _dispatcher(self) -> Any:
+        if self.dispatcher is None:
+            from am_dev_agent.adapters.dispatch.factory import build_dispatcher
+
+            self.dispatcher = build_dispatcher()
+        return self.dispatcher

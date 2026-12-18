@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:
@@ -30,8 +30,13 @@ class SessionStorePort(Protocol):
         *,
         expect_status: frozenset[str] | None = None,
         append_logs: Sequence[str] = (),
+        expect_fields: Mapping[str, Any] | None = None,
     ) -> CodingSession:
         """Atomically set only the named top-level keys and return the updated session.
+
+        expect_fields guards the write like expect_status: every named key (session_to_dict
+        form; a missing key counts as None) must currently equal its value, else
+        ConflictError. Used as a compare-and-set marker, e.g. op_running for one-shot ops.
 
         append_logs is added to the end of the current logs in the same atomic step;
         "logs" itself (and id, version, created_at) cannot be set through fields.

@@ -47,6 +47,10 @@ def rich_session(sid: str) -> CodingSession:
     s.flags = ["f1"]
     s.vendor_session_id = "v-1"
     s.resume_count = 2
+    s.op_running = "rebase"
+    s.op_seq = 3
+    s.op_started_at = 1_700_000_001.25
+    s.op_result = {"op": "rebase", "status": "rebase_conflict", "files": ["a.py"]}
     s.session_policy.phase = "review"
     s.session_policy.suggested_skills = ["s1"]
     s.pending_prompt = PendingPrompt(

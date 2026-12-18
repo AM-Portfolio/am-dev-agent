@@ -688,7 +688,11 @@ class CodingBackendRegistry:
             raise NotFoundError(f"unknown backend: {target}")
         if not backend_enabled(target):
             raise BadRequestError(f"backend {target} is not enabled in this deployment")
-        if session.worktree_path and not Path(session.worktree_path).is_dir():
+        if (
+            execution_mode() != "remote"  # remote: a pod path; the worker re-prepares the branch
+            and session.worktree_path
+            and not Path(session.worktree_path).is_dir()
+        ):
             raise BadRequestError("worktree is gone; start a new session on the same branch")
 
         cp = read_checkpoint(session.id)
@@ -781,6 +785,8 @@ class CodingBackendRegistry:
         return paused
 
     def cancel_session(self, session_id: str) -> CodingSession | None:
+        if execution_mode() == "remote":
+            return self._cancel_remote(session_id)
         session, changed = self._mark_cancelled(session_id)
         if session is None or not changed:
             return session
@@ -814,6 +820,30 @@ class CodingBackendRegistry:
         return self._store.patch(
             session_id, fields, expect_status=frozenset({"cancelled"}), append_logs=notes
         )
+
+    def _cancel_remote(self, session_id: str) -> CodingSession | None:
+        """Remote: mark cancelled and free the lease and queue slot. Nothing local.
+
+        The worker sees the status (or the lost lease), stops its CLI and pushes its
+        branch; its workspace goes with the pod. No runtime.cancel, no worktree removal.
+        """
+        stored = self._store.get(session_id)
+        if stored is None or stored.status not in _LIVE_STATUSES:
+            return stored
+        try:
+            session = self._store.patch(
+                session_id,
+                {"status": "cancelled"},
+                expect_status=_LIVE_STATUSES,
+                append_logs=["cancelled by operator"],
+            )
+        except ConflictError:  # finished or cancelled meanwhile
+            return self._store.get(session_id)
+        log.info("cancel_session remote session_id=%s repo=%s", session_id, session.repo or "-")
+        self.spawn_queue.mark_done(session.id)
+        if session.repo:
+            self.lease.release(session.repo, session.id)
+        return session
 
     def _patch_delta(
         self,

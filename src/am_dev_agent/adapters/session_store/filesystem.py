@@ -7,14 +7,16 @@ import threading
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from am_dev_agent.adapters.session_store.codec import session_from_dict, session_to_dict
 from am_dev_agent.adapters.session_store.patching import (
     apply_claim,
     apply_fields,
+    check_fields,
     check_status,
+    prepare_expect_fields,
     prepare_fields,
 )
 from am_dev_agent.shared.config import cache_dir
@@ -101,13 +103,16 @@ class FilesystemSessionStore:
         *,
         expect_status: frozenset[str] | None = None,
         append_logs: Sequence[str] = (),
+        expect_fields: Mapping[str, Any] | None = None,
     ) -> CodingSession:
         values = prepare_fields(fields)
+        guard = prepare_expect_fields(expect_fields)
         with self._lock:
             stored = self._load(session_id)
             if stored is None:
                 raise NotFoundError("not found")
             check_status(stored.status, expect_status)
+            check_fields(stored, guard)
             apply_fields(stored, values, append_logs)
             self._write(stored)
             return stored

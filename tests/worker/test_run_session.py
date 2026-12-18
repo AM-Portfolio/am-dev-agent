@@ -724,11 +724,11 @@ def test_event_spool_keeps_order_across_an_outage_and_bounds_at_1000():
 # ---------------------------------------------------------------- entry point
 
 
-def test_op_argument_is_not_supported_yet(capsys):
+def test_op_argument_points_at_run_op(capsys):
     from am_dev_agent.worker.run_session import main
 
     assert main([SID, "--op", "merge"]) == 2
-    assert "not supported yet" in capsys.readouterr().err
+    assert "am_dev_agent.worker.run_op" in capsys.readouterr().err
 
 
 def test_build_worker_deps_ignores_remote_execution_mode(monkeypatch, tmp_path):
