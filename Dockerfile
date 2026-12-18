@@ -15,8 +15,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 
 COPY pyproject.toml README.md ./
+COPY migrations/ migrations/
 COPY src/ src/
-RUN pip install --no-cache-dir ".[temporal,mcp]"
+RUN pip install --no-cache-dir ".[pg,redis,k8s,temporal,mcp]"
 
 ENV TZ=Asia/Kolkata \
     DEV_AGENT_HOST=0.0.0.0 \

@@ -59,3 +59,7 @@ GitOps dig/prod Applications stay out of scope until this local pilot is green.
 - **Reuse, never duplicate.** `create` order: a worktree already holds the branch → reuse it (`worktree reuse` in `app.log`); branch exists without a worktree → attach one without `-b`; otherwise create both. A live session (`queued`/`running`/`waiting_for_user`) on the same repo+branch rejects a second start with its session id. Finished sessions hand the worktree on (plan → implement → review). Cancel and merge cleanup keep a worktree another live session uses. Branches are kept when a worktree is removed.
 - **Plan and review share one result envelope** (`am-requirement` / `am-code-review` in amctl). The CLI ends with `DEV_AGENT_RESULT: {json}`; if missing, dev-agent rebuilds it from `docs/<slug>/PLAN.md` + `TODO.md` (plan) or the session log (review) with `source: "fallback"`. Read it at `GET /api/v1/dev-agent/sessions/{id}/result` or `session.result`; a `phase_result` event is written to `events.ndjson`.
 - The seed adds an `## Output contract` block for `plan`/`review`. If `docs/<slug>/PLAN.md` already exists in the worktree it tells the agent to update that pack and its TODO in place.
+
+## Stop, resume and switch agent
+
+How a stopped, rate-limited or lost worker should resume, on the same or another CLI, pauses and resumes (`POST /sessions/{id}/resume`): see [RESUME.md](RESUME.md). Diagrams: am-architecture pack `am-dev-agent`.

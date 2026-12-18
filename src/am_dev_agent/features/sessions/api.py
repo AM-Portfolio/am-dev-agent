@@ -4,22 +4,22 @@ from __future__ import annotations
 
 from typing import Any
 
-import asyncio
-import json
-
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from am_dev_agent.adapters.coding.runtime import get_live_events
 from am_dev_agent.features.sessions import service
+from am_dev_agent.features.sessions.sse import sse_frames
 from am_dev_agent.features.sessions.models import (
     AnswerBody,
     StartCodingSessionBody,
     SubmitAskBody,
 )
 from am_dev_agent.shared.auth import UserContext, require_mutate, require_read
+from am_dev_agent.shared.config import sse_idle_sec, sse_keepalive_sec
 from am_dev_agent.shared.deps import AppDeps
-from am_dev_agent.shared.errors import BadRequestError, NotFoundError
+from am_dev_agent.shared.errors import BadRequestError, ConflictError, NotFoundError
 from am_dev_agent.shared.logging_setup import get_logger
 
 router = APIRouter(tags=["sessions"])
@@ -151,6 +151,11 @@ def cancel_session(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)
         ) from exc
+    except ConflictError as exc:
+        log.warning("session write conflict session_id=%s: %s", session_id, exc)
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail=str(exc)
+        ) from exc
     log.info("cancel_session session_id=%s status=%s", session_id, session.status)
     return {"item": session.to_dict(), "userId": _user.user_id}
 
@@ -195,24 +200,16 @@ async def session_events(
             "userId": _user.user_id,
         }
 
-    async def _sse():
-        cursor = after
-        idle = 0
-        while idle < 120:
-            if await request.is_disconnected():
-                break
-            batch = service.events(coding, session_id, after=cursor)
-            if batch:
-                for ev in batch:
-                    yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
-                cursor += len(batch)
-                idle = 0
-            else:
-                yield ": keepalive\n\n"
-                idle += 1
-            await asyncio.sleep(0.5)
-
-    return StreamingResponse(_sse(), media_type="text/event-stream")
+    frames = sse_frames(
+        read=lambda cursor: service.events(coding, session_id, after=cursor),
+        live=get_live_events(),
+        session_id=session_id,
+        after=after,
+        disconnected=request.is_disconnected,
+        idle_sec=sse_idle_sec(),
+        keepalive_sec=sse_keepalive_sec(),
+    )
+    return StreamingResponse(frames, media_type="text/event-stream")
 
 
 @router.post("/api/v1/dev-agent/sessions/{session_id}/findings")
@@ -279,6 +276,11 @@ def submit_ask(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
         ) from exc
+    except ConflictError as exc:
+        log.warning("session write conflict session_id=%s: %s", session_id, exc)
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail=str(exc)
+        ) from exc
     log.info(
         "submit_ask session_id=%s status=%s phase=%s options=%s",
         session_id,
@@ -311,10 +313,45 @@ def answer(
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
         ) from exc
+    except ConflictError as exc:
+        log.warning("session write conflict session_id=%s: %s", session_id, exc)
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail=str(exc)
+        ) from exc
     log.info(
         "answer session_id=%s status=%s use_recommended=%s",
         session_id,
         session.status,
         body.use_recommended,
     )
+    return {"item": session.to_dict(), "userId": _user.user_id}
+
+
+class ResumeBody(BaseModel):
+    backend: str | None = None  # omit to resume on the same backend
+
+
+@router.post("/api/v1/dev-agent/sessions/{session_id}/resume")
+def resume_session(
+    session_id: str,
+    request: Request,
+    body: ResumeBody | None = None,
+    _user: UserContext = Depends(require_mutate),
+) -> dict[str, Any]:
+    """Continue a paused session (limit hit or worker lost), optionally on another backend."""
+    try:
+        session = service.resume(
+            _deps(request).coding,
+            session_id,
+            backend=(body.backend if body else None),
+        )
+    except NotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)
+        ) from exc
+    except BadRequestError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+    log.info("resume session_id=%s status=%s backend=%s", session_id, session.status, session.backend)
     return {"item": session.to_dict(), "userId": _user.user_id}

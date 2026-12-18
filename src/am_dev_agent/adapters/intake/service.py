@@ -8,7 +8,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from am_dev_agent.adapters.coding.registry import CodingBackendRegistry
-from am_dev_agent.adapters.intake.idempotency import IdempotencyStore
+from am_dev_agent.adapters.intake.idempotency_factory import build_idempotency
+from am_dev_agent.adapters.intake.idempotency_port import IdempotencyPort
 from am_dev_agent.adapters.intake.models import WorkAcceptResult, WorkRequest
 from am_dev_agent.shared.errors import BadRequestError
 from am_dev_agent.shared.logging_setup import get_logger
@@ -19,7 +20,7 @@ log = get_logger("intake")
 @dataclass
 class WorkIntake:
     coding: CodingBackendRegistry
-    idempotency: IdempotencyStore | None = None
+    idempotency: IdempotencyPort | None = None
     _source_counts: dict[str, int] = field(
         default_factory=lambda: {
             "api": 0,
@@ -32,7 +33,7 @@ class WorkIntake:
 
     def __post_init__(self) -> None:
         if self.idempotency is None:
-            self.idempotency = IdempotencyStore()
+            self.idempotency = build_idempotency()
 
     def source_counts(self) -> dict[str, int]:
         with self._lock:
@@ -60,22 +61,9 @@ class WorkIntake:
         )
         if key and self.idempotency is not None:
             existing = self.idempotency.get(key)
-            if existing:
-                session = self.coding.get_session(existing)
-                if session is not None:
-                    log.info(
-                        "accept reused session_id=%s status=%s source=%s",
-                        session.id,
-                        session.status,
-                        req.source,
-                    )
-                    return WorkAcceptResult(
-                        session_id=session.id,
-                        status=session.status,
-                        reused=True,
-                        item=session.to_dict(),
-                        queue=self.coding.spawn_queue.stats(),
-                    )
+            reused = self._reuse(existing, req) if existing else None
+            if reused is not None:
+                return reused
 
         session = self.coding.start_session(
             backend=backend,
@@ -102,7 +90,9 @@ class WorkIntake:
         self.coding.store.put(session)
 
         if key and self.idempotency is not None:
-            self.idempotency.put(key, session.id)
+            reused = self._claim_key(key, session.id, req)
+            if reused is not None:
+                return reused
 
         with self._lock:
             self._source_counts[req.source] = self._source_counts.get(req.source, 0) + 1
@@ -118,6 +108,46 @@ class WorkIntake:
             session_id=session.id,
             status=session.status,
             reused=False,
+            item=session.to_dict(),
+            queue=self.coding.spawn_queue.stats(),
+        )
+
+    def _claim_key(self, key: str, session_id: str, req: WorkRequest) -> WorkAcceptResult | None:
+        """Bind key to our new session; if another live session owns it, drop ours and reuse it.
+
+        An owner whose session no longer exists (e.g. memory store after a restart) is
+        replaced conditionally, so concurrent accepts still agree on one winner.
+        """
+        assert self.idempotency is not None
+        winner = self.idempotency.put_if_absent(key, session_id)
+        if winner != session_id and self.coding.get_session(winner) is None:
+            log.info("accept idempotency stale owner=%s replaced_by=%s", winner, session_id)
+            winner = self.idempotency.replace_if(key, winner, session_id)
+        if winner == session_id:
+            return None
+        reused = self._reuse(winner, req)
+        if reused is not None:
+            # Lost a race with a concurrent accept of the same key: drop our duplicate.
+            log.warning(
+                "accept idempotency race key_owner=%s duplicate=%s cancelled", winner, session_id
+            )
+            self.coding.cancel_session(session_id)
+        return reused
+
+    def _reuse(self, session_id: str, req: WorkRequest) -> WorkAcceptResult | None:
+        session = self.coding.get_session(session_id)
+        if session is None:
+            return None
+        log.info(
+            "accept reused session_id=%s status=%s source=%s",
+            session.id,
+            session.status,
+            req.source,
+        )
+        return WorkAcceptResult(
+            session_id=session.id,
+            status=session.status,
+            reused=True,
             item=session.to_dict(),
             queue=self.coding.spawn_queue.stats(),
         )

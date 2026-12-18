@@ -12,8 +12,10 @@ from am_dev_agent.adapters.git_worktree.naming import (
     kind_for,
     worktree_dir_for,
 )
+from am_dev_agent.adapters.repo_source.gitcmd import check_repo_name
 from am_dev_agent.shared.config import (
     default_base_branch,
+    env,
     worktree_enabled,
     workspace_root,
 )
@@ -97,19 +99,30 @@ class GitWorktreeManager:
         session_id: str,
         task: str,
         slug: str | None = None,
+        repo_root: Path | str | None = None,
+        base_branch: str | None = None,
+        branch: str | None = None,
     ) -> WorktreeInfo:
         """Create or reuse the worktree for this work (feature/<slug> or fix/<slug>).
 
         Order: (1) a worktree already holds the branch -> reuse it; (2) branch exists
         without a worktree -> attach one without -b; (3) create branch + worktree.
+
+        `repo_root`/`base_branch` take a checkout prepared by a repo source
+        (PreparedRepo.repo_root / .base_branch) instead of the local clone under root.
         """
-        kind = kind_for(task)
+        # repo becomes a path segment of the worktree dir: validate it on every path
+        # (resolve_repo_root is skipped when a prepared repo_root is passed).
+        repo = check_repo_name(repo)
+        kind = branch.split("/", 1)[0] if branch and "/" in branch else kind_for(task)
         work_slug = derive_slug(task, slug, kind=kind)
-        branch = branch_for(kind, work_slug)
-        dirname = worktree_dir_for(work_slug)
+        branch = branch or branch_for(kind, work_slug)
+        dirname = worktree_dir_for(work_slug, repo=repo)
+        wt_dir_env = env("DEV_AGENT_WORKTREE_DIR")
+        wt_base = Path(wt_dir_env) if wt_dir_env else (self.root / ".worktrees")
 
         if not self.enabled:
-            fake = self.root / repo / dirname
+            fake = wt_base / dirname
             reused = fake.exists()
             fake.mkdir(parents=True, exist_ok=True)
             repo_root = str(self.root / repo)
@@ -133,9 +146,14 @@ class GitWorktreeManager:
                 reused=reused,
             )
 
-        repo_root = self.resolve_repo_root(repo)
-        wt_path = self.root / repo / dirname
-        base = self._resolve_base(repo_root)
+        if repo_root is not None:
+            repo_root = Path(repo_root).resolve()
+            if not (repo_root / ".git").exists():
+                raise BadRequestError(f"not a git repo: {repo_root}")
+        else:
+            repo_root = self.resolve_repo_root(repo)
+        wt_path = wt_base / dirname
+        base = self._resolve_base(repo_root, wanted=base_branch)
         _run(["git", "worktree", "prune"], cwd=repo_root)
 
         held_at = self._worktree_holding(repo_root, branch)
@@ -252,8 +270,8 @@ class GitWorktreeManager:
                 base,
             )
 
-    def _resolve_base(self, repo_root: Path) -> str:
-        wanted = self.base_branch
+    def _resolve_base(self, repo_root: Path, wanted: str | None = None) -> str:
+        wanted = wanted or self.base_branch
         # Prefer local branch, then origin/, then HEAD.
         for ref in (wanted, f"origin/{wanted}", "main", "origin/main", "HEAD"):
             proc = subprocess.run(

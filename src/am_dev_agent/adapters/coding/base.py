@@ -48,6 +48,19 @@ class CodingSession:
     last_answer: str | None = None
     slug: str | None = None
     result: dict[str, Any] | None = None
+    vendor_session_id: str | None = None  # CLI's own session id (native resume)
+    pause_reason: str | None = None  # limit_hit | worker_lost while status == paused
+    resume_count: int = 0
+    priority: int = 0  # queue priority given at start; every re-admit reuses it
+    worker_id: str | None = None  # lease owner of the current run (its Job name, remote)
+    # One-shot op (remote rebase): the running op's name, its attempt number (also in
+    # the op Job name), when it was launched, and the last op's outcome.
+    op_running: str | None = None
+    op_seq: int = 0
+    op_started_at: float | None = None
+    op_result: dict[str, Any] | None = None
+    work_id: str | None = None
+    version: int = 0  # bumped by the store on every write (optimistic concurrency)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -71,6 +84,15 @@ class CodingSession:
             "branch": self.branch,
             "slug": self.slug,
             "result": self.result,
+            "pauseReason": self.pause_reason,
+            "resumeCount": self.resume_count,
+            "priority": self.priority,
+            "workerId": self.worker_id,
+            "opRunning": self.op_running,
+            "opSeq": self.op_seq,
+            "opStartedAt": self.op_started_at,
+            "opResult": self.op_result,
+            "vendorSessionId": self.vendor_session_id,
             "baseSha": self.base_sha,
             "changedFiles": list(self.changed_files),
             "touchedSymbols": list(self.touched_symbols),
@@ -87,6 +109,7 @@ class CodingSession:
             "lastAnswer": self.last_answer,
             "phase": self.session_policy.phase,
             "suggestedSkills": list(self.session_policy.suggested_skills),
+            "workId": self.work_id,
         }
 
 

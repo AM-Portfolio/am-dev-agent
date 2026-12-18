@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from pathlib import Path
 from typing import Any
 
 from am_dev_agent.adapters.change_tracker.tracker import ChangeTracker
@@ -12,15 +13,27 @@ from am_dev_agent.adapters.coding.claude_code import ClaudeCodeAdapter
 from am_dev_agent.adapters.coding.codex import CodexAdapter
 from am_dev_agent.adapters.coding.hermes import HermesAdapter
 from am_dev_agent.adapters.coding.openhands import OpenHandsAdapter
-from am_dev_agent.adapters.coding.runtime import CodingRuntime, get_runtime, read_events
+from am_dev_agent.adapters.coding.checkpoint import build_handoff, read_checkpoint, wip_commit
+from am_dev_agent.adapters.coding.op_marker import op_live, op_note
+from am_dev_agent.adapters.coding.remote_session import new_remote_session
+from am_dev_agent.adapters.coding.session_fields import delta, draft
+from am_dev_agent.adapters.coding.runtime import (
+    CodingRuntime,
+    append_event,
+    get_runtime,
+    pause_session,
+    read_events,
+)
 from am_dev_agent.adapters.git_worktree.manager import GitWorktreeManager
 from am_dev_agent.adapters.git_worktree.naming import (
     branch_for,
     derive_slug,
     kind_for,
 )
-from am_dev_agent.adapters.queue.global_queue import GlobalSpawnQueue, get_spawn_queue
-from am_dev_agent.adapters.repo_lease.memory import MemoryRepoLease, RepoLeasePort
+from am_dev_agent.adapters.queue.factory import build_spawn_queue
+from am_dev_agent.adapters.queue.port import SpawnQueuePort
+from am_dev_agent.adapters.repo_lease.factory import build_repo_lease
+from am_dev_agent.adapters.repo_lease.memory import RepoLeasePort
 from am_dev_agent.adapters.research_cache.filesystem import (
     FilesystemResearchCache,
     ResearchCache,
@@ -40,6 +53,19 @@ from am_dev_agent.adapters.temporal.coordinator import (
     TemporalCoordinator,
     build_coordinator,
 )
+from am_dev_agent.adapters.work_store.factory import build_work_store
+from am_dev_agent.adapters.work_store.port import WorkItemStorePort
+from am_dev_agent.adapters.workflow.engine import WorkflowEngine
+from am_dev_agent.adapters.workflow.evidence import collect_evidence
+from am_dev_agent.adapters.workflow.model import Action, Evidence, Launch, Stage, WorkItem
+from am_dev_agent.adapters.workflow.service import (
+    VALID_STAGES,
+    advance_work_item,
+    build_stage_task,
+    format_failure_addendum,
+    get_or_create_work_item,
+)
+from am_dev_agent.adapters.workflow.stages import default_specs
 from am_dev_agent.shared.config import (
     ask_wait_timeout_sec,
     catalog_policy,
@@ -47,15 +73,20 @@ from am_dev_agent.shared.config import (
     default_autonomy,
     backend_enabled,
     enabled_backends,
+    execution_mode,
     hub_sse_url,
+    max_auto_resumes,
 )
-from am_dev_agent.shared.errors import BadRequestError, NotFoundError
+from am_dev_agent.shared.errors import BadRequestError, ConflictError, NotFoundError
 from am_dev_agent.shared.logging_setup import get_logger
 
 log = get_logger("coding.registry")
 
 # Sessions that still own a working directory; finished ones hand the worktree on.
-_LIVE_STATUSES = frozenset({"queued", "running", "waiting_for_user"})
+_LIVE_STATUSES = frozenset({"queued", "running", "waiting_for_user", "paused"})
+_WAITING = frozenset({"waiting_for_user"})
+_WORKER_ALIVE = frozenset({"running", "waiting_for_user"})  # remote: a worker pod owns these
+_CANCEL_TRIES = 3
 
 
 class CodingBackendRegistry:
@@ -70,10 +101,12 @@ class CodingBackendRegistry:
         research_cache: ResearchCache | None = None,
         context_seeder: SessionContextSeeder | None = None,
         runtime: CodingRuntime | None = None,
-        spawn_queue: GlobalSpawnQueue | None = None,
+        spawn_queue: SpawnQueuePort | None = None,
+        work_store: WorkItemStorePort | None = None,
+        workflow_engine: WorkflowEngine | None = None,
     ) -> None:
         self._store = store or build_session_store()
-        self.lease = lease or MemoryRepoLease()
+        self.lease = lease or build_repo_lease()
         self.worktrees = worktrees or GitWorktreeManager()
         self.tracker = tracker or ChangeTracker()
         self.temporal = temporal or build_coordinator()
@@ -82,8 +115,11 @@ class CodingBackendRegistry:
             self.research_cache
         )
         self.runtime = runtime or get_runtime()
-        self.spawn_queue = spawn_queue or get_spawn_queue()
+        self.spawn_queue = spawn_queue or build_spawn_queue()
+        self.work_store = work_store or build_work_store()
+        self.workflow_engine = workflow_engine or WorkflowEngine(default_specs())
         self.runtime.on_ask = self._on_cli_ask
+        self.runtime.on_exit = self._on_cli_exit
         self._adapters: dict[str, CodingBackendAdapter] = {}
         for adapter in adapters or [
             ClaudeCodeAdapter(),
@@ -93,6 +129,140 @@ class CodingBackendRegistry:
             HermesAdapter(),
         ]:
             self._adapters[adapter.backend_id] = adapter
+
+    def _on_cli_exit(self, session: CodingSession) -> None:
+        """Every CLI exit frees its global spawn slot and persists the final state."""
+        self.spawn_queue.mark_done(session.id)
+        if session.repo:
+            self.lease.release(session.repo, session.id)
+        if (
+            session.worktree_path
+            and Path(session.worktree_path).is_dir()
+            and session.status not in {"cancelled", "paused"}
+        ):
+            self._commit_and_push_phase(session)
+        stored = self._store.put(session)
+        if stored.work_id and stored.status not in {"cancelled", "paused"}:
+            self._advance_on_finish(stored)
+
+    def _commit_and_push_phase(self, session: CodingSession) -> None:
+        import subprocess
+
+        phase = (session.session_policy.phase or "phase").strip().lower()
+        try:
+            wip_commit(session.worktree_path, f"wip({phase}): session {session.id}")
+        except Exception as exc:  # noqa: BLE001 - best-effort phase commit
+            log.warning("phase commit failed session_id=%s: %s", session.id, exc)
+        branch = (session.branch or "").strip()
+        if not branch or branch in {"main", "master", "develop"}:
+            return
+        try:
+            subprocess.run(
+                ["git", "-C", str(session.worktree_path), "push", "-u", "origin", branch],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            log.warning("phase push failed session_id=%s branch=%s: %s", session.id, branch, exc)
+
+    def _advance_on_finish(self, session: CodingSession) -> Action | None:
+        stage = (session.session_policy.phase or "").strip().lower()
+        if stage not in VALID_STAGES or not session.work_id:
+            return None
+        res = session.result if isinstance(session.result, dict) else {}
+        plan_res = res if res.get("kind") == "plan" else None
+        review_res = res if res.get("kind") == "review" else None
+        if session.worktree_path and Path(session.worktree_path).is_dir():
+            evidence = collect_evidence(
+                Path(session.worktree_path),
+                base_sha=session.base_sha or "",
+                slug=session.slug or "",
+                check_command=None,
+                plan_result=plan_res,
+                review_result=review_res,
+                pr_url=session.pr_url,
+            )
+        else:
+            evidence = Evidence(
+                commits_ahead=0,
+                changed_files=tuple(session.changed_files),
+                todo_open=(),
+                plan_result=plan_res,
+                review_result=review_res,
+                check_exit=None,
+                check_configured=False,
+                pr_url=session.pr_url,
+            )
+        return self.advance_session_work(session, evidence)
+
+    def advance_session_work(
+        self, session: CodingSession, evidence: Evidence
+    ) -> Action | None:
+        if not session.work_id:
+            return None
+        stage = (session.session_policy.phase or "").strip().lower()
+        if stage not in VALID_STAGES:
+            return None
+        autonomy = (session.session_policy.autonomy or "").strip().lower()
+        plan_gate = (
+            autonomy != "autonomous"
+            and session.session_policy.gates.get("plan") == "require_approval"
+        )
+        auto = autonomy != "manual"
+
+        def _launch(item: WorkItem, action: Launch) -> None:
+            self.launch_work_stage(
+                item,
+                action.stage,
+                requester=session.requester,
+                backend=session.backend,
+                addendum=format_failure_addendum(action.stage, action.failures),
+            )
+
+        return advance_work_item(
+            session.work_id,
+            session.id,
+            stage=stage,
+            evidence=evidence,
+            work_store=self.work_store,
+            engine=self.workflow_engine,
+            plan_requires_approval=plan_gate,
+            auto_launch=auto,
+            launch_stage=_launch,
+        )
+
+    def launch_work_stage(
+        self,
+        item: WorkItem,
+        stage: Stage,
+        *,
+        requester: str,
+        backend: str | None = None,
+        addendum: str = "",
+    ) -> CodingSession:
+        chosen_backend = backend or next(iter(self._adapters), "claude_code")
+        orig_task = ""
+        for st in item.stages.values():
+            if st.session_ids:
+                prior = self._store.get(st.session_ids[0])
+                if prior is not None and prior.task:
+                    orig_task = prior.task.split("\n\nStage requirements (", 1)[0]
+                    break
+        task = build_stage_task(
+            stage, item.slug, original_task=orig_task, addendum=addendum
+        )
+        return self.start_session(
+            backend=chosen_backend,
+            task=task,
+            requester=requester,
+            repo=item.repo,
+            phase=stage,
+            slug=item.slug,
+            work_id=item.id,
+            branch=item.branch,
+        )
 
     def _on_cli_ask(self, session_id: str, ask: dict[str, Any]) -> None:
         self.submit_ask(
@@ -134,6 +304,8 @@ class CodingBackendRegistry:
         skills: dict[str, list[str]] | None = None,
         priority: int = 0,
         slug: str | None = None,
+        work_id: str | None = None,
+        branch: str | None = None,
     ) -> CodingSession:
         if host_launchers:
             raise BadRequestError(
@@ -188,6 +360,7 @@ class CodingBackendRegistry:
 
         session_id = self._store.new_id()
         repo_name = (repo or "").strip() or None
+        priority = max(0, int(priority or 0))
         log.info(
             "start_session begin session_id=%s backend=%s repo=%s phase=%s autonomy=%s dry_run=%s",
             session_id,
@@ -200,15 +373,37 @@ class CodingBackendRegistry:
 
         if repo_name:
             self._reject_if_same_work_live(
-                repo=repo_name, task=task_clean, slug=slug
+                repo=repo_name, task=task_clean, slug=slug, branch=branch
             )
+
+        if execution_mode() == "remote":
+            session = new_remote_session(
+                session_id=session_id,
+                backend=backend,
+                task=task_clean,
+                requester=requester,
+                repo=repo_name,
+                slug=slug,
+            )
+            if branch:
+                session.branch = branch
+            session.work_id = work_id or (
+                get_or_create_work_item(
+                    self.work_store,
+                    self.workflow_engine,
+                    repo=repo_name,
+                    slug=session.slug or derive_slug(task_clean, slug, kind=kind_for(task_clean)),
+                    branch=session.branch or "",
+                ).id
+                if repo_name
+                else None
+            )
+            return self._queue_remote(session, task_clean, interaction, priority)
 
         # Phase F: admit into global FIFO first (fail closed on disk/queue max).
         # Lease still acquired at start today for worktree isolation; dequeue
         # spawn respects global parallel via spawn_queue.mark_running.
-        self.spawn_queue.admit(
-            session_id, repo=repo_name, priority=max(0, int(priority or 0))
-        )
+        self.spawn_queue.admit(session_id, repo=repo_name, priority=priority)
 
         if repo_name:
             self.lease.acquire(repo_name, session_id)
@@ -218,6 +413,7 @@ class CodingBackendRegistry:
                     session_id=session_id,
                     task=task_clean,
                     slug=slug,
+                    branch=branch,
                 )
             except Exception:
                 log.exception(
@@ -285,8 +481,57 @@ class CodingBackendRegistry:
                         "worktree collision — sessions must not share a working directory"
                     )
 
+        session.priority = priority
+        if work_id:
+            session.work_id = work_id
+        elif repo_name:
+            item_slug = session.slug or derive_slug(task_clean, slug, kind=kind_for(task_clean))
+            item_branch = session.branch or branch_for(kind_for(task_clean), item_slug)
+            session.work_id = get_or_create_work_item(
+                self.work_store,
+                self.workflow_engine,
+                repo=repo_name,
+                slug=item_slug,
+                branch=item_branch,
+            ).id
+        self._seed_and_start_workflow(session, task_clean, interaction)
+        if (
+            not coding_dry_run()
+            and session.available
+            and session.status in {"queued", "running"}
+            and self.runtime.can_spawn(session.backend)
+        ):
+            self.spawn_queue.mark_running(session.id)
+            log.info(
+                "start_session spawning session_id=%s backend=%s",
+                session.id,
+                session.backend,
+            )
+            self.runtime.spawn(session)
+        elif not coding_dry_run() and session.available and session.status == "queued":
+            session.logs.append(
+                "queued — backend not spawnable locally (use Temporal worker / Phase F)"
+            )
+            log.info(
+                "start_session queued (not spawnable) session_id=%s backend=%s",
+                session.id,
+                session.backend,
+            )
+        else:
+            log.info(
+                "start_session ready session_id=%s status=%s dry_run=%s",
+                session.id,
+                session.status,
+                coding_dry_run(),
+            )
+        session.updated_at = time.time()
+        return self._store.put(session)
+
+    def _seed_and_start_workflow(
+        self, session: CodingSession, task_clean: str, interaction: Any
+    ) -> None:
         seed = self.context_seeder.seed(
-            repo=repo_name,
+            repo=session.repo,
             task=task_clean,
             skill_instruction=interaction.skill_instruction,
             suggested_skills=interaction.suggested_skills,
@@ -325,12 +570,11 @@ class CodingBackendRegistry:
             seed.cache_hits,
             seed.notes,
         )
-
         self.temporal.start_coding_session(
             session.id,
             {
-                "repo": repo_name,
-                "backend": backend,
+                "repo": session.repo,
+                "backend": session.backend,
                 "task": task_clean,
                 "worktreePath": session.worktree_path,
                 "branch": session.branch,
@@ -339,43 +583,41 @@ class CodingBackendRegistry:
                 "phase": interaction.phase,
             },
         )
-        if (
-            not coding_dry_run()
-            and session.available
-            and session.status in {"queued", "running"}
-            and self.runtime.can_spawn(session.backend)
-        ):
-            self.spawn_queue.mark_running(session.id)
-            log.info(
-                "start_session spawning session_id=%s backend=%s",
-                session.id,
-                session.backend,
-            )
-            self.runtime.spawn(session)
-        elif not coding_dry_run() and session.available and session.status == "queued":
-            session.logs.append(
-                "queued — backend not spawnable locally (use Temporal worker / Phase F)"
-            )
-            log.info(
-                "start_session queued (not spawnable) session_id=%s backend=%s",
-                session.id,
-                session.backend,
-            )
-        else:
-            log.info(
-                "start_session ready session_id=%s status=%s dry_run=%s",
-                session.id,
-                session.status,
-                coding_dry_run(),
-            )
+
+    def _queue_remote(
+        self,
+        session: CodingSession,
+        task_clean: str,
+        interaction: Any,
+        priority: int,
+    ) -> CodingSession:
+        """Remote execution: persist `queued`, then admit; a worker Job runs the CLI."""
+        session.priority = priority  # every later re-admit (resume, requeue, reaper) reuses it
+        self._seed_and_start_workflow(session, task_clean, interaction)
+        session.logs.append("queued for a remote worker (DEV_AGENT_EXECUTION=remote)")
         session.updated_at = time.time()
-        return self._store.put(session)
+        # Persist before admitting: a dispatcher in another replica must find the row.
+        stored = self._store.put(session)
+        try:
+            self.spawn_queue.admit(session.id, repo=session.repo, priority=priority)
+        except Exception as exc:
+            self._store.patch(
+                session.id,
+                {"status": "failed", "error": "queue_admit_failed"},
+                append_logs=[f"queue admit failed: {exc}"],
+            )
+            raise
+        log.info(
+            "start_session queued remote session_id=%s repo=%s branch=%s",
+            session.id, session.repo or "-", session.branch,
+        )
+        return stored
 
     def _reject_if_same_work_live(
-        self, *, repo: str, task: str, slug: str | None
+        self, *, repo: str, task: str, slug: str | None, branch: str | None = None
     ) -> None:
         """One live session per branch: point the caller at it instead of duplicating."""
-        branch = branch_for(kind_for(task), derive_slug(task, slug, kind=kind_for(task)))
+        branch = branch or branch_for(kind_for(task), derive_slug(task, slug, kind=kind_for(task)))
         for other in self._store.list(limit=200):
             if (
                 other.repo == repo
@@ -393,7 +635,7 @@ class CodingBackendRegistry:
                 raise BadRequestError(
                     f"same work already in progress: session {other.id} "
                     f"({other.status}) owns branch {branch} in {repo}; "
-                    "attach to it or finish/cancel it first"
+                    "attach to it, resume it if paused, or finish/cancel it first"
                 )
 
     def worktree_shared_with_live(self, session: CodingSession) -> bool:
@@ -439,7 +681,19 @@ class CodingBackendRegistry:
     def invalidate_cache(self, *, repo: str | None = None) -> int:
         return self.research_cache.invalidate(repo=repo)
 
-    def submit_ask(
+    def submit_ask(self, session_id: str, **ask: Any) -> CodingSession:
+        """CLI/adapter reports a user ask. May auto-resolve or park waiting_for_user.
+
+        Retried once on ConflictError with a fresh read: the CLI ask bridge only logs a
+        failure, so a lost race would otherwise drop the ask.
+        """
+        try:
+            return self._submit_ask_once(session_id, **ask)
+        except ConflictError as exc:
+            log.info("ask conflict, retrying session_id=%s: %s", session_id, exc)
+            return self._submit_ask_once(session_id, **ask)
+
+    def _submit_ask_once(
         self,
         session_id: str,
         *,
@@ -449,13 +703,13 @@ class CodingBackendRegistry:
         phase: str | None = None,
         skill: str | None = None,
     ) -> CodingSession:
-        """CLI/adapter reports a user ask. May auto-resolve or park waiting_for_user."""
         session = self._store.get(session_id)
         if session is None:
             raise NotFoundError("not found")
         if session.status in {"cancelled", "completed", "unavailable"}:
             raise BadRequestError(f"session not active ({session.status})")
-        self._expire_if_needed(session)
+        session = self._expire_if_needed(session)
+        stored = session
 
         q = (question or "").strip()
         if not q:
@@ -478,6 +732,8 @@ class CodingBackendRegistry:
             options=opts,
             recommended=rec,
         )
+        # Edit a copy; the store applies only what changed since the snapshot, atomically.
+        session, snap = draft(stored)
         if resolution.wait:
             session.pending_prompt = PendingPrompt(
                 question=q,
@@ -516,7 +772,7 @@ class CodingBackendRegistry:
             )
         session.session_policy.phase = ph  # type: ignore[assignment]
         session.updated_at = time.time()
-        return self._store.put(session)
+        return self._patch_delta(session_id, snap, session, frozenset({snap["status"]}))
 
     def answer(
         self,
@@ -525,10 +781,11 @@ class CodingBackendRegistry:
         choice: str | None = None,
         use_recommended: bool = False,
     ) -> CodingSession:
-        session = self._store.get(session_id)
-        if session is None:
+        stored = self._store.get(session_id)
+        if stored is None:
             raise NotFoundError("not found")
-        self._expire_if_needed(session)
+        stored = self._expire_if_needed(stored)
+        session, snap = draft(stored)
         if session.status != "waiting_for_user" or session.pending_prompt is None:
             raise BadRequestError("session is not waiting for a user answer")
         pending = session.pending_prompt
@@ -552,17 +809,19 @@ class CodingBackendRegistry:
             f"user_answered phase={pending.phase} choice={selected!r}"
         )
         session.updated_at = time.time()
-        return self._store.put(session)
+        return self._patch_delta(session_id, snap, session, _WAITING)
 
-    def _expire_if_needed(self, session: CodingSession) -> None:
-        pending = session.pending_prompt
+    def _expire_if_needed(self, stored: CodingSession) -> CodingSession:
+        """Apply the recommended answer to an expired ask; returns the current session."""
+        pending = stored.pending_prompt
         if (
-            session.status != "waiting_for_user"
+            stored.status != "waiting_for_user"
             or pending is None
             or not pending.expired
         ):
-            return
+            return stored
         # Timeout: apply recommended so analysis/code does not hang forever
+        session, snap = draft(stored)
         session.last_answer = pending.recommended
         session.pending_prompt = None
         session.status = "running"
@@ -571,7 +830,10 @@ class CodingBackendRegistry:
             f"choice={pending.recommended!r}"
         )
         session.updated_at = time.time()
-        self._store.put(session)
+        try:
+            return self._patch_delta(stored.id, snap, session, _WAITING)
+        except ConflictError:  # answered or expired by someone else meanwhile
+            return self._store.get(stored.id) or stored
 
     def get_session(self, session_id: str) -> CodingSession | None:
         session = self._store.get(session_id)
@@ -583,38 +845,234 @@ class CodingBackendRegistry:
     def list_sessions(self, *, limit: int = 50) -> list[CodingSession]:
         return self._store.list(limit=limit)
 
-    def cancel_session(self, session_id: str) -> CodingSession | None:
+    def resume_session(
+        self, session_id: str, *, backend: str | None = None
+    ) -> CodingSession:
+        """Continue a paused session in its own worktree, on the same or another backend.
+
+        Same session id, so the event stream stays one stream. Claude resumes natively
+        from the stored vendor id; every other case gets a handoff brief built from the
+        checkpoint (done items, diff stat, open TODO, last output).
+        """
         session = self._store.get(session_id)
         if session is None:
-            return None
-        if session.status in {"completed", "cancelled"}:
-            return session
-        session.status = "cancelled"
+            raise NotFoundError("not found")
+        if session.status != "paused":
+            raise BadRequestError(f"only a paused session can resume (status={session.status})")
+        if op_live(session):  # the op rewrites the branch the worker would push to
+            raise BadRequestError(f"cannot resume: {op_note(session)}; resume after it finishes")
+        target = (backend or session.backend).strip()
+        if self._adapters.get(target) is None:
+            raise NotFoundError(f"unknown backend: {target}")
+        if not backend_enabled(target):
+            raise BadRequestError(f"backend {target} is not enabled in this deployment")
+        if (
+            execution_mode() != "remote"  # remote: a pod path; the worker re-prepares the branch
+            and session.worktree_path
+            and not Path(session.worktree_path).is_dir()
+        ):
+            raise BadRequestError("worktree is gone; start a new session on the same branch")
+
+        cp = read_checkpoint(session.id)
+        prev_backend = session.backend
+        same_native = (
+            target == "claude-code"
+            and prev_backend == "claude-code"
+            and bool(session.vendor_session_id)
+        )
+        brief = build_handoff(session, cp)
+        prompt = (
+            "Continue where you stopped. Do not redo finished work.\n\n" + brief
+            if not same_native
+            else "Continue where you stopped. Do not redo finished work."
+        )
+        session.backend = target
+        session.status = "running"
+        session.pause_reason = None
+        session.error = None
+        session.resume_count += 1
+        session.logs.append(
+            f"resumed backend={target} from={prev_backend} native={same_native} "
+            f"count={session.resume_count}"
+        )
+        append_event(
+            session.id,
+            {
+                "type": "resumed",
+                "backend": target,
+                "fromBackend": prev_backend,
+                "native": same_native,
+                "resumeCount": session.resume_count,
+            },
+        )
+        if target != prev_backend:
+            append_event(session.id, {"type": "handoff", "toBackend": target, "fromBackend": prev_backend})
+        log.info(
+            "resume_session session_id=%s from=%s to=%s native=%s open_todo=%s",
+            session.id, prev_backend, target, same_native, len((cp or {}).get("todoOpen") or []),
+        )
         session.updated_at = time.time()
-        session.logs.append("cancelled by operator")
+        if execution_mode() == "remote":
+            return self._requeue_remote_resume(session)
+        if not coding_dry_run() and self.runtime.can_spawn(target):
+            self.spawn_queue.admit(session.id, repo=session.repo, priority=session.priority)
+            self.spawn_queue.mark_running(session.id)
+            self.runtime.spawn(
+                session,
+                prompt=prompt,
+                resume_id=session.vendor_session_id if same_native else None,
+            )
+        return self._store.put(session)
+
+    def _requeue_remote_resume(self, session: CodingSession) -> CodingSession:
+        """Remote resume: back to `queued`; the worker builds its own handoff from the checkpoint."""
+        reason = session.pause_reason
+        session.status = "queued"
+        session.logs.append("queued for a remote worker (resume)")
+        stored = self._store.put(session)
+        try:
+            self.spawn_queue.admit(session.id, repo=session.repo, priority=session.priority)
+        except Exception as exc:
+            self._store.patch(
+                session.id,
+                {"status": "paused", "pause_reason": reason},
+                expect_status=frozenset({"queued"}),
+                append_logs=[f"resume not queued: {exc}"],
+            )
+            raise
+        return stored
+
+    def recover_orphans(self) -> list[str]:
+        """After a restart, sessions marked running with no live process become paused.
+
+        Dry-run sessions have no process by design and are left alone. In remote
+        execution the CLI runs in worker pods, never in this process, so a missing local
+        process says nothing: one reaper pass decides by the repo lease instead (and the
+        dispatch thread keeps running it).
+        """
+        if execution_mode() == "remote":
+            from am_dev_agent.features.coordination import reaper
+
+            return reaper.reap_once(
+                self._store, self.lease, self, max_resumes=max_auto_resumes()
+            )
+        if coding_dry_run():
+            return []
+        paused: list[str] = []
+        for s in self._store.list(limit=500):
+            if s.status == "running" and not self.runtime.is_alive(s.id):
+                pause_session(s, reason="worker_lost", detail="no live process after restart")
+                self._store.put(s)
+                self.spawn_queue.mark_done(s.id)
+                paused.append(s.id)
+        if paused:
+            log.warning("recover_orphans paused=%s", paused)
+        return paused
+
+    def cancel_session(self, session_id: str) -> CodingSession | None:
+        if execution_mode() == "remote":
+            return self._cancel_remote(session_id)
+        session, changed = self._mark_cancelled(session_id)
+        if session is None or not changed:
+            return session
+        notes: list[str] = []
+        clear_worktree = False
         log.info("cancel_session session_id=%s repo=%s", session_id, session.repo or "-")
         self.runtime.cancel(session.id)
         self.spawn_queue.mark_done(session.id)
         if session.repo:
             self.lease.release(session.repo, session.id)
         if session.worktree_path and self.worktree_shared_with_live(session):
-            session.logs.append("worktree kept (in use by another live session)")
+            notes.append("worktree kept (in use by another live session)")
             log.info(
                 "cancel keeps worktree session_id=%s path=%s",
                 session.id,
                 session.worktree_path,
             )
-            session.worktree_path = None
+            clear_worktree = True
         elif session.worktree_path and session.repo_root:
             try:
                 self.worktrees.remove(
                     repo_root=session.repo_root, worktree_path=session.worktree_path
                 )
-                session.logs.append("worktree removed")
+                notes.append("worktree removed")
             except Exception as exc:  # noqa: BLE001 — best-effort cleanup
-                session.logs.append(f"worktree cleanup warning: {exc}")
-            session.worktree_path = None
-        return session
+                notes.append(f"worktree cleanup warning: {exc}")
+            clear_worktree = True
+        if not notes and not clear_worktree:
+            return session
+        fields: dict[str, Any] = {"worktree_path": None} if clear_worktree else {}
+        return self._store.patch(
+            session_id, fields, expect_status=frozenset({"cancelled"}), append_logs=notes
+        )
+
+    def _cancel_remote(self, session_id: str) -> CodingSession | None:
+        """Remote: mark cancelled. Nothing local (no runtime.cancel, no worktree removal).
+
+        With a live worker (running / waiting_for_user) only the status changes: the
+        worker sees it, stops its CLI, makes its final non-forced push and then releases
+        the lease and frees the queue slot itself on every exit path. Freeing them here
+        would let a rebase op race that push. A dead worker's lease expires after its
+        TTL; the reaper (Task 11) cleans a cancelled session without pausing it.
+        Without a worker (queued / paused) the lease and slot are freed right away.
+        """
+        for _ in range(_CANCEL_TRIES):
+            stored = self._store.get(session_id)
+            if stored is None or stored.status not in _LIVE_STATUSES:
+                return stored
+            worker_alive = stored.status in _WORKER_ALIVE
+            try:
+                session = self._store.patch(
+                    session_id,
+                    {"status": "cancelled"},
+                    # same group as read: queued -> running must not slip through as "no worker"
+                    expect_status=_WORKER_ALIVE if worker_alive else _LIVE_STATUSES - _WORKER_ALIVE,
+                    append_logs=["cancelled by operator"],
+                )
+            except ConflictError:  # moved meanwhile: look again
+                continue
+            log.info(
+                "cancel_session remote session_id=%s repo=%s worker_alive=%s",
+                session_id, session.repo or "-", worker_alive,
+            )
+            if not worker_alive:
+                self.spawn_queue.mark_done(session.id)
+                if session.repo:
+                    self.lease.release(session.repo, session.id)
+            return session
+        raise ConflictError(f"session {session_id} kept changing while cancelling")
+
+    def _patch_delta(
+        self,
+        session_id: str,
+        snap: dict[str, Any],
+        edited: CodingSession,
+        expect_status: frozenset[str],
+    ) -> CodingSession:
+        fields, lines = delta(snap, edited)
+        return self._store.patch(
+            session_id, fields, expect_status=expect_status, append_logs=lines
+        )
+
+    def _mark_cancelled(self, session_id: str) -> tuple[CodingSession | None, bool]:
+        """Set status cancelled atomically; (session, whether this call cancelled it)."""
+        for _ in range(_CANCEL_TRIES):
+            stored = self._store.get(session_id)
+            if stored is None or stored.status in {"completed", "cancelled"}:
+                return stored, False
+            edit, snap = draft(stored)
+            if snap["status"] in {"completed", "cancelled"}:
+                return stored, False
+            edit.status = "cancelled"
+            edit.updated_at = time.time()
+            edit.logs.append("cancelled by operator")
+            try:
+                return self._patch_delta(
+                    session_id, snap, edit, frozenset({snap["status"]})
+                ), True
+            except ConflictError:
+                continue  # status moved under us; look again
+        raise ConflictError(f"session {session_id} kept changing while cancelling")
 
     def session_logs(self, session_id: str, *, limit: int = 100) -> list[str] | None:
         session = self._store.get(session_id)

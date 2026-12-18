@@ -59,6 +59,13 @@ def cancel(coding: CodingBackendRegistry, session_id: str) -> CodingSession:
     return session
 
 
+def resume(
+    coding: CodingBackendRegistry, session_id: str, *, backend: str | None = None
+) -> CodingSession:
+    log.info("resume session_id=%s backend=%s", session_id, backend or "same")
+    return coding.resume_session(session_id, backend=backend)
+
+
 def logs(coding: CodingBackendRegistry, session_id: str, *, limit: int) -> list[str]:
     rows = coding.session_logs(session_id, limit=limit)
     if rows is None:
