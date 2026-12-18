@@ -27,7 +27,7 @@ def sign_action_token(session_id: str, decision: str) -> str:
     secret = _action_secret()
     if not secret:
         return ""
-    msg = f"{session_id}:{decision}".encode("utf-8")
+    msg = f"{session_id}:{decision}".encode()
     return hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
 
 

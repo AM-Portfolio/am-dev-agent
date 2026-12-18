@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import pytest
-from fastapi.testclient import TestClient
-
 from am_dev_agent.adapters.coding.base import CodingBackendAdapter, CodingSession
 from am_dev_agent.adapters.coding.registry import CodingBackendRegistry
 from am_dev_agent.adapters.coding.remote_session import new_remote_session
 from am_dev_agent.adapters.notifications import build_cliq_card, sign_action_token
 from am_dev_agent.app import create_app
+from fastapi.testclient import TestClient
 
 
 class _FakeAdapter(CodingBackendAdapter):
