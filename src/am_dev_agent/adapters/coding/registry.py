@@ -224,7 +224,7 @@ class CodingBackendRegistry:
                 addendum=format_failure_addendum(action.stage, action.failures),
             )
 
-        return advance_work_item(
+        action = advance_work_item(
             session.work_id,
             session.id,
             stage=stage,
@@ -235,6 +235,23 @@ class CodingBackendRegistry:
             auto_launch=auto,
             launch_stage=_launch,
         )
+        item = self.work_store.get(session.work_id)
+        if item is not None:
+            st = item.stages.get(stage)
+            self.temporal.record_stage(
+                session.work_id or session.id,
+                stage=stage,
+                status=st.status if st is not None else "completed",
+                detail=f"session={session.id}",
+            )
+            if type(action).__name__ == "Done":
+                self.temporal.record_stage(
+                    session.work_id or session.id,
+                    stage="workflow",
+                    status="completed",
+                    detail=f"work={item.id}",
+                )
+        return action
 
     def launch_work_stage(
         self,
@@ -258,6 +275,9 @@ class CodingBackendRegistry:
                     break
         task = build_stage_task(
             stage, item.slug, original_task=orig_task, addendum=addendum
+        )
+        self.temporal.record_stage(
+            item.id, stage=stage, status="started", detail=f"repo={item.repo}"
         )
         return self.start_session(
             backend=chosen_backend,
@@ -1011,6 +1031,12 @@ class CodingBackendRegistry:
         notes: list[str] = []
         clear_worktree = False
         log.info("cancel_session session_id=%s repo=%s", session_id, session.repo or "-")
+        self.temporal.record_stage(
+            session.work_id or session.id,
+            stage=session.session_policy.phase or "session",
+            status="cancelled",
+            detail=f"session={session_id}",
+        )
         self.runtime.cancel(session.id)
         self.spawn_queue.mark_done(session.id)
         if session.repo:

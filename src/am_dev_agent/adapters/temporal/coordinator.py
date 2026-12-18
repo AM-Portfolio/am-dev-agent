@@ -25,6 +25,10 @@ log = get_logger("temporal")
 class TemporalCoordinator(Protocol):
     def start_coding_session(self, session_id: str, payload: dict[str, Any]) -> str: ...
 
+    def record_stage(
+        self, session_id: str, *, stage: str, status: str, detail: str = ""
+    ) -> None: ...
+
     def signal_base_advanced(self, session_id: str, *, from_session: str) -> None: ...
 
     def start_merge_prep(self, session_id: str) -> str: ...
@@ -53,10 +57,44 @@ class InProcessCoordinator:
                 "sessionId": session_id,
                 "payload": payload,
                 "startedAt": time.time(),
+                "timeline": [
+                    {
+                        "stage": str(payload.get("phase") or "plan"),
+                        "status": "started",
+                        "detail": str(payload.get("repo") or ""),
+                        "at": time.time(),
+                    }
+                ],
                 "mode": "in-process",
             }
         )
         return run_id
+
+    def record_stage(
+        self, session_id: str, *, stage: str, status: str, detail: str = ""
+    ) -> None:
+        log.info(
+            "in-process record_stage session_id=%s stage=%s status=%s",
+            session_id,
+            stage,
+            status,
+        )
+        for r in reversed(self.runs):
+            if r.get("sessionId") == session_id:
+                r.setdefault("timeline", []).append(
+                    {"stage": stage, "status": status, "detail": detail, "at": time.time()}
+                )
+                return
+        self.signals.append(
+            {
+                "signal": "stage_update",
+                "sessionId": session_id,
+                "stage": stage,
+                "status": status,
+                "detail": detail,
+                "at": time.time(),
+            }
+        )
 
     def signal_base_advanced(self, session_id: str, *, from_session: str) -> None:
         log.info(
@@ -104,6 +142,8 @@ class TemporalSdkCoordinator:
     _loop: asyncio.AbstractEventLoop | None = field(default=None, init=False, repr=False)
     _thread: threading.Thread | None = field(default=None, init=False, repr=False)
     _client: Any = field(default=None, init=False, repr=False)
+    _backoff_until: float = field(default=0.0, init=False, repr=False)
+    _backoff_sec: float = 30.0
 
     def _ensure_loop(self) -> asyncio.AbstractEventLoop:
         with self._lock:
@@ -131,8 +171,17 @@ class TemporalSdkCoordinator:
             self._client = await Client.connect(self.target, namespace=self.namespace)
         return self._client
 
-    def start_coding_session(self, session_id: str, payload: dict[str, Any]) -> str:
+    def _available(self) -> bool:
         if self.note and "missing" in self.note:
+            return False
+        return time.monotonic() >= self._backoff_until
+
+    def _trip_backoff(self) -> None:
+        self._client = None
+        self._backoff_until = time.monotonic() + self._backoff_sec
+
+    def start_coding_session(self, session_id: str, payload: dict[str, Any]) -> str:
+        if not self._available():
             return self.inner.start_coding_session(session_id, payload)
         wf_id = f"coding-{session_id}"
         wf_payload = {"sessionId": session_id, **(payload or {})}
@@ -163,12 +212,30 @@ class TemporalSdkCoordinator:
                 type(exc).__name__,
                 exc,
             )
-            self._client = None
+            self._trip_backoff()
             return self.inner.start_coding_session(session_id, payload)
+
+    def record_stage(
+        self, session_id: str, *, stage: str, status: str, detail: str = ""
+    ) -> None:
+        self.inner.record_stage(session_id, stage=stage, status=status, detail=detail)
+        if not self._available():
+            return
+        wf_id = f"coding-{session_id}"
+        try:
+            async def _sig() -> None:
+                client = await self._get_client()
+                handle = client.get_workflow_handle(wf_id)
+                await handle.signal("stage_update", args=[stage, status, detail])
+
+            self._run_sync(_sig())
+        except Exception as exc:
+            log.warning("temporal record_stage fallback id=%s: %s", wf_id, exc)
+            self._trip_backoff()
 
     def signal_base_advanced(self, session_id: str, *, from_session: str) -> None:
         self.inner.signal_base_advanced(session_id, from_session=from_session)
-        if self.note and "missing" in self.note:
+        if not self._available():
             return
         wf_id = f"coding-{session_id}"
         try:
@@ -180,9 +247,10 @@ class TemporalSdkCoordinator:
             self._run_sync(_sig())
         except Exception as exc:
             log.warning("temporal signal base_advanced failed id=%s: %s", wf_id, exc)
+            self._trip_backoff()
 
     def start_merge_prep(self, session_id: str) -> str:
-        if self.note and "missing" in self.note:
+        if not self._available():
             return self.inner.start_merge_prep(session_id)
         wf_id = f"merge-{session_id}"
         try:
@@ -202,12 +270,12 @@ class TemporalSdkCoordinator:
             return run_id
         except Exception as exc:
             log.warning("temporal start_merge_prep fallback: %s", exc)
-            self._client = None
+            self._trip_backoff()
             return self.inner.start_merge_prep(session_id)
 
     def list_runs(self) -> list[dict[str, Any]]:
         rows = self.inner.list_runs()
-        if not (self.note and "missing" in self.note):
+        if self._available():
             try:
                 async def _list() -> list[dict[str, Any]]:
                     client = await self._get_client()
@@ -233,6 +301,7 @@ class TemporalSdkCoordinator:
                     return remote
             except Exception as exc:
                 log.warning("temporal list_runs fallback: %s", exc)
+                self._trip_backoff()
         for r in rows:
             r["temporalEnabled"] = True
             if self.note:

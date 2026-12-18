@@ -71,21 +71,78 @@ try:
     @workflow.defn(name="CodingSessionWorkflow")
     class CodingSessionWorkflow:
         def __init__(self) -> None:
+            self._session_id: str = ""
+            self._stage: str = "plan"
+            self._status: str = "started"
+            self._timeline: list[dict[str, str]] = []
             self._base_advanced_from: list[str] = []
+            self._done: bool = False
 
         @workflow.signal(name="base_advanced")
         def base_advanced(self, from_session: str) -> None:
             self._base_advanced_from.append(from_session)
+            self._timeline.append(
+                {
+                    "stage": self._stage,
+                    "status": "base_advanced",
+                    "detail": from_session,
+                    "at": workflow.now().isoformat(),
+                }
+            )
+
+        @workflow.signal(name="stage_update")
+        def stage_update(self, stage: str, status: str, detail: str = "") -> None:
+            self._stage = stage
+            self._status = status
+            self._timeline.append(
+                {
+                    "stage": stage,
+                    "status": status,
+                    "detail": detail,
+                    "at": workflow.now().isoformat(),
+                }
+            )
+            if status in {"merged", "cancelled"} or (
+                stage in {"pr", "workflow"} and status in {"completed", "failed"}
+            ):
+                self._done = True
+
+        @workflow.query(name="state")
+        def state(self) -> dict[str, Any]:
+            return {
+                "sessionId": self._session_id,
+                "currentStage": self._stage,
+                "status": self._status,
+                "timeline": list(self._timeline),
+                "baseAdvancedFrom": list(self._base_advanced_from),
+            }
 
         @workflow.run
         async def run(self, payload: dict[str, Any]) -> dict[str, Any]:
             if isinstance(payload, dict) and payload.get("sessionId"):
+                self._session_id = str(payload["sessionId"])
+                self._stage = str(payload.get("phase") or "plan")
+                self._status = "started"
+                self._timeline.append(
+                    {
+                        "stage": self._stage,
+                        "status": "started",
+                        "detail": str(payload.get("repo") or ""),
+                        "at": workflow.now().isoformat(),
+                    }
+                )
+                if not payload.get("autoComplete"):
+                    await workflow.wait_condition(
+                        lambda: self._done, timeout=timedelta(hours=24)
+                    )
                 return {
-                    "sessionId": payload["sessionId"],
-                    "status": "tracked",
+                    "sessionId": self._session_id,
+                    "currentStage": self._stage,
+                    "status": self._status,
                     "source": payload.get("source") or "api",
                     "backend": payload.get("backend"),
                     "repo": payload.get("repo"),
+                    "timeline": list(self._timeline),
                     "baseAdvancedFrom": list(self._base_advanced_from),
                 }
             # Direct Temporal ingress: AcceptWorkActivity -> WorkIntake (same as API/webhook)
