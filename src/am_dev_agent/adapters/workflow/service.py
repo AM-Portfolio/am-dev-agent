@@ -1,0 +1,211 @@
+"""Orchestrates WorkItem lifecycle: get-or-create, advance on finish, retrigger, skip."""
+
+from __future__ import annotations
+
+import copy
+import time
+from collections.abc import Callable
+from typing import Any
+
+from am_dev_agent.adapters.work_store.port import WorkItemStorePort
+from am_dev_agent.adapters.workflow.engine import WorkflowEngine
+from am_dev_agent.adapters.workflow.model import (
+    FINISHED,
+    Action,
+    Evidence,
+    Launch,
+    Stage,
+    StageState,
+    Wait,
+    WorkItem,
+)
+from am_dev_agent.adapters.workflow.stages import default_specs
+from am_dev_agent.shared.errors import BadRequestError, ConflictError, NotFoundError
+from am_dev_agent.shared.logging_setup import get_logger
+
+log = get_logger("workflow.service")
+
+VALID_STAGES: frozenset[str] = frozenset({"plan", "implement", "test", "review", "pr"})
+_CAS_TRIES = 4
+
+
+def get_or_create_work_item(
+    store: WorkItemStorePort,
+    engine: WorkflowEngine,
+    *,
+    repo: str,
+    slug: str,
+    branch: str,
+) -> WorkItem:
+    existing = store.get_by_key(repo, slug)
+    if existing is not None:
+        return existing
+    item = engine.new_item(repo=repo, slug=slug, branch=branch)
+    try:
+        return store.put(item)
+    except ConflictError:
+        existing = store.get_by_key(repo, slug)
+        if existing is not None:
+            return existing
+        raise
+
+
+def format_failure_addendum(stage: Stage, failures: tuple[Any, ...]) -> str:
+    if not failures:
+        return ""
+    lines = [f"- [{f.code}] {f.message}" for f in failures]
+    return (
+        f"\n\nPrevious {stage} attempt failed validation:\n"
+        + "\n".join(lines)
+        + "\nFix these specific issues before finishing."
+    )
+
+
+def advance_work_item(
+    work_id: str,
+    finished_session_id: str,
+    *,
+    stage: str,
+    evidence: Evidence,
+    work_store: WorkItemStorePort,
+    engine: WorkflowEngine | None = None,
+    plan_requires_approval: bool = False,
+    auto_launch: bool = True,
+    launch_stage: Callable[[WorkItem, Launch], Any] | None = None,
+) -> Action:
+    """Record `evidence` for `finished_session_id` and launch the next stage if ready.
+
+    Idempotent on duplicate completion for the same `finished_session_id`.
+    """
+    eng = engine or WorkflowEngine(default_specs())
+    if stage not in VALID_STAGES:
+        raise BadRequestError(f"unknown stage: {stage!r}")
+    typed_stage: Stage = stage  # type: ignore[assignment]
+
+    updated: WorkItem | None = None
+    for _ in range(_CAS_TRIES):
+        item = work_store.get(work_id)
+        if item is None:
+            raise NotFoundError(f"work item not found: {work_id}")
+        cur_state = item.stages.get(typed_stage)
+        if cur_state is not None and finished_session_id in cur_state.session_ids:
+            # Duplicate finish (e.g. webhook retry or double exit): do not re-launch.
+            return eng.next_action(item)
+        candidate = eng.record(
+            item, typed_stage, evidence, session_id=finished_session_id
+        )
+        try:
+            updated = work_store.put(candidate)
+            break
+        except ConflictError:
+            continue
+    if updated is None:
+        raise ConflictError(f"work item {work_id} kept changing during advance")
+
+    action = eng.next_action(updated)
+    if isinstance(action, Launch):
+        if (
+            typed_stage == "plan"
+            and action.stage == "implement"
+            and plan_requires_approval
+        ):
+            log.info(
+                "work_id=%s awaiting_approval before implement (plan gate)", work_id
+            )
+            return Wait(stage="implement")
+        if auto_launch and launch_stage is not None:
+            launch_stage(updated, action)
+    return action
+
+
+def retrigger_stage(
+    work_id: str,
+    stage: str,
+    *,
+    work_store: WorkItemStorePort,
+    engine: WorkflowEngine | None = None,
+    launch_stage: Callable[[WorkItem, Launch], Any] | None = None,
+) -> WorkItem:
+    eng = engine or WorkflowEngine(default_specs())
+    if stage not in VALID_STAGES:
+        raise BadRequestError(f"unknown stage: {stage!r}")
+    typed_stage: Stage = stage  # type: ignore[assignment]
+
+    saved: WorkItem | None = None
+    for _ in range(_CAS_TRIES):
+        item = work_store.get(work_id)
+        if item is None:
+            raise NotFoundError(f"work item not found: {work_id}")
+        cur = item.stages.get(typed_stage)
+        if cur is None:
+            raise BadRequestError(f"unknown stage: {stage!r}")
+        if cur.status not in {"failed", "blocked"}:
+            raise BadRequestError(
+                f"stage {stage} is {cur.status}; only failed or blocked stages can be retriggered"
+            )
+        stages = copy.deepcopy(item.stages)
+        stages[typed_stage] = StageState(
+            status="pending",
+            attempts=0,
+            failures=[],
+            session_ids=list(cur.session_ids),
+            required=cur.required,
+        )
+        candidate = WorkItem(
+            id=item.id,
+            repo=item.repo,
+            slug=item.slug,
+            branch=item.branch,
+            stages=stages,
+            pr_url=item.pr_url,
+            version=item.version,
+            created_at=item.created_at,
+            updated_at=time.time(),
+        )
+        try:
+            saved = work_store.put(candidate)
+            break
+        except ConflictError:
+            continue
+    if saved is None:
+        raise ConflictError(f"work item {work_id} kept changing during retrigger")
+
+    action = eng.next_action(saved)
+    if isinstance(action, Launch) and action.stage == typed_stage and launch_stage is not None:
+        launch_stage(saved, action)
+    return saved
+
+
+def skip_stage(
+    work_id: str,
+    stage: str,
+    *,
+    reason: str,
+    by: str,
+    work_store: WorkItemStorePort,
+    engine: WorkflowEngine | None = None,
+) -> WorkItem:
+    eng = engine or WorkflowEngine(default_specs())
+    if stage not in VALID_STAGES:
+        raise BadRequestError(f"unknown stage: {stage!r}")
+    typed_stage: Stage = stage  # type: ignore[assignment]
+
+    for _ in range(_CAS_TRIES):
+        item = work_store.get(work_id)
+        if item is None:
+            raise NotFoundError(f"work item not found: {work_id}")
+        updated = eng.skip(item, typed_stage, reason=reason, by=by)
+        try:
+            return work_store.put(updated)
+        except ConflictError:
+            continue
+    raise ConflictError(f"work item {work_id} kept changing during skip")
+
+
+def merge_gate_satisfied(item: WorkItem) -> tuple[bool, str | None]:
+    for req in ("test", "review"):
+        st = item.stages.get(req)  # type: ignore[arg-type]
+        if st is None or st.status not in FINISHED:
+            status = st.status if st is not None else "missing"
+            return False, f"work item stage {req} is {status}; must be passed or skipped before merge"
+    return True, None

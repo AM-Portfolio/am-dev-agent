@@ -47,6 +47,14 @@ from am_dev_agent.adapters.coding.checkpoint import (
 from am_dev_agent.adapters.coding.runtime import configure_event_log, pause_session
 from am_dev_agent.adapters.coding.session_fields import delta, draft
 from am_dev_agent.adapters.session_store.codec import session_from_dict, session_to_dict
+from am_dev_agent.adapters.work_store.factory import build_work_store
+from am_dev_agent.adapters.workflow.evidence import collect_evidence
+from am_dev_agent.adapters.workflow.model import Launch, WorkItem
+from am_dev_agent.adapters.workflow.service import (
+    VALID_STAGES,
+    advance_work_item,
+    format_failure_addendum,
+)
 from am_dev_agent.shared.errors import ConflictError
 from am_dev_agent.shared.logging_setup import get_logger
 from am_dev_agent.worker.cli_env import scrub_cli_env
@@ -106,6 +114,8 @@ class WorkerDeps:
     git: Any  # GitRunner (askpass auth) for pushes
     workspace_root: Path
     live: Any = None
+    work_store: Any = None
+    check_command: str | None = None
     worker_id: str | None = None  # lease owner of this run (DEV_AGENT_WORKER_ID)
     lease_ttl_sec: float = 60.0
     autosave_sec: float = 120.0
@@ -445,10 +455,69 @@ class _SessionRun:
         persisted = self._persist()
         if self._foreign:  # handed to another run: its slot and lease, not ours
             return self._lost()
+        if persisted and self.d.work_store is not None and work.work_id and work.status not in {"cancelled", "paused"}:
+            self._advance_work()
         self._free_slot()
         self._release_lease()
         log.info("worker done session_id=%s status=%s persisted=%s", self.sid, work.status, persisted)
         return EXIT_DONE if persisted else EXIT_STORE_UNAVAILABLE
+
+    def _advance_work(self) -> None:
+        work = self.work
+        stage = (work.session_policy.phase or "").strip().lower()
+        if stage not in VALID_STAGES or not work.worktree_path:
+            return
+        res = work.result if isinstance(work.result, dict) else {}
+        evidence = collect_evidence(
+            Path(work.worktree_path),
+            base_sha=work.base_sha or "",
+            slug=work.slug or "",
+            check_command=self.d.check_command,
+            plan_result=res if res.get("kind") == "plan" else None,
+            review_result=res if res.get("kind") == "review" else None,
+            pr_url=work.pr_url,
+        )
+        plan_gate = work.session_policy.gates.get("plan") == "require_approval"
+        auto = work.session_policy.autonomy != "manual"
+
+        def _launch(item: WorkItem, action: Launch) -> None:
+            from am_dev_agent.adapters.coding.remote_session import new_remote_session
+            from am_dev_agent.adapters.session_policy.policy import default_session_policy
+
+            nxt_id = self.d.store.new_id()
+            nxt = new_remote_session(
+                session_id=nxt_id,
+                backend=work.backend,
+                task=f"{action.stage} for {item.slug}{format_failure_addendum(action.stage, action.failures)}",
+                requester=work.requester,
+                repo=item.repo,
+                slug=item.slug,
+            )
+            nxt.work_id = item.id
+            nxt.session_policy = default_session_policy(
+                autonomy=work.session_policy.autonomy,
+                phase=action.stage,
+                wait_timeout_sec=work.session_policy.wait_timeout_sec,
+                gates=dict(work.session_policy.gates),
+                skills=dict(work.session_policy.skills),
+            )
+            nxt.priority = work.priority
+            self.d.store.put(nxt)
+            self.d.queue.admit(nxt.id, repo=nxt.repo, priority=nxt.priority)
+
+        try:
+            advance_work_item(
+                work.work_id,
+                self.sid,
+                stage=stage,
+                evidence=evidence,
+                work_store=self.d.work_store,
+                plan_requires_approval=plan_gate,
+                auto_launch=auto,
+                launch_stage=_launch,
+            )
+        except Exception:  # noqa: BLE001 - never lose worker done exit on advance error
+            log.exception("work item advance failed session_id=%s work_id=%s", self.sid, work.work_id)
 
     def _crash(self, exc: Exception) -> int:
         self._fence()
@@ -747,6 +816,8 @@ def build_worker_deps() -> WorkerDeps:
         git=getattr(repo_source, "git", None) or GitRunner(),
         workspace_root=root,
         live=live,
+        work_store=build_work_store(),
+        check_command=config.env("DEV_AGENT_CHECK_COMMAND") or None,
         worker_id=config.env("DEV_AGENT_WORKER_ID") or None,
         lease_ttl_sec=float(config.lease_ttl_sec()),
         autosave_sec=config.autosave_sec(),

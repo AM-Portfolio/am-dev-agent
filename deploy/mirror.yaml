@@ -1,0 +1,53 @@
+# Shared bare-repo mirror PVC + 10-minute refresher CronJob for preprod.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: am-dev-agent-mirror
+  namespace: am-agents-preprod
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: am-dev-agent-mirror-refresh
+  namespace: am-agents-preprod
+spec:
+  schedule: "*/10 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      template:
+        spec:
+          restartPolicy: Never
+          imagePullSecrets:
+            - name: regcred
+          containers:
+            - name: mirror
+              image: ghcr.io/am-portfolio/am-dev-agent/am-dev-agent-worker:latest
+              command: ["python", "-m", "am_dev_agent.mirror", "--all"]
+              env:
+                - name: DEV_AGENT_MIRROR_ROOT
+                  value: "/mirror"
+                - name: DEV_AGENT_GIT_BASE_URL
+                  value: "https://github.com/AM-Portfolio"
+                - name: DEV_AGENT_MIRROR_REPOS
+                  value: "am-platform,am-market,am-doc-intelligence,am-core-services,am-agents,am-qa-agents,am-mkt-agents,am-gateways,am-corp-docs,am-modern-ui"
+                - name: GIT_TOKEN
+                  valueFrom:
+                    secretKeyRef:
+                      name: am-dev-agent-worker-secrets
+                      key: GIT_TOKEN
+              volumeMounts:
+                - name: mirror
+                  mountPath: /mirror
+          volumes:
+            - name: mirror
+              persistentVolumeClaim:
+                claimName: am-dev-agent-mirror

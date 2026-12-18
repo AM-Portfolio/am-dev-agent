@@ -59,6 +59,7 @@ class CodingSession:
     op_seq: int = 0
     op_started_at: float | None = None
     op_result: dict[str, Any] | None = None
+    work_id: str | None = None
     version: int = 0  # bumped by the store on every write (optimistic concurrency)
 
     def to_dict(self) -> dict[str, Any]:
@@ -108,6 +109,7 @@ class CodingSession:
             "lastAnswer": self.last_answer,
             "phase": self.session_policy.phase,
             "suggestedSkills": list(self.session_policy.suggested_skills),
+            "workId": self.work_id,
         }
 
 

@@ -9,3 +9,15 @@ vault:
         TEMPORAL_HOST: "DEV_AGENT_TEMPORAL_TARGET"
         TEMPORAL_NAMESPACE: "DEV_AGENT_TEMPORAL_NAMESPACE"
         TEMPORAL_TASK_QUEUE: "DEV_AGENT_TEMPORAL_TASK_QUEUE"
+        GIT_TOKEN: "GIT_TOKEN"
+        ANTHROPIC_API_KEY: "ANTHROPIC_API_KEY"
+        GEMINI_API_KEY: "GEMINI_API_KEY"
+        OPENAI_API_KEY: "OPENAI_API_KEY"
+    postgres:
+      mappings:
+        url: "DEV_AGENT_PG_URL"
+    redis:
+      mappings:
+        host: "DEV_AGENT_REDIS_HOST"
+        port: "DEV_AGENT_REDIS_PORT"
+        password: "DEV_AGENT_REDIS_PASSWORD"

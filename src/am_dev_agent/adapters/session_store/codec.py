@@ -102,6 +102,7 @@ def session_from_dict(data: dict[str, Any]) -> CodingSession:
             float(data["op_started_at"]) if data.get("op_started_at") is not None else None
         ),
         op_result=data.get("op_result"),
+        work_id=data.get("work_id"),
         version=int(data.get("version") or 0),
     )
 
@@ -160,5 +161,6 @@ def session_to_dict(session: CodingSession) -> dict[str, Any]:
         },
         "pending_prompt": pending,
         "last_answer": session.last_answer,
+        "work_id": session.work_id,
         "version": session.version,
     }

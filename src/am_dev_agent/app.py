@@ -22,6 +22,7 @@ from am_dev_agent.features import (
     ownership,
     sessions,
     webhooks,
+    work,
 )
 from am_dev_agent.shared.config import (
     coding_dry_run,
@@ -85,6 +86,7 @@ def create_app(
             pr_opener=StubPrOpener(),
             lease=registry.lease,
             on_peer_rebase_required=_on_rebase,
+            work_store=registry.work_store,
         )
 
     work_intake = intake or WorkIntake(coding=registry)
@@ -108,6 +110,7 @@ def create_app(
         merge,
         ownership,
         webhooks,
+        work,
     ):
         app.include_router(feature.router)
     from am_dev_agent.mcp import maybe_mount_mcp

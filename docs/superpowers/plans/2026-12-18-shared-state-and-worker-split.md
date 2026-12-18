@@ -25,9 +25,9 @@
 | 9 Detached worker | ✅ done |
 | 10 Remote-safe cancel, changes, rebase | ✅ done |
 | 11 Reaper and auto-resume | ✅ done |
-| 12 Work item and code-enforced validators | 🔄 in progress |
-| 13 Workflow wiring and merge gate | ⏳ waiting |
-| 14 Deploy, docs and cleanup | ⏳ waiting |
+| 12 Work item and code-enforced validators | ✅ done |
+| 13 Workflow wiring and merge gate | ✅ done |
+| 14 Deploy, docs and cleanup | 🔄 in progress |
 
 ## Global Constraints
 

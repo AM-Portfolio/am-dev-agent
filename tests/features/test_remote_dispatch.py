@@ -25,6 +25,7 @@ from am_dev_agent.adapters.queue.global_queue import GlobalSpawnQueue
 from am_dev_agent.adapters.repo_lease.memory import MemoryRepoLease
 from am_dev_agent.adapters.session_store.memory import MemorySessionStore
 from am_dev_agent.adapters.temporal.coordinator import InProcessCoordinator
+from am_dev_agent.adapters.work_store.memory import MemoryWorkItemStore
 from am_dev_agent.features.coordination import dispatch_loop
 from am_dev_agent.features.coordination.dispatch_thread import DispatchThread
 from am_dev_agent.shared.errors import BadRequestError
@@ -120,6 +121,7 @@ def _registry(tmp_path, runtime, store, queue, lease) -> CodingBackendRegistry:
         temporal=InProcessCoordinator(),
         runtime=runtime,
         spawn_queue=queue,
+        work_store=MemoryWorkItemStore(),
     )
 
 

@@ -13,6 +13,8 @@ from am_dev_agent.adapters.coding.op_marker import op_live, op_note, protected_b
 from am_dev_agent.adapters.git_worktree.manager import GitWorktreeManager
 from am_dev_agent.adapters.repo_lease.memory import RepoLeasePort
 from am_dev_agent.adapters.session_store.memory import MemorySessionStore
+from am_dev_agent.adapters.work_store.port import WorkItemStorePort
+from am_dev_agent.adapters.workflow.service import merge_gate_satisfied
 from am_dev_agent.shared.config import execution_mode, prod_branches
 from am_dev_agent.shared.errors import BadRequestError, ConflictError, NotFoundError
 from am_dev_agent.shared.logging_setup import get_logger
@@ -82,6 +84,7 @@ class MergeManager:
     lease: RepoLeasePort | None = None
     on_peer_rebase_required: Callable[[CodingSession, CodingSession], None] | None = None
     dispatcher: Any = None  # DispatcherPort for remote ops; built on first use when None
+    work_store: WorkItemStorePort | None = None
     clock: Callable[[], float] = time.time
 
     def refresh_changes(self, session: CodingSession) -> CodingSession:
@@ -182,12 +185,22 @@ class MergeManager:
             raise BadRequestError(
                 "requiredChecks failed — fix and clear checks_failed before merge queue"
             )
-        if "review_complete" not in session.flags and session.session_policy.phase not in {
+        if self.work_store is not None and session.work_id:
+            item = self.work_store.get(session.work_id)
+            if item is None:
+                raise BadRequestError(f"work item not found for session: {session.work_id}")
+            ok, reason = merge_gate_satisfied(item)
+            if not ok:
+                session.status = "review"
+                session.logs.append(f"work_gate: {reason}")
+                session.updated_at = time.time()
+                log.warning("merge enqueue blocked work_gate session_id=%s: %s", session_id, reason)
+                raise BadRequestError(reason or "work item gate not satisfied")
+        elif "review_complete" not in session.flags and session.session_policy.phase not in {
             "review",
             "merge",
         }:
-            # Soft gate: allow if operator already marked review_complete; else require
-            # explicit review phase or review_complete flag.
+            # Legacy sessions without a work_id: soft gate unless review_complete/phase=review.
             if "skip_review_gate" not in session.flags:
                 session.status = "review"
                 session.logs.append(

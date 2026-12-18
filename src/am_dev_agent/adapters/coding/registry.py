@@ -53,6 +53,18 @@ from am_dev_agent.adapters.temporal.coordinator import (
     TemporalCoordinator,
     build_coordinator,
 )
+from am_dev_agent.adapters.work_store.factory import build_work_store
+from am_dev_agent.adapters.work_store.port import WorkItemStorePort
+from am_dev_agent.adapters.workflow.engine import WorkflowEngine
+from am_dev_agent.adapters.workflow.evidence import collect_evidence
+from am_dev_agent.adapters.workflow.model import Action, Evidence, Launch, Stage, WorkItem
+from am_dev_agent.adapters.workflow.service import (
+    VALID_STAGES,
+    advance_work_item,
+    format_failure_addendum,
+    get_or_create_work_item,
+)
+from am_dev_agent.adapters.workflow.stages import default_specs
 from am_dev_agent.shared.config import (
     ask_wait_timeout_sec,
     catalog_policy,
@@ -89,6 +101,8 @@ class CodingBackendRegistry:
         context_seeder: SessionContextSeeder | None = None,
         runtime: CodingRuntime | None = None,
         spawn_queue: SpawnQueuePort | None = None,
+        work_store: WorkItemStorePort | None = None,
+        workflow_engine: WorkflowEngine | None = None,
     ) -> None:
         self._store = store or build_session_store()
         self.lease = lease or build_repo_lease()
@@ -101,6 +115,8 @@ class CodingBackendRegistry:
         )
         self.runtime = runtime or get_runtime()
         self.spawn_queue = spawn_queue or build_spawn_queue()
+        self.work_store = work_store or build_work_store()
+        self.workflow_engine = workflow_engine or WorkflowEngine(default_specs())
         self.runtime.on_ask = self._on_cli_ask
         self.runtime.on_exit = self._on_cli_exit
         self._adapters: dict[str, CodingBackendAdapter] = {}
@@ -116,7 +132,92 @@ class CodingBackendRegistry:
     def _on_cli_exit(self, session: CodingSession) -> None:
         """Every CLI exit frees its global spawn slot and persists the final state."""
         self.spawn_queue.mark_done(session.id)
-        self._store.put(session)
+        stored = self._store.put(session)
+        if stored.work_id and stored.status not in {"cancelled", "paused"}:
+            self._advance_on_finish(stored)
+
+    def _advance_on_finish(self, session: CodingSession) -> Action | None:
+        stage = (session.session_policy.phase or "").strip().lower()
+        if stage not in VALID_STAGES or not session.work_id:
+            return None
+        res = session.result if isinstance(session.result, dict) else {}
+        plan_res = res if res.get("kind") == "plan" else None
+        review_res = res if res.get("kind") == "review" else None
+        if session.worktree_path and Path(session.worktree_path).is_dir():
+            evidence = collect_evidence(
+                Path(session.worktree_path),
+                base_sha=session.base_sha or "",
+                slug=session.slug or "",
+                check_command=None,
+                plan_result=plan_res,
+                review_result=review_res,
+                pr_url=session.pr_url,
+            )
+        else:
+            evidence = Evidence(
+                commits_ahead=0,
+                changed_files=tuple(session.changed_files),
+                todo_open=(),
+                plan_result=plan_res,
+                review_result=review_res,
+                check_exit=None,
+                check_configured=False,
+                pr_url=session.pr_url,
+            )
+        return self.advance_session_work(session, evidence)
+
+    def advance_session_work(
+        self, session: CodingSession, evidence: Evidence
+    ) -> Action | None:
+        if not session.work_id:
+            return None
+        stage = (session.session_policy.phase or "").strip().lower()
+        if stage not in VALID_STAGES:
+            return None
+        plan_gate = session.session_policy.gates.get("plan") == "require_approval"
+        auto = session.session_policy.autonomy != "manual"
+
+        def _launch(item: WorkItem, action: Launch) -> None:
+            self.launch_work_stage(
+                item,
+                action.stage,
+                requester=session.requester,
+                backend=session.backend,
+                addendum=format_failure_addendum(action.stage, action.failures),
+            )
+
+        return advance_work_item(
+            session.work_id,
+            session.id,
+            stage=stage,
+            evidence=evidence,
+            work_store=self.work_store,
+            engine=self.workflow_engine,
+            plan_requires_approval=plan_gate,
+            auto_launch=auto,
+            launch_stage=_launch,
+        )
+
+    def launch_work_stage(
+        self,
+        item: WorkItem,
+        stage: Stage,
+        *,
+        requester: str,
+        backend: str | None = None,
+        addendum: str = "",
+    ) -> CodingSession:
+        chosen_backend = backend or next(iter(self._adapters), "claude_code")
+        task = f"{stage} for {item.slug}{addendum}"
+        return self.start_session(
+            backend=chosen_backend,
+            task=task,
+            requester=requester,
+            repo=item.repo,
+            phase=stage,
+            slug=item.slug,
+            work_id=item.id,
+        )
 
     def _on_cli_ask(self, session_id: str, ask: dict[str, Any]) -> None:
         self.submit_ask(
@@ -158,6 +259,7 @@ class CodingBackendRegistry:
         skills: dict[str, list[str]] | None = None,
         priority: int = 0,
         slug: str | None = None,
+        work_id: str | None = None,
     ) -> CodingSession:
         if host_launchers:
             raise BadRequestError(
@@ -236,6 +338,17 @@ class CodingBackendRegistry:
                 requester=requester,
                 repo=repo_name,
                 slug=slug,
+            )
+            session.work_id = work_id or (
+                get_or_create_work_item(
+                    self.work_store,
+                    self.workflow_engine,
+                    repo=repo_name,
+                    slug=session.slug or derive_slug(task_clean, slug, kind=kind_for(task_clean)),
+                    branch=session.branch or "",
+                ).id
+                if repo_name
+                else None
             )
             return self._queue_remote(session, task_clean, interaction, priority)
 
@@ -320,6 +433,18 @@ class CodingBackendRegistry:
                     )
 
         session.priority = priority
+        if work_id:
+            session.work_id = work_id
+        elif repo_name:
+            item_slug = session.slug or derive_slug(task_clean, slug, kind=kind_for(task_clean))
+            item_branch = session.branch or branch_for(kind_for(task_clean), item_slug)
+            session.work_id = get_or_create_work_item(
+                self.work_store,
+                self.workflow_engine,
+                repo=repo_name,
+                slug=item_slug,
+                branch=item_branch,
+            ).id
         self._seed_and_start_workflow(session, task_clean, interaction)
         if (
             not coding_dry_run()
