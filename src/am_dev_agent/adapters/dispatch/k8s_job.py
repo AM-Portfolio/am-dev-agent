@@ -7,6 +7,12 @@ name. A *finished* one (it keeps its name for ttlSecondsAfterFinished) is delete
 retryable JobLaunchError is raised: the dispatch loop requeues without counting a
 failed attempt, and the next pass creates a fresh Job under the same name. Every path
 that sends a session back to `queued` without a resume relaunches the same name.
+
+Known gap: a worker that requeues itself while its pod is still exiting leaves an
+*active* Job, so the relaunch counts as launched and nothing new starts; it recovers
+when the running queue slot expires (TTL) and the reaper re-admits the stuck session.
+launch_op callers ignore `retryable`: each op attempt gets a fresh op_seq Job name.
+The API needs get/create/delete on batch jobs (not on jobs/status).
 """
 
 from __future__ import annotations
@@ -68,7 +74,9 @@ def _kubernetes_api() -> tuple[CreateJob, ReadJob, DeleteJob]:
         return api.create_namespaced_job(namespace=namespace, body=body)
 
     def read(namespace: str, name: str) -> Any:
-        return api.read_namespaced_job_status(name=name, namespace=namespace)
+        # the Job itself carries .status; the jobs/status subresource would need its own
+        # `get` permission, which the API's Role does not grant
+        return api.read_namespaced_job(name=name, namespace=namespace)
 
     def delete(namespace: str, name: str) -> Any:
         return api.delete_namespaced_job(

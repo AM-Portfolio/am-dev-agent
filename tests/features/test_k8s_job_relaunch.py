@@ -169,3 +169,76 @@ def test_retryable_launch_errors_never_pause_the_session() -> None:
         assert lease.occupants("am-x") == []
     assert dispatch_loop.run_once(queue, lease, store, disp, _Source(), attempts=attempts) == 1
     assert disp.launched == ["s1"]
+
+
+# ---------------------------------------------------------------- real client wiring
+
+
+def _fake_kubernetes(monkeypatch, api) -> None:
+    """Install a stand-in `kubernetes` package whose BatchV1Api is `api`."""
+    import sys
+    import types
+
+    pkg = types.ModuleType("kubernetes")
+    client = types.ModuleType("kubernetes.client")
+    config = types.ModuleType("kubernetes.config")
+
+    class ConfigException(Exception):
+        pass
+
+    client.BatchV1Api = lambda: api
+    config.ConfigException = ConfigException
+    config.load_incluster_config = lambda: None
+    config.load_kube_config = lambda: None
+    pkg.client, pkg.config = client, config
+    monkeypatch.setitem(sys.modules, "kubernetes", pkg)
+    monkeypatch.setitem(sys.modules, "kubernetes.client", client)
+    monkeypatch.setitem(sys.modules, "kubernetes.config", config)
+
+
+class _JobsOnlyApi:
+    """Only what a Role granting `jobs` (not `jobs/status`) allows."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+        self.exists = True
+
+    def create_namespaced_job(self, namespace, body):
+        self.calls.append("create")
+        if self.exists:
+            raise _ApiError(409)
+
+    def read_namespaced_job(self, name, namespace):
+        self.calls.append("read")
+        return {"status": {"failed": 1}}
+
+    def delete_namespaced_job(self, name, namespace, propagation_policy=None):
+        self.calls.append(f"delete:{propagation_policy}")
+        self.exists = False
+
+
+def test_real_client_reads_the_job_not_its_status_subresource(monkeypatch) -> None:
+    api = _JobsOnlyApi()
+    _fake_kubernetes(monkeypatch, api)
+    disp = K8sJobDispatcher()
+    with pytest.raises(JobLaunchError) as info:
+        disp.launch(_session())
+    assert info.value.retryable is True
+    assert api.calls == ["create", "read", "delete:Background"]
+    disp.launch(_session())
+    assert api.calls[-1] == "create"
+
+
+def test_status_subresource_reader_is_not_used(monkeypatch) -> None:
+    class StatusOnlyApi(_JobsOnlyApi):
+        read_namespaced_job = None  # would need `get` on jobs/status
+
+        def read_namespaced_job_status(self, name, namespace):
+            return {"status": {"failed": 1}}
+
+    api = StatusOnlyApi()
+    _fake_kubernetes(monkeypatch, api)
+    with pytest.raises(JobLaunchError) as info:
+        K8sJobDispatcher().launch(_session())
+    assert info.value.retryable is False  # the read failed: no delete, no relaunch
+    assert not any(c.startswith("delete") for c in api.calls)
