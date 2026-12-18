@@ -258,6 +258,72 @@ async def webhook_github_failure(
     label, priority = _branch_priority(branch)
     task = str(data.get("task") or f"Fix failed {branch} check/PR ({label}) {url}".strip())
     key = str(data.get("idempotencyKey") or f"gh-fail:{repo}:{branch}:{sha}").strip()
+    require_approval = bool(data.get("requireApproval", True))
+
+    if require_approval:
+        import time as _time
+        from am_dev_agent.adapters.coding.remote_session import new_remote_session
+        from am_dev_agent.adapters.session_policy.policy import default_session_policy
+        from am_dev_agent.adapters.workflow.service import get_or_create_work_item
+
+        coding = _deps(request).coding
+        existing_id = _deps(request).intake.idempotency.get(key)
+        if existing_id:
+            existing = coding.store.get(existing_id)
+            if existing is not None:
+                return JSONResponse(
+                    status_code=status.HTTP_202_ACCEPTED,
+                    content={
+                        "sessionId": existing.id,
+                        "status": existing.status,
+                        "pauseReason": existing.pause_reason,
+                        "approvalRequired": True,
+                        "reused": True,
+                        "priority": priority,
+                        "priorityLabel": label,
+                        "branch": branch,
+                        "item": existing.to_dict(),
+                    },
+                )
+        sid = coding.store.new_id()
+        sess = new_remote_session(
+            session_id=sid,
+            backend=str(data.get("backend") or "claude-code"),
+            task=task,
+            requester="github-ci",
+            repo=repo,
+            slug=data.get("slug"),
+        )
+        sess.status = "paused"
+        sess.pause_reason = "awaiting_approval"
+        sess.priority = priority
+        sess.session_policy = default_session_policy(autonomy="autonomous", phase="plan")
+        sess.updated_at = _time.time()
+        wi = get_or_create_work_item(
+            coding.work_store,
+            coding.workflow_engine,
+            repo=repo,
+            slug=sess.slug or sid,
+            branch=sess.branch or "",
+        )
+        sess.work_id = wi.id
+        sess.logs.append(f"awaiting_approval: {label} failure on {branch} ({url or sha})")
+        stored = coding.store.put(sess)
+        _deps(request).intake.idempotency.put_if_absent(key, stored.id)
+        return JSONResponse(
+            status_code=status.HTTP_202_ACCEPTED,
+            content={
+                "sessionId": stored.id,
+                "status": stored.status,
+                "pauseReason": stored.pause_reason,
+                "approvalRequired": True,
+                "reused": False,
+                "priority": priority,
+                "priorityLabel": label,
+                "branch": branch,
+                "item": stored.to_dict(),
+            },
+        )
 
     req = WorkRequest(
         source="webhook",
