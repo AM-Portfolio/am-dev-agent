@@ -251,6 +251,28 @@ class CodingBackendRegistry:
                     status="completed",
                     detail=f"work={item.id}",
                 )
+            elif (
+                type(action).__name__ == "Wait"
+                and getattr(action, "reason", "") == "awaiting_approval"
+            ):
+                from am_dev_agent.adapters.notifications import notify_approval_needed
+
+                plan_summary = ""
+                if isinstance(evidence.plan_result, dict):
+                    plan_obj = evidence.plan_result.get("plan") or evidence.plan_result
+                    if isinstance(plan_obj, dict):
+                        plan_summary = str(plan_obj.get("summary") or "")
+                notify_approval_needed(
+                    session_id=session.id,
+                    work_id=item.id,
+                    repo=item.repo,
+                    branch=item.branch,
+                    sha="latest",
+                    run_url="",
+                    priority_label=f"P{0 if session.priority >= 100 else 1 if session.priority >= 50 else 2}",
+                    summary=plan_summary or f"Plan completed for {item.slug}; ready for review.",
+                    review_url=evidence.pr_url or "",
+                )
         return action
 
     def launch_work_stage(

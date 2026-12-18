@@ -188,6 +188,12 @@ def dev_agent_approve_session(session_id: str) -> dict[str, Any]:
         return {"ok": False, "error": str(exc)}
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
+    deps.coding.temporal.record_stage(
+        session.work_id or session.id,
+        stage="approval",
+        status="approved",
+        detail="via=mcp",
+    )
     return {"ok": True, "item": session.to_dict()}
 
 

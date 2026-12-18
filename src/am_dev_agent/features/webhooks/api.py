@@ -312,6 +312,38 @@ async def webhook_github_failure(
         sess.logs.append(f"awaiting_approval: {label} failure on {branch} ({url or sha})")
         stored = coding.store.put(sess)
         _deps(request).intake.idempotency.put_if_absent(key, stored.id)
+        coding.temporal.start_coding_session(
+            wi.id,
+            {
+                "sessionId": stored.id,
+                "workId": wi.id,
+                "repo": repo,
+                "backend": stored.backend,
+                "task": task,
+                "branch": branch,
+                "phase": "plan",
+                "autonomy": "autonomous",
+                "priority": priority,
+                "priorityLabel": label,
+            },
+        )
+        coding.temporal.record_stage(
+            wi.id,
+            stage="approval",
+            status="awaiting_approval",
+            detail=f"session={stored.id} {url or sha}",
+        )
+        from am_dev_agent.adapters.notifications import notify_approval_needed
+
+        notified = notify_approval_needed(
+            session_id=stored.id,
+            work_id=wi.id,
+            repo=repo,
+            branch=branch,
+            sha=sha,
+            run_url=url,
+            priority_label=label,
+        )
         return JSONResponse(
             status_code=status.HTTP_202_ACCEPTED,
             content={
@@ -323,6 +355,9 @@ async def webhook_github_failure(
                 "priority": priority,
                 "priorityLabel": label,
                 "branch": branch,
+                "approveEndpoint": f"/api/v1/dev-agent/sessions/{stored.id}/approve",
+                "mcpTool": "dev_agent_approve_session",
+                "notifiedChannels": notified,
                 "item": stored.to_dict(),
             },
         )
