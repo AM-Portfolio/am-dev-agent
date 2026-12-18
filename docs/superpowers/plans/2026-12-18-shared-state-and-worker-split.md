@@ -22,8 +22,8 @@
 | 6 Postgres session store, checkpoints, idempotency | ✅ done |
 | 7 Repo source and VPS mirror | ✅ done |
 | 8 Execution mode and dispatcher | ✅ done |
-| 9 Detached worker | 🔄 in progress |
-| 10 Remote-safe cancel, changes, rebase | ⏳ waiting |
+| 9 Detached worker | ✅ done |
+| 10 Remote-safe cancel, changes, rebase | 🔄 in progress |
 | 11 Reaper and auto-resume | ⏳ waiting |
 | 12 Work item and code-enforced validators | ⏳ waiting |
 | 13 Workflow wiring and merge gate | ⏳ waiting |
@@ -253,7 +253,7 @@
 
 ### Task 9: The detached worker (`run_session`)
 
-**Status: 🔄 IN PROGRESS**
+**Status: ✅ DONE and reviewed** — commits bc41b4f, 150afb6, f761974, 496ec96 (3 fix rounds).
 
 **Files:**
 - Create: `src/am_dev_agent/worker/run_session.py` (entry + orchestration only), `src/am_dev_agent/worker/heartbeat.py`, `src/am_dev_agent/worker/event_spool.py`, `src/am_dev_agent/worker/workspace.py`
@@ -271,7 +271,7 @@
 
 ### Task 10: Remote-safe cancel, changes and rebase
 
-**Status: ⏳ waiting**
+**Status: 🔄 IN PROGRESS**
 
 **Files:**
 - Modify: `src/am_dev_agent/adapters/coding/registry.py:689-720` (`cancel_session`), `src/am_dev_agent/adapters/merge/manager.py` (`refresh_changes`, `rebase`, cleanup paths that use `session.worktree_path`)
