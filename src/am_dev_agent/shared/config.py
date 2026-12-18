@@ -251,6 +251,15 @@ def pg_url() -> str:
     return env("DEV_AGENT_PG_URL")
 
 
+def pg_connect_timeout_sec() -> int:
+    return _int_min("DEV_AGENT_PG_CONNECT_TIMEOUT_SEC", 10, 1)
+
+
+def pg_statement_timeout_ms() -> int:
+    """Server-side cap on one statement (0 disables)."""
+    return _int_min("DEV_AGENT_PG_STATEMENT_TIMEOUT_MS", 10000, 0)
+
+
 def redis_url() -> str:
     """DEV_AGENT_REDIS_URL, else built from HOST/PORT/PASSWORD/DB (password-only auth)."""
     direct = env("DEV_AGENT_REDIS_URL")

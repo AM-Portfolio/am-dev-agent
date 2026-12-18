@@ -50,6 +50,7 @@ class Heartbeat:
         session_id: str,
         ttl: float,
         clock: Callable[[], float],
+        reader: Callable[[Callable[[], None]], Any] | None = None,
     ) -> None:
         self._lease = lease
         self._queue = queue
@@ -62,13 +63,20 @@ class Heartbeat:
         self.backoff = max(0.01, min(1.0, ttl / 30))
         self.last_ok = clock()  # the lease was just acquired
         self.last_beat_ok = True
+        self._reader = reader or start_daemon  # status re-read never blocks a renew
+        self._reading: Any = None
+        self._step_lock = threading.Lock()
         self.lost = threading.Event()
         self.cancelled = threading.Event()
 
     # ------------------------------------------------------------ one beat
 
     def step(self) -> float:
-        """One beat; seconds until the next one. Never raises."""
+        """One beat; seconds until the next one. Never raises, never waits on the store."""
+        with self._step_lock:
+            return self._step()
+
+    def _step(self) -> float:
         if self.lost.is_set():
             return self.interval
         try:
@@ -112,6 +120,16 @@ class Heartbeat:
             log.warning("queue renew failed session_id=%s", self._sid, exc_info=True)
 
     def _check_cancel(self) -> None:
+        """Start a status re-read in the background unless the previous one is still out."""
+        if self._reading is not None and self._reading.is_alive():
+            log.warning("status re-read still in flight session_id=%s; skipped", self._sid)
+            return
+        try:
+            self._reading = self._reader(self._read_status)
+        except Exception:  # noqa: BLE001
+            log.warning("status reader failed to start session_id=%s", self._sid, exc_info=True)
+
+    def _read_status(self) -> None:
         try:
             current = self._store.get(self._sid)
         except Exception:  # noqa: BLE001 - store blip: the final write decides (exit 11)
@@ -140,7 +158,13 @@ class HeartbeatThread:
 
     def stop(self) -> None:
         self._stop.set()
-        self._thread.join(timeout=5)
+        self._thread.join()  # step() is bounded: it never waits on the store
+
+
+def start_daemon(fn: Callable[[], None]) -> threading.Thread:
+    thread = threading.Thread(target=fn, name="worker-status-read", daemon=True)
+    thread.start()
+    return thread
 
 
 def start_thread(heartbeat: Heartbeat) -> HeartbeatThread:

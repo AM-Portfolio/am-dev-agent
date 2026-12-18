@@ -49,7 +49,7 @@ from am_dev_agent.shared.errors import ConflictError
 from am_dev_agent.shared.logging_setup import get_logger
 from am_dev_agent.worker.cli_env import scrub_cli_env
 from am_dev_agent.worker.event_spool import DEFAULT_MAX_PENDING, EventSpool
-from am_dev_agent.worker.heartbeat import Every, Heartbeat, start_thread
+from am_dev_agent.worker.heartbeat import Every, Heartbeat, start_daemon, start_thread
 from am_dev_agent.worker.workspace import (
     GIB,
     WorkspaceSaver,
@@ -120,6 +120,17 @@ class WorkerDeps:
     terminate_tree: Callable[[Any], None] = proc_group.terminate_tree
     kill_tree: Callable[[Any], None] = proc_group.kill_tree
     stop_signal: StopSignal = field(default_factory=StopSignal)
+    status_reader: Callable[[Callable[[], None]], Any] = start_daemon
+
+
+class _RefusingCheckpoints:
+    """Installed while ownership is unconfirmed: the dying CLI's pump cannot checkpoint."""
+
+    def write(self, session_id: str, data: dict[str, Any]) -> None:
+        log.warning("checkpoint write refused session_id=%s (lease not confirmed)", session_id)
+
+    def read(self, session_id: str) -> dict[str, Any] | None:
+        return None
 
 
 def push_timeout(ttl: float) -> float:
@@ -154,6 +165,8 @@ class _SessionRun:
         self.hb: Heartbeat | None = None
         self._hb_runner: Any = None
         self.exit_code = EXIT_DONE  # set when the claim fails
+        self._saved_on_ask: Any = None
+        self._fenced = False
         self.saver = WorkspaceSaver(
             git=deps.git, tracker=deps.tracker, wip_commit=deps.wip_commit,
             push_timeout=push_timeout(deps.lease_ttl_sec),
@@ -302,6 +315,7 @@ class _SessionRun:
     def _lost(self) -> int:
         """Lease lost: kill the CLI, push our own branch, write nothing shared, exit 10."""
         self.spool.mute()
+        self._fence()
         self._stop_heartbeat()
         self._kill_cli()
         self._drain_pump()
@@ -317,10 +331,12 @@ class _SessionRun:
 
     def _stop(self, reason: str, code: int) -> int:
         """Kill the CLI, pause with a checkpoint, push, record, free the slot."""
+        self._fence()  # the dying CLI's pump must not write before the lease is confirmed
         self._kill_cli()
         self._drain_pump()
         if not self._lease_ours():
             return self._lost()
+        self._unfence()
         self._pause(reason, detail=f"worker exit {code}")
         persisted = self._persist()
         self._free_slot()
@@ -333,11 +349,13 @@ class _SessionRun:
         d = self.d
         code = d.stop_signal.exit_code()
         budget = max(1.0, d.stop_grace_sec)
+        self._fence()
         self._kill_cli(grace=min(d.kill_grace_sec, budget / 3))
         self._drain_pump(timeout=min(d.pump_grace_sec, budget / 6))
         self._stop_heartbeat()
         if not self._lease_quick():
             return self._lost()
+        self._unfence()
         self._pause("worker_terminated", detail=f"signal {d.stop_signal.signum}")
         persisted = self._persist()
         self._free_slot()
@@ -359,6 +377,7 @@ class _SessionRun:
 
     def _finish(self) -> int:
         work = self.work
+        self._fence()
         if work.worktree_path:
             self.saver.commit(work, "finished")
             if self.saver.unpushed:
@@ -366,6 +385,7 @@ class _SessionRun:
             self.saver.refresh_changes(work)
         if not self._lease_ours():
             return self._lost()
+        self._unfence()
         persisted = self._persist()
         self._free_slot()
         self._release_lease()
@@ -373,9 +393,11 @@ class _SessionRun:
         return EXIT_DONE if persisted else EXIT_STORE_UNAVAILABLE
 
     def _crash(self, exc: Exception) -> int:
+        self._fence()
         self._kill_cli()
-        if self.hb is not None and self.hb.lost.is_set():
+        if not self._lease_ours():
             return self._lost()
+        self._unfence()
         self.work.status = "failed"
         self.work.error = f"worker_error: {type(exc).__name__}"
         self._persist()
@@ -415,11 +437,29 @@ class _SessionRun:
 
     # ------------------------------------------------------------ lease
 
+    def _fence(self) -> None:
+        """Until the lease is confirmed: no checkpoint, no ask write, events only buffered."""
+        if self._fenced:
+            return
+        self._fenced = True
+        configure_checkpoint_store(_RefusingCheckpoints())
+        self._saved_on_ask = getattr(self.d.runtime, "on_ask", None)
+        self.d.runtime.on_ask = None
+        self.spool.hold()
+
+    def _unfence(self) -> None:
+        if not self._fenced:
+            return
+        self._fenced = False
+        configure_checkpoint_store(self.d.checkpoints)
+        self.d.runtime.on_ask = self._saved_on_ask
+        self.spool.resume()
+
     def _start_heartbeat(self) -> None:
         d = self.d
         self.hb = Heartbeat(
             lease=d.lease, queue=d.queue, store=d.store, repo=self.work.repo,
-            session_id=self.sid, ttl=d.lease_ttl_sec, clock=d.clock,
+            session_id=self.sid, ttl=d.lease_ttl_sec, clock=d.clock, reader=d.status_reader,
         )
         self._hb_runner = d.start_heartbeat(self.hb)
 

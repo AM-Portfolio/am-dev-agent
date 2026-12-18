@@ -128,6 +128,13 @@ class WorkspaceSaver:
         return sha
 
     def _safe_to_save(self, session: CodingSession) -> bool:
+        try:
+            return self._tree_is_safe(session)
+        except (BadRequestError, OSError, subprocess.SubprocessError) as exc:
+            log.warning("autosave skipped session_id=%s: git check failed: %s", session.id, exc)
+            return False
+
+    def _tree_is_safe(self, session: CodingSession) -> bool:
         wt = session.worktree_path
         if not wt or not session.branch:
             return False

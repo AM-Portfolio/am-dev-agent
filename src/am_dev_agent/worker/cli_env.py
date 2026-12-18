@@ -25,13 +25,25 @@ _NAMES = frozenset(
         "KUBECONFIG",
     }
 )
-_PREFIXES = ("VAULT_", "DEV_AGENT_PG_", "DEV_AGENT_REDIS_", "PGPASS", "AWS_SECRET")
+_PREFIXES = ("VAULT", "AWS_", "DEV_AGENT_PG_", "DEV_AGENT_REDIS_", "PGPASS")
+_SUFFIXES = ("_SECRET", "_TOKEN", "_PASSWORD", "_PASS", "_PWD", "_DSN")
+# The coding CLIs' own logins (claude, codex, gemini/antigravity): always passed through.
+KEEP = frozenset({
+    "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
+    "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX",
+    "OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY",
+    "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS",
+    "GOOGLE_CLOUD_PROJECT", "GOOGLE_GENAI_USE_VERTEXAI",
+})
+
+
+def _drop(name: str) -> bool:
+    key = name.upper()
+    if key in KEEP:
+        return False
+    return key in _NAMES or key.startswith(_PREFIXES) or key.endswith(_SUFFIXES)
 
 
 def scrub_cli_env(env: dict[str, str]) -> dict[str, str]:
-    """A copy of `env` without worker credentials."""
-    return {
-        k: v
-        for k, v in env.items()
-        if k.upper() not in _NAMES and not k.upper().startswith(_PREFIXES)
-    }
+    """A copy of `env` without worker credentials (vendor CLI logins kept)."""
+    return {k: v for k, v in env.items() if not _drop(k)}

@@ -43,6 +43,7 @@ WORKER_ENV_ALLOWLIST: frozenset[str] = frozenset({
     "DEV_AGENT_QUEUE", "DEV_AGENT_LEASE", "DEV_AGENT_LEASE_TTL_SEC",
     "DEV_AGENT_AUTO_RESUME_MAX", "DEV_AGENT_AUTOSAVE_SEC", "DEV_AGENT_WORKER_STOP_GRACE_SEC",
     "DEV_AGENT_REDIS_HOST", "DEV_AGENT_REDIS_PORT", "DEV_AGENT_REDIS_DB",
+    "DEV_AGENT_PG_CONNECT_TIMEOUT_SEC", "DEV_AGENT_PG_STATEMENT_TIMEOUT_MS",
     # caps
     "DEV_AGENT_GLOBAL_PARALLEL_MAX", "DEV_AGENT_REPO_PARALLEL_MAX", "DEV_AGENT_QUEUE_MAX",
     "DEV_AGENT_DISK_WATERMARK_MB", "DEV_AGENT_MIN_FREE_GB",
@@ -135,6 +136,8 @@ def _job(name: str, labels: dict[str, str], command: list[str], *, mirror_rw: bo
                 "spec": {
                     "restartPolicy": "Never",
                     "serviceAccountName": worker_service_account(),
+                    # workers never call the Kubernetes API: no token in the pod
+                    "automountServiceAccountToken": False,
                     "containers": [{
                         "name": "worker",
                         "image": worker_image(),

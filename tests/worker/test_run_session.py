@@ -377,6 +377,17 @@ class FakeCli:
 # ---------------------------------------------------------------- helpers
 
 
+class _Ran:
+    def is_alive(self) -> bool:
+        return False
+
+
+def run_now(fn):
+    """Synchronous stand-in for the heartbeat's background status reader."""
+    fn()
+    return _Ran()
+
+
 def queued_session(**kw) -> CodingSession:
     now = time.time()
     base = dict(id=SID, backend="codex", task="add the thing", status="queued",
@@ -432,6 +443,7 @@ def make_deps(tmp_path: Path, clock: FakeClock, *, session: CodingSession | None
         kill_tree=lambda p: p.kill(),
         kill_grace_sec=10.0,
         pump_grace_sec=1.0,
+        status_reader=run_now,
     )
     values.update(over)
     return WorkerDeps(**values)
@@ -947,13 +959,14 @@ def test_worker_sets_cli_env_scrub_and_process_group(tmp_path, clock):
 # ---------------------------------------------------------------- heartbeat unit
 
 
-def _hb(lease, clock, ttl=60.0):
+def _hb(lease, clock, ttl=60.0, reader=run_now, store=None):
     from am_dev_agent.worker.heartbeat import Heartbeat
 
-    store = MemorySessionStore()
-    store.put(queued_session(status="running"))
+    if store is None:
+        store = MemorySessionStore()
+        store.put(queued_session(status="running"))
     return Heartbeat(lease=lease, queue=FakeQueue(), store=store, repo=REPO,
-                     session_id=SID, ttl=ttl, clock=clock)
+                     session_id=SID, ttl=ttl, clock=clock, reader=reader)
 
 
 class BlipLease:
@@ -1301,3 +1314,193 @@ def test_main_frees_slot_when_deps_cannot_be_built(monkeypatch):
     monkeypatch.setattr(rs, "install_signal_handlers", lambda *a, **k: None, raising=False)
     assert rs.main([SID]) == EXIT_STORE_UNAVAILABLE
     assert queue.done == [SID]
+
+
+# ---------------------------------------------------------------- review round 2
+
+
+class LimitThenLost(FakeCli):
+    """Prints a rate-limit line, then the lease is lost; on kill it behaves like the
+    runtime pump: detect_limit -> pause_session (checkpoint) and an ask callback."""
+
+    def __init__(self, clock, lease) -> None:
+        super().__init__(clock, duration=500)
+        self.lease = lease
+        self.lost_set = False
+
+    def tick(self) -> None:
+        if not self.lost_set and self.clock() >= self.started + 5:
+            self.lost_set = True
+            self.session.logs.append("429 Too Many Requests: try again later")
+            self.lease.renew_result = False
+            self.version_at_loss = self.store.get(SID).version
+
+    def _end(self, code: int) -> None:
+        from am_dev_agent.adapters.coding.limits import detect_limit
+        from am_dev_agent.adapters.coding.runtime import pause_session
+
+        s = self.session
+        limit = detect_limit(s.logs) if code != 0 and s.status == "running" else None
+        super()._end(code)
+        if limit:
+            s.status = "running"
+            pause_session(s, reason="limit_hit", detail=limit)
+        if self.on_ask is not None:
+            self.on_ask(SID, {"question": "go on?", "options": ["yes", "no"]})
+
+
+def test_pump_after_lost_lease_writes_no_checkpoint_or_ask(tmp_path, clock):
+    lease, cps, store = RecordingLease(), MemCheckpoints(), MemorySessionStore()
+    asks: list = []
+    cli = LimitThenLost(clock, lease)
+
+    def registry_ask(sid, ask):  # what registry._on_cli_ask does: a store write
+        asks.append(ask)
+        store.patch(sid, {"status": "waiting_for_user"})
+
+    cli.on_ask = registry_ask
+    cli.store = store
+    deps = make_deps(tmp_path, clock, store=store, lease=lease, checkpoints=cps, runtime=cli)
+    assert run_session(SID, deps=deps) == EXIT_LOST_LEASE
+    assert cli.killed
+    assert cps.data == {}
+    assert asks == []
+    stored = store.get(SID)
+    assert stored.status == "running" and stored.version == cli.version_at_loss
+    assert deps.queue.done == []
+
+
+class BlockingStore(MemorySessionStore):
+    def __init__(self) -> None:
+        super().__init__()
+        import threading
+
+        self.blocked = threading.Event()
+        self.release = threading.Event()
+        self.block = False
+
+    def get(self, session_id):
+        if self.block:
+            self.blocked.set()
+            self.release.wait(10)
+        return super().get(session_id)
+
+
+def test_stuck_status_read_never_delays_renew(clock):
+    from am_dev_agent.worker.heartbeat import start_daemon
+
+    store = BlockingStore()
+    store.put(queued_session(status="running"))
+    renews: list[float] = []
+
+    class Lease:
+        def renew(self, repo, sid):
+            renews.append(clock())
+            return True
+
+    hb = _hb(Lease(), clock, reader=start_daemon, store=store)
+    store.block = True
+    clock.schedule(hb)
+    clock.sleep(20)  # first beat starts the (stuck) read
+    assert store.blocked.wait(5)
+    start = time.monotonic()
+    clock.sleep(200)  # ten more beats while the read hangs
+    assert time.monotonic() - start < 2
+    assert len(renews) >= 10 and not hb.lost.is_set()
+    store.patch(SID, {"status": "cancelled"})
+    store.block = False
+    store.release.set()
+    deadline = time.monotonic() + 5
+    while not hb.cancelled.is_set() and time.monotonic() < deadline:
+        clock.sleep(20)
+        time.sleep(0.01)
+    assert hb.cancelled.is_set()
+
+
+def test_pg_pool_has_timeouts_and_keepalives(monkeypatch):
+    import sys
+    import types
+
+    seen: dict = {}
+
+    class Pool:
+        def __init__(self, url, **kw):
+            seen.update(kw)
+
+        def open(self, **kw):
+            pass
+
+    monkeypatch.setitem(sys.modules, "psycopg_pool", types.SimpleNamespace(ConnectionPool=Pool))
+    monkeypatch.setenv("DEV_AGENT_PG_URL", "postgresql://x@127.0.0.1/devagent_test")
+    monkeypatch.setenv("DEV_AGENT_PG_STATEMENT_TIMEOUT_MS", "7000")
+    from am_dev_agent.shared.pg import pg_pool
+
+    pg_pool()
+    kw = seen["kwargs"]
+    assert kw["connect_timeout"] == 10
+    assert "statement_timeout=7000" in kw["options"] and "search_path=dev_agent" in kw["options"]
+    assert kw["keepalives"] == 1 and kw["keepalives_idle"] > 0
+
+
+class CrashAfterLoss(FakeCli):
+    def __init__(self, clock, lease) -> None:
+        super().__init__(clock, duration=500)
+        self.lease = lease
+
+    def tick(self) -> None:
+        if self.clock() >= self.started + 5 and not getattr(self, "raised", False):
+            self.raised = True
+            self.lease.renew_result = False
+            raise RuntimeError("boom")
+
+
+def test_crash_without_confirmed_lease_writes_nothing(tmp_path, clock):
+    lease = RecordingLease()
+    deps = make_deps(tmp_path, clock, lease=lease, runtime=CrashAfterLoss(clock, lease))
+    assert run_session(SID, deps=deps) == EXIT_LOST_LEASE
+    stored = deps.store.get(SID)
+    assert stored.status == "running" and stored.error is None
+    assert deps.queue.done == [] and lease.ops("release") == 0
+
+
+class TimeoutGit(FakeGit):
+    def run(self, args, **kw):
+        import subprocess
+
+        if args[:1] == ["symbolic-ref"]:
+            raise subprocess.TimeoutExpired(args, 30)
+        return super().run(args, **kw)
+
+
+def test_autosave_skips_when_git_check_times_out(tmp_path, clock):
+    tree = FakeTree(dirty=True)
+    deps = make_deps(tmp_path, clock, git=TimeoutGit(), wip_commit=tree.commit,
+                     runtime=FakeCli(clock, duration=250))
+    assert run_session(SID, deps=deps) == EXIT_DONE
+    assert not any("autosave" in m for m in tree.messages)
+
+
+def test_cli_env_scrub_suffix_rules_and_vendor_keep_list():
+    from am_dev_agent.worker.cli_env import scrub_cli_env
+
+    env = {
+        "PATH": "/bin", "HOME": "/root",
+        "SOME_SECRET": "x", "NPM_TOKEN": "x", "DB_PASSWORD": "x", "SMTP_PASS": "x",
+        "MYSQL_PWD": "x", "SENTRY_DSN": "x", "AWS_ACCESS_KEY_ID": "x", "VAULTX": "x",
+        "ANTHROPIC_API_KEY": "k", "CLAUDE_CODE_OAUTH_TOKEN": "k", "OPENAI_API_KEY": "k",
+        "GEMINI_API_KEY": "k", "GOOGLE_API_KEY": "k", "ANTHROPIC_AUTH_TOKEN": "k",
+    }
+    out = scrub_cli_env(env)
+    assert set(out) == {
+        "PATH", "HOME", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY",
+        "GEMINI_API_KEY", "GOOGLE_API_KEY", "ANTHROPIC_AUTH_TOKEN",
+    }
+
+
+def test_worker_job_does_not_mount_a_service_account_token():
+    from types import SimpleNamespace
+
+    from am_dev_agent.adapters.dispatch.job_manifest import session_job_manifest
+
+    job = session_job_manifest(SimpleNamespace(id=SID, resume_count=0))
+    assert job["spec"]["template"]["spec"]["automountServiceAccountToken"] is False
