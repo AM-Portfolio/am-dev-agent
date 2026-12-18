@@ -208,13 +208,59 @@ def approve_session(
 
 
 @router.get("/api/v1/dev-agent/sessions/{session_id}/action", response_class=HTMLResponse)
-def cliq_session_action(
+def cliq_session_action_confirm(
     session_id: str,
     request: Request,
     decision: str = Query(..., pattern="^(approve|reject)$"),
     token: str = Query(...),
 ) -> HTMLResponse:
-    """Signed one-click Approve/Reject endpoint invoked from Zoho Cliq card buttons."""
+    """Render double-confirmation page before executing Approve or Reject from Zoho Cliq."""
+    from html import escape
+
+    from am_dev_agent.adapters.notifications import verify_action_token
+
+    if not verify_action_token(session_id, decision, token):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="invalid action token")
+
+    cur = _deps(request).coding.get_session(session_id)
+    if cur is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="session not found")
+
+    is_approve = decision == "approve"
+    verb = "Approve & Run" if is_approve else "Reject & Cancel"
+    btn_color = "#16a34a" if is_approve else "#dc2626"
+    repo = escape(cur.repo or "-")
+    branch = escape(cur.branch or "-")
+    task = escape((cur.task or "").strip()[:240])
+    cur_status = escape(cur.status)
+    return HTMLResponse(
+        f"""<!doctype html>
+<html><head><meta charset="utf-8"><title>{verb} · AM Dev Agent</title>
+<style>
+body{{font-family:system-ui,-apple-system,sans-serif;background:#f8fafc;color:#0f172a;display:flex;justify-content:center;padding:48px 16px}}
+.card{{background:#fff;border:1px solid #e2e8f0;border-radius:12px;max-width:520px;width:100%;padding:24px;box-shadow:0 4px 16px rgba(15,23,42,.06)}}
+.meta{{font-size:14px;color:#475569;margin:8px 0 16px;line-height:1.5}}
+.btn{{border:0;border-radius:8px;padding:10px 18px;font-size:15px;font-weight:600;cursor:pointer;color:#fff;background:{btn_color}}}
+.cancel{{margin-left:10px;color:#475569;text-decoration:none;font-size:14px}}
+</style></head>
+<body><div class="card">
+<h2 style="margin:0 0 8px">Confirm: {verb}</h2>
+<div class="meta"><b>Task:</b> {task}<br><b>Repository:</b> {repo} ({branch})<br><b>Current status:</b> {cur_status}</div>
+<form method="post" action="/api/v1/dev-agent/sessions/{escape(session_id)}/action?decision={escape(decision)}&token={escape(token)}">
+<button type="submit" class="btn">Confirm {verb}</button>
+<a class="cancel" href="javascript:window.close()">Close</a>
+</form></div></body></html>"""
+    )
+
+
+@router.post("/api/v1/dev-agent/sessions/{session_id}/action", response_class=HTMLResponse)
+def cliq_session_action_execute(
+    session_id: str,
+    request: Request,
+    decision: str = Query(..., pattern="^(approve|reject)$"),
+    token: str = Query(...),
+) -> HTMLResponse:
+    """Execute Approve or Reject after double confirmation from the Cliq action page."""
     from html import escape
 
     from am_dev_agent.adapters.notifications import verify_action_token
@@ -231,10 +277,10 @@ def cliq_session_action(
             session.work_id or session.id, stage="approval", status="rejected", detail="via=cliq"
         )
         return HTMLResponse(
-            f"<html><body><h3>Rejected</h3><p>Session <code>{escape(session_id)}</code> cancelled.</p></body></html>"
+            f"<html><body style='font-family:system-ui;padding:32px'><h3>Rejected</h3>"
+            f"<p>Task cancelled for <b>{escape(session.repo or '-')}</b> ({escape(session.branch or '-')}).</p></body></html>"
         )
 
-    # Approve: if paused, resume_session; if plan completed awaiting work approval, launch implement.
     cur = coding.get_session(session_id)
     if cur is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="session not found")
@@ -256,7 +302,8 @@ def cliq_session_action(
         session.work_id or session.id, stage="approval", status="approved", detail="via=cliq"
     )
     return HTMLResponse(
-        f"<html><body><h3>Approved</h3><p>Session <code>{escape(session.id)}</code> status: <b>{escape(session.status)}</b>.</p></body></html>"
+        f"<html><body style='font-family:system-ui;padding:32px'><h3>Approved</h3>"
+        f"<p><b>{escape(session.repo or '-')}</b> ({escape(session.branch or '-')}) is now <b>{escape(session.status)}</b>.</p></body></html>"
     )
 
 
