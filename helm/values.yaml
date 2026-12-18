@@ -46,7 +46,7 @@ vault:
         OPENAI_API_KEY: "OPENAI_API_KEY"
     postgres:
       mappings:
-        DEV_AGENT_PG_URL: "url"
+        DEV_AGENT_PG_URL: "DATABASE_URL"
     redis:
       mappings:
         DEV_AGENT_REDIS_HOST: "host"
