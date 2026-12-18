@@ -70,9 +70,25 @@ try:
 
     @workflow.defn(name="CodingSessionWorkflow")
     class CodingSessionWorkflow:
+        def __init__(self) -> None:
+            self._base_advanced_from: list[str] = []
+
+        @workflow.signal(name="base_advanced")
+        def base_advanced(self, from_session: str) -> None:
+            self._base_advanced_from.append(from_session)
+
         @workflow.run
         async def run(self, payload: dict[str, Any]) -> dict[str, Any]:
-            # First step: AcceptWorkActivity → WorkIntake (same as API/webhook)
+            if isinstance(payload, dict) and payload.get("sessionId"):
+                return {
+                    "sessionId": payload["sessionId"],
+                    "status": "tracked",
+                    "source": payload.get("source") or "api",
+                    "backend": payload.get("backend"),
+                    "repo": payload.get("repo"),
+                    "baseAdvancedFrom": list(self._base_advanced_from),
+                }
+            # Direct Temporal ingress: AcceptWorkActivity -> WorkIntake (same as API/webhook)
             result = await workflow.execute_activity(
                 "AcceptWorkActivity",
                 payload,

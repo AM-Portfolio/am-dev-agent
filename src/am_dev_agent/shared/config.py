@@ -93,6 +93,30 @@ def temporal_enabled() -> bool:
     return raw in {"1", "true", "yes", "on"}
 
 
+def temporal_target() -> str:
+    return (
+        env("DEV_AGENT_TEMPORAL_TARGET")
+        or env("TEMPORAL_HOST")
+        or "localhost:7233"
+    )
+
+
+def temporal_namespace() -> str:
+    return (
+        env("DEV_AGENT_TEMPORAL_NAMESPACE")
+        or env("TEMPORAL_NAMESPACE")
+        or "default"
+    )
+
+
+def temporal_task_queue() -> str:
+    return (
+        env("DEV_AGENT_TEMPORAL_TASK_QUEUE")
+        or env("TEMPORAL_TASK_QUEUE")
+        or "am-dev-agent"
+    )
+
+
 def default_base_branch() -> str:
     return env("DEV_AGENT_BASE_BRANCH", "develop") or "develop"
 

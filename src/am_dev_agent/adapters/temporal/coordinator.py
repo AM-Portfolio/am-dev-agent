@@ -2,12 +2,22 @@
 
 from __future__ import annotations
 
+import asyncio
+import threading
 import time
+from concurrent.futures import Future
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import Any, Coroutine, Protocol, TypeVar
 
-from am_dev_agent.shared.config import temporal_enabled
+from am_dev_agent.shared.config import (
+    temporal_enabled,
+    temporal_namespace,
+    temporal_target,
+    temporal_task_queue,
+)
 from am_dev_agent.shared.logging_setup import get_logger
+
+_T = TypeVar("_T")
 
 log = get_logger("temporal")
 
@@ -83,25 +93,150 @@ class InProcessCoordinator:
 
 @dataclass
 class TemporalSdkCoordinator:
-    """Placeholder wired when Temporal is enabled; falls back if SDK missing."""
+    """Real Temporal SDK client coordinator (falls back to in-process if unreachable)."""
 
+    target: str = field(default_factory=temporal_target)
+    namespace: str = field(default_factory=temporal_namespace)
+    task_queue: str = field(default_factory=temporal_task_queue)
     inner: InProcessCoordinator = field(default_factory=InProcessCoordinator)
-    note: str = "temporalio not installed — using in-process coordinator"
+    note: str = ""
+    _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+    _loop: asyncio.AbstractEventLoop | None = field(default=None, init=False, repr=False)
+    _thread: threading.Thread | None = field(default=None, init=False, repr=False)
+    _client: Any = field(default=None, init=False, repr=False)
+
+    def _ensure_loop(self) -> asyncio.AbstractEventLoop:
+        with self._lock:
+            if self._loop is None:
+                loop = asyncio.new_event_loop()
+                t = threading.Thread(
+                    target=loop.run_forever,
+                    name="am-dev-agent-temporal-client",
+                    daemon=True,
+                )
+                t.start()
+                self._loop = loop
+                self._thread = t
+            return self._loop
+
+    def _run_sync(self, coro: Coroutine[Any, Any, _T], *, timeout: float = 8.0) -> _T:
+        loop = self._ensure_loop()
+        fut: Future[_T] = asyncio.run_coroutine_threadsafe(coro, loop)
+        return fut.result(timeout=timeout)
+
+    async def _get_client(self) -> Any:
+        if self._client is None:
+            from temporalio.client import Client
+
+            self._client = await Client.connect(self.target, namespace=self.namespace)
+        return self._client
 
     def start_coding_session(self, session_id: str, payload: dict[str, Any]) -> str:
-        return self.inner.start_coding_session(session_id, payload)
+        if self.note and "missing" in self.note:
+            return self.inner.start_coding_session(session_id, payload)
+        wf_id = f"coding-{session_id}"
+        wf_payload = {"sessionId": session_id, **(payload or {})}
+        try:
+            async def _start() -> str:
+                client = await self._get_client()
+                handle = await client.start_workflow(
+                    "CodingSessionWorkflow",
+                    wf_payload,
+                    id=wf_id,
+                    task_queue=self.task_queue,
+                )
+                return handle.result_run_id or handle.id
+
+            run_id = self._run_sync(_start())
+            log.info(
+                "temporal started CodingSessionWorkflow id=%s run_id=%s ns=%s tq=%s",
+                wf_id,
+                run_id,
+                self.namespace,
+                self.task_queue,
+            )
+            self.inner.start_coding_session(session_id, payload)
+            return run_id
+        except Exception as exc:
+            log.warning(
+                "temporal start_coding_session fallback to in-process (%s: %s)",
+                type(exc).__name__,
+                exc,
+            )
+            self._client = None
+            return self.inner.start_coding_session(session_id, payload)
 
     def signal_base_advanced(self, session_id: str, *, from_session: str) -> None:
         self.inner.signal_base_advanced(session_id, from_session=from_session)
+        if self.note and "missing" in self.note:
+            return
+        wf_id = f"coding-{session_id}"
+        try:
+            async def _sig() -> None:
+                client = await self._get_client()
+                handle = client.get_workflow_handle(wf_id)
+                await handle.signal("base_advanced", from_session)
+
+            self._run_sync(_sig())
+        except Exception as exc:
+            log.warning("temporal signal base_advanced failed id=%s: %s", wf_id, exc)
 
     def start_merge_prep(self, session_id: str) -> str:
-        return self.inner.start_merge_prep(session_id)
+        if self.note and "missing" in self.note:
+            return self.inner.start_merge_prep(session_id)
+        wf_id = f"merge-{session_id}"
+        try:
+            async def _start() -> str:
+                client = await self._get_client()
+                handle = await client.start_workflow(
+                    "MergePrepWorkflow",
+                    session_id,
+                    id=wf_id,
+                    task_queue=self.task_queue,
+                )
+                return handle.result_run_id or handle.id
+
+            run_id = self._run_sync(_start())
+            log.info("temporal started MergePrepWorkflow id=%s run_id=%s", wf_id, run_id)
+            self.inner.start_merge_prep(session_id)
+            return run_id
+        except Exception as exc:
+            log.warning("temporal start_merge_prep fallback: %s", exc)
+            self._client = None
+            return self.inner.start_merge_prep(session_id)
 
     def list_runs(self) -> list[dict[str, Any]]:
         rows = self.inner.list_runs()
+        if not (self.note and "missing" in self.note):
+            try:
+                async def _list() -> list[dict[str, Any]]:
+                    client = await self._get_client()
+                    out: list[dict[str, Any]] = []
+                    async for wf in client.list_workflows():
+                        out.append(
+                            {
+                                "workflow": wf.workflow_type,
+                                "workflowId": wf.id,
+                                "runId": wf.run_id,
+                                "status": str(wf.status.name if wf.status else ""),
+                                "namespace": self.namespace,
+                                "taskQueue": wf.task_queue,
+                                "mode": "temporal",
+                            }
+                        )
+                        if len(out) >= 50:
+                            break
+                    return out
+
+                remote = self._run_sync(_list())
+                if remote:
+                    return remote
+            except Exception as exc:
+                log.warning("temporal list_runs fallback: %s", exc)
         for r in rows:
             r["temporalEnabled"] = True
-            r["note"] = self.note
+            if self.note:
+                r["note"] = self.note
         return rows
 
 
@@ -116,9 +251,8 @@ def build_coordinator() -> TemporalCoordinator:
         return TemporalSdkCoordinator(
             note="TEMPORAL_ENABLED but temporalio missing — in-process stub only"
         )
-    # API process is not the worker. Start: python -m am_dev_agent.worker
-    log.info("temporal coordinator=sdk bridge (run worker for real drain)")
-    return TemporalSdkCoordinator(
-        note="SDK present — run `python -m am_dev_agent.worker` for real drain; "
-        "API coordinator remains a bridge/stub until worker is up"
-    )
+    target = temporal_target()
+    ns = temporal_namespace()
+    tq = temporal_task_queue()
+    log.info("temporal coordinator=sdk target=%s namespace=%s task_queue=%s", target, ns, tq)
+    return TemporalSdkCoordinator(target=target, namespace=ns, task_queue=tq)
