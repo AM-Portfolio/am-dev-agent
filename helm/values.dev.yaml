@@ -6,6 +6,7 @@ vault:
   enabled: true
   role: "am-backend-role-dev"
   authPath: "auth/jwt-nonprod"
+  audience: "vault"
   secretPaths:
     temporal:
       path: "apps/data/dev/services/am-dev-agent"
