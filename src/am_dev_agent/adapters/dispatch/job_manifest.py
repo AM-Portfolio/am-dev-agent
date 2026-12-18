@@ -33,6 +33,7 @@ TTL_AFTER_FINISHED_SEC = 3600
 SECRET_KEYS: tuple[tuple[str, bool], ...] = (
     ("DEV_AGENT_PG_URL", False),
     ("DEV_AGENT_REDIS_URL", True),
+    ("DEV_AGENT_REDIS_USERNAME", True),
     ("DEV_AGENT_REDIS_PASSWORD", True),
     ("GIT_TOKEN", False),
 )
@@ -46,6 +47,7 @@ WORKER_ENV_ALLOWLIST: frozenset[str] = frozenset({
     # lease owner of the run; session Jobs always set it from the session (never copied)
     "DEV_AGENT_WORKER_ID",
     "DEV_AGENT_REDIS_HOST", "DEV_AGENT_REDIS_PORT", "DEV_AGENT_REDIS_DB",
+    "DEV_AGENT_REDIS_KEY_PREFIX",
     "DEV_AGENT_PG_CONNECT_TIMEOUT_SEC", "DEV_AGENT_PG_STATEMENT_TIMEOUT_MS",
     # caps
     "DEV_AGENT_GLOBAL_PARALLEL_MAX", "DEV_AGENT_REPO_PARALLEL_MAX", "DEV_AGENT_QUEUE_MAX",
