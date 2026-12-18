@@ -1641,3 +1641,34 @@ def test_late_job_of_an_earlier_run_does_not_claim(tmp_path, clock):
     assert deps.store.get(SID).status == "queued"
     assert deps.runtime.spawned == []
     assert deps.queue.done == []  # the slot belongs to the new run
+
+
+class OwnerMovesOn(FakeCli):
+    """At t+10 the session is handed to another run (its worker_id changes)."""
+
+    def __init__(self, clock, store, *, duration) -> None:
+        super().__init__(clock, duration=duration)
+        self.store = store
+        self.moved = False
+
+    def tick(self) -> None:
+        if not self.moved and self.clock() >= self.started + 10:
+            self.moved = True
+            self.store.patch(SID, {"worker_id": "dev-agent-code-w1-r1"}, append_logs=["new run"])
+
+
+@pytest.mark.parametrize("duration, dirty", [(50, False), (500, True)])  # finish / autosave
+def test_session_owned_by_another_run_takes_the_lost_lease_path(tmp_path, clock, duration, dirty):
+    store = MemorySessionStore()
+    cli = OwnerMovesOn(clock, store, duration=duration)
+    lease = OwnerLease()
+    deps = make_deps(tmp_path, clock, store=store, runtime=cli, worker_id="dev-agent-code-w1",
+                     lease=lease,
+                     session=queued_session(worker_id="dev-agent-code-w1"),
+                     wip_commit=FakeTree(dirty=dirty).commit)
+    assert run_session(SID, deps=deps) == EXIT_LOST_LEASE
+    stored = store.get(SID)
+    assert stored.worker_id == "dev-agent-code-w1-r1" and stored.status == "running"
+    assert stored.logs[-1] == "new run"  # the old run wrote nothing after the hand-over
+    assert deps.queue.done == []  # the slot is the new run's
+    assert not any(name == "release" for name, _ in lease.calls)

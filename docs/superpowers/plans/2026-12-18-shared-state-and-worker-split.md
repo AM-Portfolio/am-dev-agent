@@ -42,7 +42,7 @@
 - Service secrets live at `apps/data/<env>/services/am-dev-agent` (already holds the Temporal keys): `GIT_TOKEN` (GitHub), plus the coding-CLI credentials. Nothing is read from a developer's `~/.asrax` at runtime in a cluster.
 - Phase completion is decided by code, never by what the model says: each stage has a deterministic validator over evidence (git state, files, a check command's exit code, normalized result envelopes). A model's "done" is a claim, not evidence.
 - Session writes from the API and from a worker are field patches guarded by a version number, never whole-record overwrites.
-- Env keys: `DEV_AGENT_PG_URL`, `DEV_AGENT_REDIS_URL`, `DEV_AGENT_EVENT_LOG` (`fs|pg`), `DEV_AGENT_QUEUE` (`memory|redis`), `DEV_AGENT_LEASE` (`memory|redis`), `DEV_AGENT_EXECUTION` (`inprocess|remote`), `DEV_AGENT_LEASE_TTL_SEC` (default 60), `DEV_AGENT_AUTO_RESUME_MAX` (default 3), `DEV_AGENT_REPO_SOURCE`, `DEV_AGENT_MIRROR_ROOT` (default `/mirror`), `DEV_AGENT_MIRROR_MAX_AGE_SEC` (default 900), `DEV_AGENT_AUTOSAVE_SEC` (default 120).
+- Env keys: `DEV_AGENT_PG_URL`, `DEV_AGENT_REDIS_URL`, `DEV_AGENT_EVENT_LOG` (`fs|pg`), `DEV_AGENT_QUEUE` (`memory|redis`), `DEV_AGENT_LEASE` (`memory|redis`), `DEV_AGENT_EXECUTION` (`inprocess|remote`), `DEV_AGENT_LEASE_TTL_SEC` (default 60), `DEV_AGENT_MAX_AUTO_RESUMES` (default 2; Task 11), `DEV_AGENT_REPO_SOURCE`, `DEV_AGENT_MIRROR_ROOT` (default `/mirror`), `DEV_AGENT_MIRROR_MAX_AGE_SEC` (default 900), `DEV_AGENT_AUTOSAVE_SEC` (default 120).
 
 ## Review Focus
 
@@ -74,7 +74,7 @@
 - Modify: `pyproject.toml` (extras above), `src/am_dev_agent/shared/config.py` (env accessors)
 
 **Interfaces:**
-- Produces: `pg_pool() -> psycopg_pool.ConnectionPool`; `redis_client() -> redis.Redis`; `migrate(pool) -> int` (applies unapplied `migrations/*.sql`, returns count); config functions `pg_url() -> str`, `redis_url() -> str` (built from `DEV_AGENT_REDIS_HOST/PORT/PASSWORD` + `DEV_AGENT_REDIS_DB` when `DEV_AGENT_REDIS_URL` is unset), `event_log_mode() -> str`, `queue_mode() -> str`, `lease_mode() -> str`, `execution_mode() -> str`, `lease_ttl_sec() -> int`, `auto_resume_max() -> int`.
+- Produces: `pg_pool() -> psycopg_pool.ConnectionPool`; `redis_client() -> redis.Redis`; `migrate(pool) -> int` (applies unapplied `migrations/*.sql`, returns count); config functions `pg_url() -> str`, `redis_url() -> str` (built from `DEV_AGENT_REDIS_HOST/PORT/PASSWORD` + `DEV_AGENT_REDIS_DB` when `DEV_AGENT_REDIS_URL` is unset), `event_log_mode() -> str`, `queue_mode() -> str`, `lease_mode() -> str`, `execution_mode() -> str`, `lease_ttl_sec() -> int` (`max_auto_resumes() -> int` came with Task 11).
 - Produces test fixtures `pg_pool_fixture` and `redis_fixture`, which **skip** the test when `DEV_AGENT_TEST_PG_URL` / `DEV_AGENT_TEST_REDIS_URL` are unset, and truncate their tables or flush their DB between tests.
 
 `001_init.sql` first runs `create schema if not exists dev_agent;` and every table below lives in it; `pg_pool()` sets `search_path=dev_agent` on each connection. Tables: `sessions(id text pk, status text, repo text, created_at double precision, updated_at double precision, data jsonb)` with indexes on `status` and `created_at desc`; `events(session_id text, idx integer, ts double precision, payload jsonb, primary key(session_id, idx))`; `checkpoints(session_id text pk, data jsonb)`; `idempotency(key text pk, session_id text, created_at double precision)`; `schema_migrations(name text pk)`.

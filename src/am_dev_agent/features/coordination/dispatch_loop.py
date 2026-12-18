@@ -142,6 +142,10 @@ def _launch(
         dispatcher.launch(session)
     except Exception as exc:
         _release(leases, item, owner)
+        if getattr(exc, "retryable", False):  # e.g. a finished Job removed: not a failure
+            log.info("dispatch relaunch next pass session_id=%s: %s", sid, exc)
+            _requeue(item, queue, store, note=f"dispatch: {getattr(exc, 'reason', exc)}; requeued")
+            return _Outcome.RETRY
         tries = attempts.get(sid, 0) + 1
         if tries >= dispatch_max_attempts():
             log.error("dispatch launch failed session_id=%s attempt=%s; pausing: %s", sid, tries, exc)

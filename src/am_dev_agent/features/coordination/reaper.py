@@ -7,7 +7,8 @@ One pass (reap_once) runs on the dispatch thread every DEV_AGENT_REAP_INTERVAL_S
   older than DEV_AGENT_REAP_GRACE_SEC (a worker that is just starting is left alone) is
   paused `worker_lost`. Then, below DEV_AGENT_MAX_AUTO_RESUMES, registry.resume_session
   re-queues it (resume_count + 1); at the cap it stays paused with a `resume_exhausted`
-  event.
+  event. resume_count counts every resume, manual ones (operator / API) included, so a
+  session resumed by hand twice gets no automatic resume with the default cap of 2.
 - A `queued` session older than DEV_AGENT_REAP_QUEUED_AGE_SEC that is in neither the
   waiting nor the running set of the queue (API crash between dequeue and launch, a Job
   that never started, a worker that handed it back but could not re-admit it) is

@@ -6,7 +6,7 @@ _VARS = [
     "DEV_AGENT_REDIS_URL", "DEV_AGENT_REDIS_HOST", "DEV_AGENT_REDIS_PORT",
     "DEV_AGENT_REDIS_PASSWORD", "DEV_AGENT_REDIS_DB", "DEV_AGENT_EVENT_LOG",
     "DEV_AGENT_QUEUE", "DEV_AGENT_LEASE", "DEV_AGENT_EXECUTION",
-    "DEV_AGENT_LEASE_TTL_SEC", "DEV_AGENT_AUTO_RESUME_MAX", "DEV_AGENT_PG_URL",
+    "DEV_AGENT_LEASE_TTL_SEC", "DEV_AGENT_MAX_AUTO_RESUMES", "DEV_AGENT_PG_URL",
 ]
 
 
@@ -22,7 +22,8 @@ def test_defaults():
     assert config.lease_mode() == "memory"
     assert config.execution_mode() == "inprocess"
     assert config.lease_ttl_sec() == 60
-    assert config.auto_resume_max() == 3
+    assert config.max_auto_resumes() == 2
+    assert not hasattr(config, "auto_resume_max")  # DEV_AGENT_AUTO_RESUME_MAX was removed
     assert config.pg_url() == ""
     assert config.redis_url() == ""
 

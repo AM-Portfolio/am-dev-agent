@@ -344,21 +344,10 @@ def lease_ttl_sec() -> int:
     return _int_min("DEV_AGENT_LEASE_TTL_SEC", 60, 5)
 
 
-def auto_resume_max() -> int:
-    return _int_min("DEV_AGENT_AUTO_RESUME_MAX", 3, 0)
-
-
 def max_auto_resumes() -> int:
-    """Automatic resumes of a session after a lost worker; then it stays paused.
-
-    DEV_AGENT_MAX_AUTO_RESUMES (default 2); the older DEV_AGENT_AUTO_RESUME_MAX is read
-    when only it is set.
-    """
-    if env("DEV_AGENT_MAX_AUTO_RESUMES"):
-        return _int_min("DEV_AGENT_MAX_AUTO_RESUMES", 2, 0)
-    if env("DEV_AGENT_AUTO_RESUME_MAX"):
-        return _int_min("DEV_AGENT_AUTO_RESUME_MAX", 2, 0)
-    return 2
+    """DEV_AGENT_MAX_AUTO_RESUMES: automatic resumes after a lost worker (default 2);
+    compared with resume_count, which also counts manual resumes."""
+    return _int_min("DEV_AGENT_MAX_AUTO_RESUMES", 2, 0)
 
 
 def reap_interval_sec() -> float:

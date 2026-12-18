@@ -171,6 +171,8 @@ class _SessionRun:
         self._saved_on_ask: Any = None
         self._fenced = False
         self.owner: str | None = deps.worker_id
+        self._guard: dict[str, str] | None = None  # expect_fields on mid-run patches
+        self._foreign = False  # the session was handed to another run
         self.saver = WorkspaceSaver(
             git=deps.git, tracker=deps.tracker, wip_commit=deps.wip_commit,
             push_timeout=push_timeout(deps.lease_ttl_sec),
@@ -209,6 +211,9 @@ class _SessionRun:
             self.exit_code = self._not_claimable()
             return False
         self.owner = self.d.worker_id or self.work.worker_id
+        if self.owner and self.work.worker_id == self.owner:
+            # every later patch checks the session still names this run
+            self._guard = {"worker_id": self.owner}
         log.info(
             "worker claimed session_id=%s repo=%s owner=%s",
             self.sid, self.work.repo or "-", self.owner or "-",
@@ -225,6 +230,26 @@ class _SessionRun:
             "session belongs to another run session_id=%s owner=%s mine=%s; not claiming",
             self.sid, current, mine,
         )
+        return True
+
+    def _handed_over(self) -> bool:
+        """After a ConflictError: True when the session now names another run. Then the
+        worker takes the lost-lease path (writes nothing more)."""
+        if self._guard is None:
+            return False
+        try:
+            current = self.d.store.get(self.sid)
+        except Exception:  # noqa: BLE001
+            return False
+        if current is None or current.worker_id == self.owner:
+            return False
+        log.error(
+            "session handed to another run session_id=%s owner=%s mine=%s; stopping",
+            self.sid, current.worker_id, self.owner,
+        )
+        self._foreign = True
+        if self.hb is not None:
+            self.hb.lost.set()  # the supervise loop and every final step act on it
         return True
 
     def _owner_kw(self) -> dict[str, str]:
@@ -261,7 +286,8 @@ class _SessionRun:
             self._stop_heartbeat()
             self._release_lease()
             return code
-        self._persist()
+        if not self._persist() and self._foreign:
+            return self._lost()
         self.handle = d.runtime.spawn(work, prompt=self._resume_prompt())
         if self.handle is None:  # binary missing / not spawnable: runtime logged why
             if work.status == "running":
@@ -365,6 +391,8 @@ class _SessionRun:
         self._unfence()
         self._pause(reason, detail=f"worker exit {code}")
         persisted = self._persist()
+        if self._foreign:  # handed to another run: its slot and lease, not ours
+            return self._lost()
         self._free_slot()
         self._release_lease()
         log.warning("worker stopped session_id=%s reason=%s exit=%s", self.sid, reason, code)
@@ -384,6 +412,8 @@ class _SessionRun:
         self._unfence()
         self._pause("worker_terminated", detail=f"signal {d.stop_signal.signum}")
         persisted = self._persist()
+        if self._foreign:  # handed to another run: its slot and lease, not ours
+            return self._lost()
         self._free_slot()
         self._release_lease()
         log.warning("worker terminated session_id=%s exit=%s", self.sid, code)
@@ -413,6 +443,8 @@ class _SessionRun:
             return self._lost()
         self._unfence()
         persisted = self._persist()
+        if self._foreign:  # handed to another run: its slot and lease, not ours
+            return self._lost()
         self._free_slot()
         self._release_lease()
         log.info("worker done session_id=%s status=%s persisted=%s", self.sid, work.status, persisted)
@@ -427,6 +459,8 @@ class _SessionRun:
         self.work.status = "failed"
         self.work.error = f"worker_error: {type(exc).__name__}"
         self._persist()
+        if self._foreign:
+            return self._lost()
         self._free_slot()
         self._release_lease()
         return EXIT_ERROR
@@ -577,9 +611,12 @@ class _SessionRun:
         if not fields and not lines:
             return True
         try:
-            self.d.store.patch(self.sid, fields, expect_status=_LIVE, append_logs=lines)
+            self.d.store.patch(
+                self.sid, fields, expect_status=_LIVE, append_logs=lines,
+                expect_fields=self._guard,
+            )
         except ConflictError:
-            if not self._persist_without_status(fields, lines):
+            if self._handed_over() or not self._persist_without_status(fields, lines):
                 return False
         except Exception:  # noqa: BLE001
             log.exception("store write failed session_id=%s", self.sid)
@@ -596,7 +633,8 @@ class _SessionRun:
                 if current is None:
                     return False
                 self.d.store.patch(
-                    self.sid, keep, expect_status=frozenset({current.status}), append_logs=lines
+                    self.sid, keep, expect_status=frozenset({current.status}), append_logs=lines,
+                    expect_fields=self._guard,
                 )
                 log.info(
                     "session status is %s; worker outcome kept out session_id=%s",
@@ -604,6 +642,8 @@ class _SessionRun:
                 )
                 return True
             except ConflictError:
+                if self._handed_over():
+                    return False
                 continue
             except Exception:  # noqa: BLE001
                 log.exception("store write failed session_id=%s", self.sid)

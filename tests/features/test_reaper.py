@@ -343,7 +343,7 @@ class _StaleListStore:
 def test_stale_reaper_view_cannot_pause_the_resumed_run(tmp_path) -> None:
     store, queue, lease, reg = _world(tmp_path)
     _put(store, _session("s1"))
-    stale = store.list(limit=500)
+    stale = copy.deepcopy(store.list(limit=500))  # memory list() returns live objects
     assert reaper.reap_once(store, lease, reg, max_resumes=2) == ["s1"]
     assert store.claim("s1", from_status="queued", to_status="running")  # new worker
     assert reaper.reap_once(_StaleListStore(store, stale), lease, reg, max_resumes=2) == []
@@ -380,6 +380,9 @@ def test_reaper_config_defaults(monkeypatch) -> None:
     assert config.max_auto_resumes() == 2
     monkeypatch.setenv("DEV_AGENT_MAX_AUTO_RESUMES", "5")
     assert config.max_auto_resumes() == 5
+    monkeypatch.delenv("DEV_AGENT_MAX_AUTO_RESUMES")
+    monkeypatch.setenv("DEV_AGENT_AUTO_RESUME_MAX", "7")  # the old name is not read
+    assert config.max_auto_resumes() == 2
 
 
 # ---------------------------------------------------------------- priority + owner wiring

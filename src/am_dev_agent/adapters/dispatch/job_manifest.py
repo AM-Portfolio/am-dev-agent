@@ -42,7 +42,7 @@ WORKER_ENV_ALLOWLIST: frozenset[str] = frozenset({
     # state backends and execution
     "DEV_AGENT_EXECUTION", "DEV_AGENT_SESSION_STORE", "DEV_AGENT_EVENT_LOG",
     "DEV_AGENT_QUEUE", "DEV_AGENT_LEASE", "DEV_AGENT_LEASE_TTL_SEC",
-    "DEV_AGENT_AUTO_RESUME_MAX", "DEV_AGENT_AUTOSAVE_SEC", "DEV_AGENT_WORKER_STOP_GRACE_SEC",
+    "DEV_AGENT_AUTOSAVE_SEC", "DEV_AGENT_WORKER_STOP_GRACE_SEC",
     # lease owner of the run; session Jobs always set it from the session (never copied)
     "DEV_AGENT_WORKER_ID",
     "DEV_AGENT_REDIS_HOST", "DEV_AGENT_REDIS_PORT", "DEV_AGENT_REDIS_DB",
