@@ -24,8 +24,8 @@
 | 8 Execution mode and dispatcher | ✅ done |
 | 9 Detached worker | ✅ done |
 | 10 Remote-safe cancel, changes, rebase | ✅ done |
-| 11 Reaper and auto-resume | 🔄 in progress |
-| 12 Work item and code-enforced validators | ⏳ waiting |
+| 11 Reaper and auto-resume | ✅ done |
+| 12 Work item and code-enforced validators | 🔄 in progress |
 | 13 Workflow wiring and merge gate | ⏳ waiting |
 | 14 Deploy, docs and cleanup | ⏳ waiting |
 
@@ -292,7 +292,7 @@
 
 ### Task 11: Reaper and automatic resume
 
-**Status: 🔄 IN PROGRESS**
+**Status: ✅ DONE and reviewed** — commits f494eeb, 8e6e06a, 9aeb173 (2 fix rounds).
 
 **Files:**
 - Create: `src/am_dev_agent/features/coordination/reaper.py`
@@ -310,7 +310,7 @@
 
 ### Task 12: Work item, stage definitions and code-enforced validators
 
-**Status: ⏳ waiting**
+**Status: 🔄 IN PROGRESS**
 
 **Files:**
 - Create: `src/am_dev_agent/adapters/workflow/{__init__,model,stages,validators,engine}.py`, `src/am_dev_agent/adapters/work_store/{__init__,port,memory,pg,factory}.py`, `migrations/002_work_items.sql`
