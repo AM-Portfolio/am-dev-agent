@@ -23,7 +23,7 @@ def _action_secret() -> str:
 
 
 def sign_action_token(session_id: str, decision: str) -> str:
-    """Create an HMAC-SHA256 token for double-confirmed Cliq Approve/Reject links."""
+    """Create an HMAC-SHA256 token for Cliq review / Approve / Reject links."""
     secret = _action_secret()
     if not secret:
         return ""
@@ -50,47 +50,31 @@ def build_cliq_card(
     review_url: str,
     public_url: str,
 ) -> dict[str, Any]:
-    """Build a Zoho Cliq card with human-readable title, Review link, and 2 visible buttons."""
+    """Build a short Zoho Cliq card with a single 'Review & Decide' button."""
+    del review_url  # shown inside the built-in review page along with Approve/Reject
     base = public_url.rstrip("/")
-    tok_app = sign_action_token(session_id, "approve")
-    tok_rej = sign_action_token(session_id, "reject")
-    approve_url = (
-        f"{base}/api/v1/dev-agent/sessions/{session_id}/action?decision=approve&token={tok_app}"
-    )
-    reject_url = (
-        f"{base}/api/v1/dev-agent/sessions/{session_id}/action?decision=reject&token={tok_rej}"
-    )
+    tok_rev = sign_action_token(session_id, "review")
+    page_url = f"{base}/api/v1/dev-agent/sessions/{session_id}/review?token={tok_rev}"
 
-    clean_title = (title or f"Fix CI failure in {repo}").strip()[:120]
-    lines = [
-        f"*{clean_title}*",
-        f"*Repository:* `{repo}`  ·  *Branch:* `{branch}`  ·  *Priority:* `{priority_label}`",
-    ]
-    if summary:
-        lines.append(f"\n{summary[:500]}")
-    if review_url:
-        lines.append(f"\n[Review Plan & Changes →]({review_url})")
+    clean_title = (title or f"Fix CI failure in {repo}").strip()[:100]
+    short_sum = (summary or "").strip()[:140]
+    text = f"*{clean_title}*\n`{repo}` · `{branch}` · `{priority_label}`"
+    if short_sum:
+        text += f"\n{short_sum}"
 
-    # Keep exactly 2 buttons so Zoho Cliq displays both side-by-side without hiding in ⋮ overflow.
-    buttons: list[dict[str, Any]] = [
-        {
-            "label": "Approve",
-            "type": "+",
-            "action": {"type": "open.url", "data": {"web": approve_url}},
-        },
-        {
-            "label": "Reject",
-            "type": "-",
-            "action": {"type": "open.url", "data": {"web": reject_url}},
-        },
-    ]
     return {
-        "text": "\n".join(lines),
+        "text": text,
         "card": {
-            "title": f"AM Dev Agent · {priority_label} Approval Required ({repo})",
+            "title": f"AM Dev Agent · {priority_label} Review ({repo})",
             "theme": "modern-inline",
         },
-        "buttons": buttons,
+        "buttons": [
+            {
+                "label": "Review & Decide",
+                "type": "+",
+                "action": {"type": "open.url", "data": {"web": page_url}},
+            }
+        ],
     }
 
 
@@ -107,8 +91,8 @@ def notify_approval_needed(
     summary: str = "",
     review_url: str = "",
 ) -> list[str]:
-    """Send a Zoho Cliq card (with Review link + Approve/Reject) + optional GitHub comment."""
-    del work_id  # kept in signature for caller compatibility; human title is shown instead
+    """Send a short Zoho Cliq card opening the built-in Review & Decide page."""
+    del work_id
     sent: list[str] = []
     gh_org = os.environ.get("DEV_AGENT_GITHUB_ORG", "AM-Portfolio").strip() or "AM-Portfolio"
     full_repo = repo if "/" in repo else f"{gh_org}/{repo}"
@@ -165,8 +149,7 @@ def notify_approval_needed(
                     "body": (
                         f"[AM Dev Agent] {priority_label} awaiting review: **{display_title}**\n"
                         f"- Branch: `{branch}`\n"
-                        f"- Review: {effective_review_url}\n"
-                        f"- Approve via MCP: `dev_agent_approve_session(session_id=\"{session_id}\")`"
+                        f"- Review: {effective_review_url}"
                     )
                 },
                 timeout=5,

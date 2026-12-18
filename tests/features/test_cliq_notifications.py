@@ -1,4 +1,4 @@
-"""Tests for Zoho Cliq card notifications and double-confirmed Approve/Reject."""
+"""Tests for short Zoho Cliq card, built-in review page, and double-confirmed Approve/Reject."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ class _FakeAdapter(CodingBackendAdapter):
         raise NotImplementedError
 
 
-def test_cliq_card_and_double_confirm_approve_reject(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cliq_short_card_review_page_and_actions(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DEV_AGENT_EXECUTION", "inprocess")
     monkeypatch.setenv("DEV_AGENT_CODING_DRY_RUN", "1")
     monkeypatch.setenv("DEV_AGENT_WEBHOOK_SECRET", "test-secret-123")
@@ -41,6 +41,8 @@ def test_cliq_card_and_double_confirm_approve_reject(monkeypatch: pytest.MonkeyP
     )
     s1.status = "paused"
     s1.pause_reason = "awaiting_approval"
+    s1.branch = "develop"
+    s1.priority = 50
     reg.store.put(s1)
 
     card = build_cliq_card(
@@ -55,24 +57,25 @@ def test_cliq_card_and_double_confirm_approve_reject(monkeypatch: pytest.MonkeyP
     )
     assert card["card"]["theme"] == "modern-inline"
     assert "code-cliq-1" not in card["text"]
-    assert "Fix API Gateway Dockerfile build failure" in card["text"]
-    assert "[Review Plan & Changes" in card["text"]
-    assert [b["label"] for b in card["buttons"]] == ["Approve", "Reject"]
+    assert [b["label"] for b in card["buttons"]] == ["Review & Decide"]
+    assert "/api/v1/dev-agent/sessions/code-cliq-1/review?token=" in card["buttons"][0]["action"]["data"]["web"]
 
-    # Invalid token rejected with 401
-    r_bad = client.get("/api/v1/dev-agent/sessions/code-cliq-1/action?decision=approve&token=bad")
+    # Invalid token rejected on /review
+    r_bad = client.get("/api/v1/dev-agent/sessions/code-cliq-1/review?token=bad")
     assert r_bad.status_code == 401
 
-    # Step 1 (GET): double-confirmation page does NOT mutate status
-    tok_app = sign_action_token("code-cliq-1", "approve")
-    r_confirm = client.get(
-        f"/api/v1/dev-agent/sessions/code-cliq-1/action?decision=approve&token={tok_app}"
-    )
-    assert r_confirm.status_code == 200
-    assert "Confirm: Approve &amp; Run" in r_confirm.text or "Confirm: Approve & Run" in r_confirm.text
+    # Built-in review page renders summary, GitHub link, and double-confirmed Approve/Reject forms
+    tok_rev = sign_action_token("code-cliq-1", "review")
+    r_rev = client.get(f"/api/v1/dev-agent/sessions/code-cliq-1/review?token={tok_rev}")
+    assert r_rev.status_code == 200
+    assert "https://github.com/AM-Portfolio/am-gateways/tree/develop" in r_rev.text
+    assert "Approve & Run" in r_rev.text
+    assert "Reject" in r_rev.text
+    assert "confirm(" in r_rev.text
     assert reg.store.get("code-cliq-1").status == "paused"
 
-    # Step 2 (POST): executes approval
+    # Approve via POST executes approval
+    tok_app = sign_action_token("code-cliq-1", "approve")
     r_ok = client.post(
         f"/api/v1/dev-agent/sessions/code-cliq-1/action?decision=approve&token={tok_app}"
     )
@@ -80,14 +83,8 @@ def test_cliq_card_and_double_confirm_approve_reject(monkeypatch: pytest.MonkeyP
     assert "Approved" in r_ok.text
     assert reg.store.get("code-cliq-1").status == "running"
 
-    # Double-confirm Reject
+    # Reject via POST cancels session
     tok_rej = sign_action_token("code-cliq-1", "reject")
-    r_rej_confirm = client.get(
-        f"/api/v1/dev-agent/sessions/code-cliq-1/action?decision=reject&token={tok_rej}"
-    )
-    assert r_rej_confirm.status_code == 200
-    assert reg.store.get("code-cliq-1").status == "running"
-
     r_rej = client.post(
         f"/api/v1/dev-agent/sessions/code-cliq-1/action?decision=reject&token={tok_rej}"
     )
