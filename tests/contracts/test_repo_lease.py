@@ -151,7 +151,7 @@ def test_error_messages_match_between_implementations(redis_lease_factory):
 
 
 def test_redis_down_acquire_raises_but_release_and_renew_do_not():
-    import redis
+    redis = pytest.importorskip("redis")
 
     from am_dev_agent.adapters.repo_lease.redis import RedisRepoLease
 

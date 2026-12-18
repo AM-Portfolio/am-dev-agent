@@ -400,7 +400,7 @@ def test_k8s_launch_is_idempotent_on_already_exists(monkeypatch) -> None:
     def read(namespace: str, name: str) -> dict:
         return {"status": {"active": 1}}  # still running
 
-    disp = K8sJobDispatcher(create_job=create, read_job=read, delete_job=None)
+    disp = K8sJobDispatcher(create_job=create, read_job=read, delete_job=lambda ns, name: None)
     disp.launch(_session("code-abc123"))
     disp.launch(_session("code-abc123"))  # another replica got there first: still success
     assert created == ["dev-agent-code-abc123"]

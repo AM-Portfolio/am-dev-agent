@@ -210,7 +210,7 @@ def test_depth_cap_holds_across_two_clients(redis_fixture):
 
 
 def test_redis_down_behaviour():
-    import redis
+    redis = pytest.importorskip("redis")
 
     q = _redis_queue(
         _dead_client(),
@@ -226,7 +226,7 @@ def test_redis_down_behaviour():
 
 
 def test_stats_degrades_on_outage():
-    import redis
+    pytest.importorskip("redis")
 
     from am_dev_agent.adapters.queue.redis_queue import RedisSpawnQueue
 
@@ -313,7 +313,7 @@ def test_contains_does_not_renew_a_running_slot(redis_fixture):
 
 
 def test_contains_raises_when_redis_is_down():
-    import redis
+    redis = pytest.importorskip("redis")
 
     q = _redis_queue(_dead_client(), max_parallel=3, max_depth=10)
     with pytest.raises(redis.exceptions.RedisError):
