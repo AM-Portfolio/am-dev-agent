@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -42,15 +42,19 @@ log = get_logger("app")
 
 @asynccontextmanager
 async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
-    """Runs the remote-mode dispatch thread (if any) for the life of the server."""
+    """Runs the remote-mode dispatch thread and MCP session manager for the server life."""
     thread = getattr(app.state, "dispatch_thread", None)
-    if thread is not None:
-        thread.start()
-    try:
-        yield
-    finally:
+    mcp_mgr = getattr(app.state, "mcp_session_manager", None)
+    async with AsyncExitStack() as stack:
+        if mcp_mgr is not None:
+            await stack.enter_async_context(mcp_mgr.run())
         if thread is not None:
-            thread.stop()
+            thread.start()
+        try:
+            yield
+        finally:
+            if thread is not None:
+                thread.stop()
 
 
 def create_app(

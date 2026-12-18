@@ -100,6 +100,7 @@ class GitWorktreeManager:
         slug: str | None = None,
         repo_root: Path | str | None = None,
         base_branch: str | None = None,
+        branch: str | None = None,
     ) -> WorktreeInfo:
         """Create or reuse the worktree for this work (feature/<slug> or fix/<slug>).
 
@@ -112,9 +113,9 @@ class GitWorktreeManager:
         # repo becomes a path segment of the worktree dir: validate it on every path
         # (resolve_repo_root is skipped when a prepared repo_root is passed).
         repo = check_repo_name(repo)
-        kind = kind_for(task)
+        kind = branch.split("/", 1)[0] if branch and "/" in branch else kind_for(task)
         work_slug = derive_slug(task, slug, kind=kind)
-        branch = branch_for(kind, work_slug)
+        branch = branch or branch_for(kind, work_slug)
         dirname = worktree_dir_for(work_slug)
 
         if not self.enabled:

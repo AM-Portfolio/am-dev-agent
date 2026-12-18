@@ -407,11 +407,6 @@ class CodingRuntime:
                     session.status = "coding_done" if code == 0 else "failed"
                     if code != 0:
                         session.error = f"exit_{code}"
-                if self.on_exit is not None:
-                    try:
-                        self.on_exit(session)
-                    except Exception as exc:  # noqa: BLE001 - never break the pump
-                        log.exception("on_exit error session_id=%s: %s", session.id, exc)
                 had_result = session.result is not None
                 env = None if session.status == "paused" else output_contract.finalize(session)
                 if env is not None and not had_result:
@@ -422,6 +417,11 @@ class CodingRuntime:
                         env["kind"],
                         env["slug"],
                     )
+                if self.on_exit is not None:
+                    try:
+                        self.on_exit(session)
+                    except Exception as exc:  # noqa: BLE001 - never break the pump
+                        log.exception("on_exit error session_id=%s: %s", session.id, exc)
 
         t = threading.Thread(target=_pump, name=f"spawn-{session.id}", daemon=True)
         handle.thread = t

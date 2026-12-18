@@ -217,6 +217,7 @@ class CodingBackendRegistry:
             phase=stage,
             slug=item.slug,
             work_id=item.id,
+            branch=item.branch,
         )
 
     def _on_cli_ask(self, session_id: str, ask: dict[str, Any]) -> None:
@@ -260,6 +261,7 @@ class CodingBackendRegistry:
         priority: int = 0,
         slug: str | None = None,
         work_id: str | None = None,
+        branch: str | None = None,
     ) -> CodingSession:
         if host_launchers:
             raise BadRequestError(
@@ -327,7 +329,7 @@ class CodingBackendRegistry:
 
         if repo_name:
             self._reject_if_same_work_live(
-                repo=repo_name, task=task_clean, slug=slug
+                repo=repo_name, task=task_clean, slug=slug, branch=branch
             )
 
         if execution_mode() == "remote":
@@ -365,6 +367,7 @@ class CodingBackendRegistry:
                     session_id=session_id,
                     task=task_clean,
                     slug=slug,
+                    branch=branch,
                 )
             except Exception:
                 log.exception(
@@ -565,10 +568,10 @@ class CodingBackendRegistry:
         return stored
 
     def _reject_if_same_work_live(
-        self, *, repo: str, task: str, slug: str | None
+        self, *, repo: str, task: str, slug: str | None, branch: str | None = None
     ) -> None:
         """One live session per branch: point the caller at it instead of duplicating."""
-        branch = branch_for(kind_for(task), derive_slug(task, slug, kind=kind_for(task)))
+        branch = branch or branch_for(kind_for(task), derive_slug(task, slug, kind=kind_for(task)))
         for other in self._store.list(limit=200):
             if (
                 other.repo == repo
