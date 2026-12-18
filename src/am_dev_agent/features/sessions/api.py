@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from fastapi.responses import StreamingResponse
+from fastapi.responses import HTMLResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from am_dev_agent.adapters.coding.runtime import get_live_events
@@ -205,6 +205,59 @@ def approve_session(
     )
     log.info("approve_session session_id=%s by=%s status=%s", session_id, _user.user_id, session.status)
     return {"item": session.to_dict(), "approvedBy": _user.user_id}
+
+
+@router.get("/api/v1/dev-agent/sessions/{session_id}/action", response_class=HTMLResponse)
+def cliq_session_action(
+    session_id: str,
+    request: Request,
+    decision: str = Query(..., pattern="^(approve|reject)$"),
+    token: str = Query(...),
+) -> HTMLResponse:
+    """Signed one-click Approve/Reject endpoint invoked from Zoho Cliq card buttons."""
+    from html import escape
+
+    from am_dev_agent.adapters.notifications import verify_action_token
+
+    if not verify_action_token(session_id, decision, token):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="invalid action token")
+
+    coding = _deps(request).coding
+    if decision == "reject":
+        session = coding.cancel_session(session_id)
+        if session is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="session not found")
+        coding.temporal.record_stage(
+            session.work_id or session.id, stage="approval", status="rejected", detail="via=cliq"
+        )
+        return HTMLResponse(
+            f"<html><body><h3>Rejected</h3><p>Session <code>{escape(session_id)}</code> cancelled.</p></body></html>"
+        )
+
+    # Approve: if paused, resume_session; if plan completed awaiting work approval, launch implement.
+    cur = coding.get_session(session_id)
+    if cur is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="session not found")
+    if cur.status == "paused":
+        session = coding.resume_session(session_id)
+    elif cur.work_id:
+        wi = coding.work_store.get(cur.work_id)
+        if wi is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="work item not found")
+        session = coding.launch_work_stage(
+            wi, "implement", requester="cliq", backend=cur.backend
+        )
+    else:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"session status={cur.status} cannot be approved",
+        )
+    coding.temporal.record_stage(
+        session.work_id or session.id, stage="approval", status="approved", detail="via=cliq"
+    )
+    return HTMLResponse(
+        f"<html><body><h3>Approved</h3><p>Session <code>{escape(session.id)}</code> status: <b>{escape(session.status)}</b>.</p></body></html>"
+    )
 
 
 @router.get("/api/v1/dev-agent/sessions/{session_id}/logs")
