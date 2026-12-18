@@ -45,6 +45,7 @@ class EventSpool:
         self.overflowed = False
         self.muted = False  # lease lost: this worker no longer writes the session's events
         self.held = False  # ownership being checked: buffer, write nothing yet
+        self._drop_warned = False
 
     @property
     def pending(self) -> int:
@@ -59,6 +60,12 @@ class EventSpool:
             if self.held:
                 if len(self._pending) < self._max:
                     self._pending.append((session_id, dict(event)))
+                elif not self._drop_warned:
+                    self._drop_warned = True
+                    log.warning(
+                        "event spool full while held (%s waiting) session_id=%s; "
+                        "further events dropped", len(self._pending), session_id,
+                    )
                 return -1
             if self._pending:  # outage known: one attempt to drain, no backoff
                 self._flush(retries=1)

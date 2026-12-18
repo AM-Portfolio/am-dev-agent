@@ -340,9 +340,10 @@ class CodingRuntime:
                         env["slug"],
                     )
             ask = parse_ask_payload(text)
-            if ask and self.on_ask is not None:
+            on_ask = self.on_ask  # read once: the worker may clear it from another thread
+            if ask and on_ask is not None:
                 try:
-                    self.on_ask(session.id, ask)
+                    on_ask(session.id, ask)
                 except Exception as exc:
                     log.exception("ask_bridge error session_id=%s: %s", session.id, exc)
                     append_event(

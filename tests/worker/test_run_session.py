@@ -1504,3 +1504,31 @@ def test_worker_job_does_not_mount_a_service_account_token():
 
     job = session_job_manifest(SimpleNamespace(id=SID, resume_count=0))
     assert job["spec"]["template"]["spec"]["automountServiceAccountToken"] is False
+
+
+# ---------------------------------------------------------------- review round 3
+
+
+def test_spool_warns_once_when_dropping_held_events(caplog):
+    import logging
+
+    caplog.set_level(logging.WARNING)
+    spool = EventSpool(MemEvents(), max_pending=2, sleep=lambda _s: None)
+    spool.hold()
+    for i in range(6):
+        spool.append(SID, {"type": "e", "i": i})
+    drops = [r for r in caplog.records if "dropped" in r.getMessage()]
+    assert len(drops) == 1 and SID in drops[0].getMessage()
+
+
+def test_cli_env_keeps_bedrock_region_and_profile_but_not_aws_keys():
+    from am_dev_agent.worker.cli_env import scrub_cli_env
+
+    env = {
+        "CLAUDE_CODE_USE_BEDROCK": "1", "AWS_REGION": "eu-west-1",
+        "AWS_DEFAULT_REGION": "eu-west-1", "AWS_PROFILE": "bedrock",
+        "AWS_ACCESS_KEY_ID": "x", "AWS_SECRET_ACCESS_KEY": "x", "AWS_SESSION_TOKEN": "x",
+    }
+    assert set(scrub_cli_env(env)) == {
+        "CLAUDE_CODE_USE_BEDROCK", "AWS_REGION", "AWS_DEFAULT_REGION", "AWS_PROFILE",
+    }

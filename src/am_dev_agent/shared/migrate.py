@@ -27,12 +27,21 @@ def migrate(pool, directory: Path | None = None) -> int:
     """Run unapplied migrations and return how many were applied."""
     files = sorted((directory or migrations_dir()).glob("*.sql"))
     with pool.connection() as conn:
-        # Session-level lock: held on this one connection for the whole run.
-        conn.execute("select pg_advisory_lock(%s)", (_LOCK_KEY,))
+        # The pool caps statements (DEV_AGENT_PG_STATEMENT_TIMEOUT_MS); waiting for the
+        # lock and running a migration must not be cut off. Reset after: the
+        # connection goes back to the pool.
+        conn.execute("set statement_timeout = 0")
+        conn.execute("set lock_timeout = 0")
         try:
-            return _apply(conn, files)
+            # Session-level lock: held on this one connection for the whole run.
+            conn.execute("select pg_advisory_lock(%s)", (_LOCK_KEY,))
+            try:
+                return _apply(conn, files)
+            finally:
+                conn.execute("select pg_advisory_unlock(%s)", (_LOCK_KEY,))
         finally:
-            conn.execute("select pg_advisory_unlock(%s)", (_LOCK_KEY,))
+            conn.execute("reset statement_timeout")
+            conn.execute("reset lock_timeout")
 
 
 def _apply(conn, files: list[Path]) -> int:

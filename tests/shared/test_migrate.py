@@ -40,3 +40,28 @@ def test_concurrent_migrate_does_not_race(pg_pool_fixture, monkeypatch):
         futures = [ex.submit(run) for _ in range(2)]
         results = [f.result() for f in futures]  # re-raises any thread exception
     assert sorted(results) == [0, total]
+
+
+def test_migrate_is_not_capped_by_the_pool_statement_timeout(monkeypatch, request, tmp_path):
+    """Pool statement_timeout=100ms: a 0.5s migration and a second migrate() waiting
+    on the advisory lock both succeed, and pooled connections keep the pool value."""
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+
+    monkeypatch.setenv("DEV_AGENT_PG_STATEMENT_TIMEOUT_MS", "100")
+    pool = request.getfixturevalue("pg_pool_fixture")
+    (tmp_path / "001_slow.sql").write_text(
+        "select pg_sleep(0.5); create table dev_agent.slow_t (id int);", encoding="utf-8"
+    )
+    barrier = threading.Barrier(2)
+
+    def run():
+        barrier.wait(timeout=10)
+        return migrate(pool, tmp_path)
+
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        results = sorted(f.result(timeout=30) for f in [ex.submit(run) for _ in range(2)])
+    assert results == [0, 1]
+    with pool.connection() as a, pool.connection() as b:
+        assert a.execute("show statement_timeout").fetchone()[0] == "100ms"
+        assert b.execute("show statement_timeout").fetchone()[0] == "100ms"
