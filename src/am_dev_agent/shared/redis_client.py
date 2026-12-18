@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import os
+
 from am_dev_agent.shared.config import redis_url
 
-KEY_PREFIX = "dev-agent:"
+KEY_PREFIX = os.environ.get("DEV_AGENT_REDIS_KEY_PREFIX", "dev-agent:").strip() or "dev-agent:"
 
 
 def redis_client(*, connect_timeout: float | None = None, socket_timeout: float | None = None):
