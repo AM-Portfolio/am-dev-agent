@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from am_dev_agent.adapters.workflow.model import Stage, StageSpec
 from am_dev_agent.adapters.workflow.validators import (
+    validate_deploy,
     validate_implement,
     validate_plan,
     validate_pr,
@@ -11,7 +12,7 @@ from am_dev_agent.adapters.workflow.validators import (
     validate_test,
 )
 
-STAGES: tuple[Stage, ...] = ("plan", "implement", "test", "review", "pr")
+STAGES: tuple[Stage, ...] = ("plan", "implement", "test", "review", "pr", "deploy")
 DEFAULT_MAX_ATTEMPTS = 2
 
 _VALIDATORS = {
@@ -20,6 +21,7 @@ _VALIDATORS = {
     "test": validate_test,
     "review": validate_review,
     "pr": validate_pr,
+    "deploy": validate_deploy,
 }
 
 

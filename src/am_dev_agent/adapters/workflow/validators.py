@@ -68,3 +68,16 @@ def validate_pr(ev: Evidence) -> list[Failure]:
     if not (ev.pr_url or "").strip():
         return [Failure("no_pr", "no pull request URL")]
     return []
+
+
+def validate_deploy(ev: Evidence) -> list[Failure]:
+    if not ev.deploy_configured:
+        return []
+    if ev.deploy_exit != 0:
+        return [
+            Failure(
+                "deploy_failed",
+                f"deploy command failed (exit={ev.deploy_exit})",
+            )
+        ]
+    return []

@@ -13,7 +13,7 @@ from am_dev_agent.adapters.coding import default_registry
 from am_dev_agent.adapters.coding.registry import CodingBackendRegistry
 from am_dev_agent.adapters.dispatch.remote_config import check_remote_config
 from am_dev_agent.adapters.intake.service import WorkIntake
-from am_dev_agent.adapters.merge.manager import MergeManager, StubPrOpener
+from am_dev_agent.adapters.merge.manager import MergeManager, build_pr_opener
 from am_dev_agent.features import (
     backends,
     coordination,
@@ -87,7 +87,7 @@ def create_app(
             store=registry.store,
             tracker=registry.tracker,
             worktrees=registry.worktrees,
-            pr_opener=StubPrOpener(),
+            pr_opener=build_pr_opener(),
             lease=registry.lease,
             on_peer_rebase_required=_on_rebase,
             work_store=registry.work_store,

@@ -478,8 +478,12 @@ class _SessionRun:
             review_result=res if res.get("kind") == "review" else None,
             pr_url=work.pr_url,
         )
-        plan_gate = work.session_policy.gates.get("plan") == "require_approval"
-        auto = work.session_policy.autonomy != "manual"
+        autonomy = (work.session_policy.autonomy or "").strip().lower()
+        plan_gate = (
+            autonomy != "autonomous"
+            and work.session_policy.gates.get("plan") == "require_approval"
+        )
+        auto = autonomy != "manual"
 
         def _launch(item: WorkItem, action: Launch) -> None:
             from am_dev_agent.adapters.coding.remote_session import new_remote_session

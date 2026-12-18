@@ -10,7 +10,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Literal
 
-Stage = Literal["plan", "implement", "test", "review", "pr"]
+Stage = Literal["plan", "implement", "test", "review", "pr", "deploy"]
 StageStatus = Literal["pending", "running", "passed", "failed", "skipped", "blocked"]
 
 # Statuses that count as satisfied: the pipeline may move past them.
@@ -35,6 +35,9 @@ class Evidence:
     check_exit: int | None
     check_configured: bool
     pr_url: str | None
+    deploy_exit: int | None = None
+    deploy_configured: bool = False
+    deploy_url: str | None = None
 
 
 @dataclass(frozen=True)

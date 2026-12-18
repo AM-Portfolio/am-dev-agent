@@ -209,3 +209,83 @@ async def webhook_n8n(
             "via": "n8n",
         },
     )
+
+
+def _branch_priority(branch: str) -> tuple[str, int]:
+    b = (branch or "").strip().lower()
+    if b in {"main", "master"}:
+        return "P0", 100
+    if b == "develop":
+        return "P1", 50
+    return "P2", 0
+
+
+@router.post("/api/v1/dev-agent/webhooks/github-failure")
+async def webhook_github_failure(
+    request: Request,
+    x_am_signature: str | None = Header(default=None, alias="X-AM-Signature"),
+) -> JSONResponse:
+    """Enqueue failed main/develop PR or CI/deploy runs at P0 (main) / P1 (develop)."""
+    raw = await _read_body(request)
+    _verify_signature(raw, x_am_signature)
+    try:
+        data = json.loads(raw.decode("utf-8") or "{}")
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail="invalid JSON body"
+        ) from exc
+
+    repo = str(
+        data.get("repo")
+        or (data.get("repository") or {}).get("name")
+        or ""
+    ).strip()
+    pr = data.get("pull_request") or {}
+    wf = data.get("workflow_run") or {}
+    branch = str(
+        data.get("branch")
+        or (pr.get("base") or {}).get("ref")
+        or wf.get("head_branch")
+        or ""
+    ).strip()
+    if not repo or not branch:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="repo and branch are required",
+        )
+    sha = str(data.get("sha") or wf.get("head_sha") or (pr.get("head") or {}).get("sha") or "latest").strip()
+    url = str(data.get("url") or wf.get("html_url") or pr.get("html_url") or "").strip()
+    label, priority = _branch_priority(branch)
+    task = str(data.get("task") or f"Fix failed {branch} check/PR ({label}) {url}".strip())
+    key = str(data.get("idempotencyKey") or f"gh-fail:{repo}:{branch}:{sha}").strip()
+
+    req = WorkRequest(
+        source="webhook",
+        backend=str(data.get("backend") or "claude-code"),
+        task=task,
+        requester="github-ci",
+        repo=repo,
+        autonomy="autonomous",
+        phase="implement",
+        priority=priority,
+        idempotency_key=key,
+        external_ref=url or f"github:{repo}:{branch}",
+    )
+    try:
+        result = _deps(request).intake.accept(req)
+    except (BadRequestError, NotFoundError) as exc:
+        raise _http(exc) from exc
+
+    return JSONResponse(
+        status_code=status.HTTP_202_ACCEPTED,
+        content={
+            "sessionId": result.session_id,
+            "status": result.status,
+            "reused": result.reused,
+            "priority": priority,
+            "priorityLabel": label,
+            "branch": branch,
+            "item": result.item,
+            "queue": result.queue,
+        },
+    )

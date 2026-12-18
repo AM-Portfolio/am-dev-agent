@@ -61,7 +61,7 @@ def pass_through(engine, item, *stages):
 def test_new_item_starts_pending_at_version_zero(engine, item):
     assert item.id.startswith("work-") and item.version == 0
     assert (item.repo, item.slug, item.branch, item.pr_url) == ("am-x", "feat-a", "feature/a", None)
-    assert list(item.stages) == ["plan", "implement", "test", "review", "pr"]
+    assert list(item.stages) == ["plan", "implement", "test", "review", "pr", "deploy"]
     assert all(s.status == "pending" and s.attempts == 0 for s in item.stages.values())
     assert item.created_at == item.updated_at == 101.0
 
@@ -113,7 +113,7 @@ def test_passing_record_after_failure_clears_failures(engine, item):
 
 
 def test_all_passed_is_done(engine, item):
-    item = pass_through(engine, item, "plan", "implement", "test", "review", "pr")
+    item = pass_through(engine, item, "plan", "implement", "test", "review", "pr", "deploy")
     assert engine.next_action(item) == Done()
     assert item.pr_url == "https://example.invalid/pr/7"
 
@@ -197,7 +197,7 @@ def test_optional_stage_skip_by_anyone(engine):
 
 def test_new_item_rejects_unknown_optional_stage(engine):
     with pytest.raises(BadRequestError):
-        engine.new_item(repo="r", slug="s", branch="b", optional=frozenset({"deploy"}))  # type: ignore[arg-type]
+        engine.new_item(repo="r", slug="s", branch="b", optional=frozenset({"bogus"}))  # type: ignore[arg-type]
 
 
 def test_engine_with_custom_specs_and_max_attempts():

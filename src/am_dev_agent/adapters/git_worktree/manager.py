@@ -15,6 +15,7 @@ from am_dev_agent.adapters.git_worktree.naming import (
 from am_dev_agent.adapters.repo_source.gitcmd import check_repo_name
 from am_dev_agent.shared.config import (
     default_base_branch,
+    env,
     worktree_enabled,
     workspace_root,
 )
@@ -116,10 +117,12 @@ class GitWorktreeManager:
         kind = branch.split("/", 1)[0] if branch and "/" in branch else kind_for(task)
         work_slug = derive_slug(task, slug, kind=kind)
         branch = branch or branch_for(kind, work_slug)
-        dirname = worktree_dir_for(work_slug)
+        dirname = worktree_dir_for(work_slug, repo=repo)
+        wt_dir_env = env("DEV_AGENT_WORKTREE_DIR")
+        wt_base = Path(wt_dir_env) if wt_dir_env else (self.root / ".worktrees")
 
         if not self.enabled:
-            fake = self.root / repo / dirname
+            fake = wt_base / dirname
             reused = fake.exists()
             fake.mkdir(parents=True, exist_ok=True)
             repo_root = str(self.root / repo)
@@ -149,7 +152,7 @@ class GitWorktreeManager:
                 raise BadRequestError(f"not a git repo: {repo_root}")
         else:
             repo_root = self.resolve_repo_root(repo)
-        wt_path = self.root / repo / dirname
+        wt_path = wt_base / dirname
         base = self._resolve_base(repo_root, wanted=base_branch)
         _run(["git", "worktree", "prune"], cwd=repo_root)
 

@@ -25,7 +25,7 @@ from am_dev_agent.shared.logging_setup import get_logger
 
 log = get_logger("workflow.service")
 
-VALID_STAGES: frozenset[str] = frozenset({"plan", "implement", "test", "review", "pr"})
+VALID_STAGES: frozenset[str] = frozenset({"plan", "implement", "test", "review", "pr", "deploy"})
 _CAS_TRIES = 4
 
 
@@ -67,7 +67,24 @@ def stage_instruction(stage: Stage, slug: str) -> str:
         return "Review the branch diff and end with DEV_AGENT_RESULT: {\"review\": ...}."
     if stage == "pr":
         return "Push the branch and open/link the pull request."
+    if stage == "deploy":
+        return "Deploy to target environment (`am deploy`) and verify /health 200 OK."
     return ""
+
+
+def notify_event(kind: str, payload: dict[str, Any]) -> None:
+    """Best-effort webhook/log notification when a PR is raised or deploy completes."""
+    import os
+    import requests
+
+    log.info("notify kind=%s payload=%s", kind, payload)
+    url = os.environ.get("DEV_AGENT_NOTIFY_WEBHOOK_URL", "").strip()
+    if not url:
+        return
+    try:
+        requests.post(url, json={"kind": kind, **payload}, timeout=5)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("notify webhook failed kind=%s: %s", kind, exc)
 
 
 def build_stage_task(

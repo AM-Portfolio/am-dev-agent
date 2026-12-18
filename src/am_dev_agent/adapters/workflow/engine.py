@@ -143,6 +143,10 @@ class WorkflowEngine:
             state.status, state.failures = "skipped", []
             state.skip_reason, state.skipped_by = NO_CHECK_REASON, SYSTEM
             return self._with_stage(item, stage, state)
+        if stage == "deploy" and not evidence.deploy_configured:
+            state.status, state.failures = "skipped", []
+            state.skip_reason, state.skipped_by = "no deploy command configured", SYSTEM
+            return self._with_stage(item, stage, state)
 
         failures = list(spec.validate(evidence))
         if failures:

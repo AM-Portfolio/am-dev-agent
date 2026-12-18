@@ -13,7 +13,7 @@ from am_dev_agent.adapters.coding.claude_code import ClaudeCodeAdapter
 from am_dev_agent.adapters.coding.codex import CodexAdapter
 from am_dev_agent.adapters.coding.hermes import HermesAdapter
 from am_dev_agent.adapters.coding.openhands import OpenHandsAdapter
-from am_dev_agent.adapters.coding.checkpoint import build_handoff, read_checkpoint
+from am_dev_agent.adapters.coding.checkpoint import build_handoff, read_checkpoint, wip_commit
 from am_dev_agent.adapters.coding.op_marker import op_live, op_note
 from am_dev_agent.adapters.coding.remote_session import new_remote_session
 from am_dev_agent.adapters.coding.session_fields import delta, draft
@@ -135,9 +135,37 @@ class CodingBackendRegistry:
         self.spawn_queue.mark_done(session.id)
         if session.repo:
             self.lease.release(session.repo, session.id)
+        if (
+            session.worktree_path
+            and Path(session.worktree_path).is_dir()
+            and session.status not in {"cancelled", "paused"}
+        ):
+            self._commit_and_push_phase(session)
         stored = self._store.put(session)
         if stored.work_id and stored.status not in {"cancelled", "paused"}:
             self._advance_on_finish(stored)
+
+    def _commit_and_push_phase(self, session: CodingSession) -> None:
+        import subprocess
+
+        phase = (session.session_policy.phase or "phase").strip().lower()
+        try:
+            wip_commit(session.worktree_path, f"wip({phase}): session {session.id}")
+        except Exception as exc:  # noqa: BLE001 - best-effort phase commit
+            log.warning("phase commit failed session_id=%s: %s", session.id, exc)
+        branch = (session.branch or "").strip()
+        if not branch or branch in {"main", "master", "develop"}:
+            return
+        try:
+            subprocess.run(
+                ["git", "-C", str(session.worktree_path), "push", "-u", "origin", branch],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            log.warning("phase push failed session_id=%s branch=%s: %s", session.id, branch, exc)
 
     def _advance_on_finish(self, session: CodingSession) -> Action | None:
         stage = (session.session_policy.phase or "").strip().lower()
@@ -177,8 +205,12 @@ class CodingBackendRegistry:
         stage = (session.session_policy.phase or "").strip().lower()
         if stage not in VALID_STAGES:
             return None
-        plan_gate = session.session_policy.gates.get("plan") == "require_approval"
-        auto = session.session_policy.autonomy != "manual"
+        autonomy = (session.session_policy.autonomy or "").strip().lower()
+        plan_gate = (
+            autonomy != "autonomous"
+            and session.session_policy.gates.get("plan") == "require_approval"
+        )
+        auto = autonomy != "manual"
 
         def _launch(item: WorkItem, action: Launch) -> None:
             self.launch_work_stage(

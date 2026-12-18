@@ -104,5 +104,5 @@ def test_pr_fails_without_url():
 
 def test_default_specs_order_and_defaults():
     specs = default_specs()
-    assert tuple(s.name for s in specs) == STAGES == ("plan", "implement", "test", "review", "pr")
+    assert tuple(s.name for s in specs) == STAGES == ("plan", "implement", "test", "review", "pr", "deploy")
     assert all(s.required and s.max_attempts == 2 for s in specs)

@@ -14,8 +14,8 @@ from am_dev_agent.adapters.git_worktree.manager import GitWorktreeManager
 from am_dev_agent.adapters.repo_lease.memory import RepoLeasePort
 from am_dev_agent.adapters.session_store.memory import MemorySessionStore
 from am_dev_agent.adapters.work_store.port import WorkItemStorePort
-from am_dev_agent.adapters.workflow.service import merge_gate_satisfied
-from am_dev_agent.shared.config import execution_mode, prod_branches
+from am_dev_agent.adapters.workflow.service import merge_gate_satisfied, notify_event
+from am_dev_agent.shared.config import env, execution_mode, prod_branches
 from am_dev_agent.shared.errors import BadRequestError, ConflictError, NotFoundError
 from am_dev_agent.shared.logging_setup import get_logger
 
@@ -73,6 +73,48 @@ class StubPrOpener:
             url,
         )
         return url
+
+
+class GhPrOpener:
+    """Real PR opener via `gh pr create` (never merges)."""
+
+    def open_pr(
+        self,
+        *,
+        repo: str,
+        branch: str,
+        title: str,
+        body: str,
+        base: str = "develop",
+    ) -> str:
+        import subprocess
+
+        full_repo = repo if "/" in repo else f"AM-Portfolio/{repo}"
+        proc = subprocess.run(
+            [
+                "gh", "pr", "create",
+                "--repo", full_repo,
+                "--head", branch,
+                "--base", base,
+                "--title", title,
+                "--body", body,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise BadRequestError(
+                f"gh pr create failed ({full_repo} {branch}->{base}): {(proc.stderr or proc.stdout).strip()[:200]}"
+            )
+        return proc.stdout.strip().splitlines()[-1].strip()
+
+
+def build_pr_opener() -> PrOpener:
+    if (env("DEV_AGENT_PR_MODE", "stub") or "").strip().lower() == "github":
+        return GhPrOpener()
+    return StubPrOpener()
 
 
 @dataclass
@@ -310,6 +352,16 @@ class MergeManager:
         )
         session.logs.append(f"PR opened (human merge): {url}")
         session.updated_at = time.time()
+        notify_event(
+            "pr_raised",
+            {
+                "sessionId": session.id,
+                "workId": session.work_id,
+                "repo": session.repo,
+                "branch": session.branch,
+                "prUrl": url,
+            },
+        )
         return session
 
     def _cleanup_worktree_after_merge(self, session: CodingSession) -> None:
