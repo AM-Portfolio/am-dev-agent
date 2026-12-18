@@ -138,6 +138,8 @@ def test_finished_session_with_no_commits_relaunches_implement(monkeypatch) -> N
     relaunched = [s for s in sessions if s.id not in {s1.id, s_impl.id}]
     assert len(relaunched) == 1
     assert "no_commits" in relaunched[0].task
+    assert "plan feature y" in relaunched[0].task
+    assert "docs/feat-y/TODO.md" in relaunched[0].task
 
 
 def test_plan_to_implement_waits_for_approval(monkeypatch) -> None:

@@ -53,6 +53,7 @@ from am_dev_agent.adapters.workflow.model import Launch, WorkItem
 from am_dev_agent.adapters.workflow.service import (
     VALID_STAGES,
     advance_work_item,
+    build_stage_task,
     format_failure_addendum,
 )
 from am_dev_agent.shared.errors import ConflictError
@@ -485,10 +486,16 @@ class _SessionRun:
             from am_dev_agent.adapters.session_policy.policy import default_session_policy
 
             nxt_id = self.d.store.new_id()
+            orig_task = (work.task or "").split("\n\nStage requirements (", 1)[0]
             nxt = new_remote_session(
                 session_id=nxt_id,
                 backend=work.backend,
-                task=f"{action.stage} for {item.slug}{format_failure_addendum(action.stage, action.failures)}",
+                task=build_stage_task(
+                    action.stage,
+                    item.slug,
+                    original_task=orig_task,
+                    addendum=format_failure_addendum(action.stage, action.failures),
+                ),
                 requester=work.requester,
                 repo=item.repo,
                 slug=item.slug,

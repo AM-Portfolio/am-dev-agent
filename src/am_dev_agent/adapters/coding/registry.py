@@ -61,6 +61,7 @@ from am_dev_agent.adapters.workflow.model import Action, Evidence, Launch, Stage
 from am_dev_agent.adapters.workflow.service import (
     VALID_STAGES,
     advance_work_item,
+    build_stage_task,
     format_failure_addendum,
     get_or_create_work_item,
 )
@@ -208,7 +209,16 @@ class CodingBackendRegistry:
         addendum: str = "",
     ) -> CodingSession:
         chosen_backend = backend or next(iter(self._adapters), "claude_code")
-        task = f"{stage} for {item.slug}{addendum}"
+        orig_task = ""
+        for st in item.stages.values():
+            if st.session_ids:
+                prior = self._store.get(st.session_ids[0])
+                if prior is not None and prior.task:
+                    orig_task = prior.task.split("\n\nStage requirements (", 1)[0]
+                    break
+        task = build_stage_task(
+            stage, item.slug, original_task=orig_task, addendum=addendum
+        )
         return self.start_session(
             backend=chosen_backend,
             task=task,
@@ -341,6 +351,8 @@ class CodingBackendRegistry:
                 repo=repo_name,
                 slug=slug,
             )
+            if branch:
+                session.branch = branch
             session.work_id = work_id or (
                 get_or_create_work_item(
                     self.work_store,

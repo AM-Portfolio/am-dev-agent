@@ -50,6 +50,39 @@ def get_or_create_work_item(
         raise
 
 
+def stage_instruction(stage: Stage, slug: str) -> str:
+    if stage == "plan":
+        return (
+            f"Write docs/{slug}/PLAN.md and docs/{slug}/TODO.md with `- [ ]` task items, "
+            "and end with DEV_AGENT_RESULT: {...}."
+        )
+    if stage == "implement":
+        return (
+            f"Implement the tasks in docs/{slug}/TODO.md, mark completed items `- [x]`, "
+            "and commit your changes on this branch."
+        )
+    if stage == "test":
+        return "Run the test/check suite and fix any failures before committing."
+    if stage == "review":
+        return "Review the branch diff and end with DEV_AGENT_RESULT: {\"review\": ...}."
+    if stage == "pr":
+        return "Push the branch and open/link the pull request."
+    return ""
+
+
+def build_stage_task(
+    stage: Stage,
+    slug: str,
+    *,
+    original_task: str = "",
+    addendum: str = "",
+) -> str:
+    base = (original_task or "").strip()
+    header = f"{stage} for {slug}: {base}" if base else f"{stage} for {slug}"
+    contract = stage_instruction(stage, slug)
+    return f"{header}\n\nStage requirements ({stage}): {contract}{addendum}"
+
+
 def format_failure_addendum(stage: Stage, failures: tuple[Any, ...]) -> str:
     if not failures:
         return ""
