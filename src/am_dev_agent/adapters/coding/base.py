@@ -51,6 +51,8 @@ class CodingSession:
     vendor_session_id: str | None = None  # CLI's own session id (native resume)
     pause_reason: str | None = None  # limit_hit | worker_lost while status == paused
     resume_count: int = 0
+    priority: int = 0  # queue priority given at start; every re-admit reuses it
+    worker_id: str | None = None  # lease owner of the current run (its Job name, remote)
     # One-shot op (remote rebase): the running op's name, its attempt number (also in
     # the op Job name), when it was launched, and the last op's outcome.
     op_running: str | None = None
@@ -83,6 +85,8 @@ class CodingSession:
             "result": self.result,
             "pauseReason": self.pause_reason,
             "resumeCount": self.resume_count,
+            "priority": self.priority,
+            "workerId": self.worker_id,
             "opRunning": self.op_running,
             "opSeq": self.op_seq,
             "opStartedAt": self.op_started_at,

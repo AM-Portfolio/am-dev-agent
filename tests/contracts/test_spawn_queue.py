@@ -285,3 +285,36 @@ def test_item_with_missing_metadata_is_still_dequeued(redis_fixture):
     first = q.dequeue_ready(repo_occupant_ok=ANY_REPO)
     assert first.session_id == "a" and first.repo is None and first.enqueued_at == 0.0
     assert q.dequeue_ready(repo_occupant_ok=ANY_REPO).session_id == "b"
+
+
+def test_contains_reports_waiting_and_running_without_side_effects(make_queue):
+    q = make_queue(max_parallel=1)
+    assert q.contains("a") is False
+    q.admit("a", repo="r")
+    q.admit("b", repo="r")
+    assert q.contains("a") is True and q.contains("b") is True
+    assert q.stats()["queued"] == 2  # asking moved nothing
+    assert q.dequeue_ready(repo_occupant_ok=ANY_REPO).session_id == "a"
+    assert q.contains("a") is True  # running counts
+    assert q.dequeue_ready(repo_occupant_ok=ANY_REPO) is None  # cap 1: a still holds it
+    q.mark_done("a")
+    assert q.contains("a") is False
+    assert q.contains("ghost") is False
+
+
+def test_contains_does_not_renew_a_running_slot(redis_fixture):
+    q = _redis_queue(redis_fixture, max_parallel=1, max_depth=10, ttl_sec=1)
+    q.admit("a", repo="r")
+    q.dequeue_ready(repo_occupant_ok=ANY_REPO)
+    for _ in range(3):
+        time.sleep(0.45)
+        q.contains("a")
+    assert q.contains("a") is False  # expired: contains never extended it
+
+
+def test_contains_raises_when_redis_is_down():
+    import redis
+
+    q = _redis_queue(_dead_client(), max_parallel=3, max_depth=10)
+    with pytest.raises(redis.exceptions.RedisError):
+        q.contains("a")  # unknown is not "absent": the reaper must not re-admit on it

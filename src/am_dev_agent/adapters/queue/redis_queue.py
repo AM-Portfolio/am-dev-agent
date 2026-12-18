@@ -6,7 +6,7 @@ from typing import Any, Callable
 
 from am_dev_agent.adapters.queue.global_queue import QueueItem
 from am_dev_agent.adapters.queue.redis_scripts import (
-    ADMIT, CLAIM, COUNTS, DONE, MARK_RUNNING, RENEW,
+    ADMIT, CLAIM, CONTAINS, COUNTS, DONE, MARK_RUNNING, RENEW,
 )
 from am_dev_agent.shared.config import global_parallel_max, lease_ttl_sec, queue_max
 from am_dev_agent.shared.errors import BadRequestError
@@ -56,6 +56,7 @@ class RedisSpawnQueue:
         self._done = client.register_script(DONE)
         self._renew = client.register_script(RENEW)
         self._counts = client.register_script(COUNTS)
+        self._contains = client.register_script(CONTAINS)
 
     def _cap(self) -> int:
         return self._max_parallel if self._max_parallel is not None else global_parallel_max()
@@ -96,6 +97,10 @@ class RedisSpawnQueue:
         except self._errors:
             log.warning("queue renew failed for %s", session_id)
             return False
+
+    def contains(self, session_id: str) -> bool:
+        # A Redis error propagates: "unknown" must never read as "absent".
+        return bool(self._contains(keys=[_WAITING, _RUNNING], args=[session_id]))
 
     def dequeue_ready(self, *, repo_occupant_ok: Callable[[str], bool]) -> QueueItem | None:
         try:

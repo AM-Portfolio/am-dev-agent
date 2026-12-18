@@ -51,12 +51,14 @@ class Heartbeat:
         ttl: float,
         clock: Callable[[], float],
         reader: Callable[[Callable[[], None]], Any] | None = None,
+        owner: str | None = None,
     ) -> None:
         self._lease = lease
         self._queue = queue
         self._store = store
         self._repo = repo
         self._sid = session_id
+        self._owner = owner  # renew as this run: another run's lease answers False
         self._clock = clock
         self.interval = max(0.01, ttl / 3)
         self.loss_window = ttl * LOSS_FRACTION
@@ -110,6 +112,8 @@ class Heartbeat:
     def _renew_once(self) -> bool:
         if not self._repo:
             return True
+        if self._owner:
+            return bool(self._lease.renew(self._repo, self._sid, owner=self._owner))
         return bool(self._lease.renew(self._repo, self._sid))
 
     def _renew_slot(self) -> None:

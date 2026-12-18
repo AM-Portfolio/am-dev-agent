@@ -9,7 +9,9 @@ Exit codes: 0 done (the session reached an end state the worker recorded), 1 wor
 error, 2 bad usage (`--op`: ops run in am_dev_agent.worker.run_op), 10 lost lease, 11 store unavailable,
 12 not claimable, 143/130 stopped by SIGTERM/SIGINT.
 
-Ownership: the repo lease is the authority. Once it is lost the worker writes nothing
+Ownership: the repo lease is the authority, held with owner = this run's id
+(DEV_AGENT_WORKER_ID, set by the Job; else the session's worker_id), so a worker of an
+earlier run of the same session can neither renew nor release it. Once it is lost the worker writes nothing
 shared (no session write, checkpoint, event, queue or lease call): it kills the CLI,
 pushes its own branch without force and exits 10; the reaper pauses the session.
 Every store write is patch/claim (pg put() is compare-and-swap on version): the
@@ -104,6 +106,7 @@ class WorkerDeps:
     git: Any  # GitRunner (askpass auth) for pushes
     workspace_root: Path
     live: Any = None
+    worker_id: str | None = None  # lease owner of this run (DEV_AGENT_WORKER_ID)
     lease_ttl_sec: float = 60.0
     autosave_sec: float = 120.0
     min_free_gb: float = 2.0
@@ -167,6 +170,7 @@ class _SessionRun:
         self.exit_code = EXIT_DONE  # set when the claim fails
         self._saved_on_ask: Any = None
         self._fenced = False
+        self.owner: str | None = deps.worker_id
         self.saver = WorkspaceSaver(
             git=deps.git, tracker=deps.tracker, wip_commit=deps.wip_commit,
             push_timeout=push_timeout(deps.lease_ttl_sec),
@@ -189,6 +193,9 @@ class _SessionRun:
         store = self.d.store
         try:
             stored = store.get(self.sid)
+            if self._other_run(stored):
+                self.exit_code = EXIT_NOT_CLAIMABLE
+                return False
             claimed = stored is not None and store.claim(
                 self.sid, from_status="queued", to_status="running"
             )
@@ -201,14 +208,33 @@ class _SessionRun:
         if not claimed:
             self.exit_code = self._not_claimable()
             return False
-        log.info("worker claimed session_id=%s repo=%s", self.sid, self.work.repo or "-")
+        self.owner = self.d.worker_id or self.work.worker_id
+        log.info(
+            "worker claimed session_id=%s repo=%s owner=%s",
+            self.sid, self.work.repo or "-", self.owner or "-",
+        )
         return True
+
+    def _other_run(self, stored: Any) -> bool:
+        """A Job of an earlier run that started late: the session now belongs to another
+        run. Leaves everything (the queue slot is the new run's) and claims nothing."""
+        mine, current = self.d.worker_id, getattr(stored, "worker_id", None)
+        if not (mine and current and mine != current):
+            return False
+        log.warning(
+            "session belongs to another run session_id=%s owner=%s mine=%s; not claiming",
+            self.sid, current, mine,
+        )
+        return True
+
+    def _owner_kw(self) -> dict[str, str]:
+        return {"owner": self.owner} if self.owner else {}
 
     def _run_claimed(self) -> int:
         work, d = self.work, self.d
         if work.repo:
             try:
-                d.lease.acquire(work.repo, self.sid)  # idempotent for this session id
+                d.lease.acquire(work.repo, self.sid, **self._owner_kw())  # idempotent per owner
             except Exception as exc:  # noqa: BLE001 - full or Redis down
                 return self._requeue(f"lease not available: {exc}", EXIT_LOST_LEASE)
         self._start_heartbeat()  # covers the clone, the worktree and the spawn
@@ -419,7 +445,7 @@ class _SessionRun:
             return EXIT_STORE_UNAVAILABLE
         self._free_slot()
         try:
-            self.d.queue.admit(self.sid, repo=self.work.repo, priority=0)
+            self.d.queue.admit(self.sid, repo=self.work.repo, priority=self.work.priority)
         except Exception:  # noqa: BLE001 - stays queued without an entry; reaper re-admits
             log.exception("re-admit failed session_id=%s", self.sid)
         return code
@@ -460,6 +486,7 @@ class _SessionRun:
         self.hb = Heartbeat(
             lease=d.lease, queue=d.queue, store=d.store, repo=self.work.repo,
             session_id=self.sid, ttl=d.lease_ttl_sec, clock=d.clock, reader=d.status_reader,
+            owner=self.owner,
         )
         self._hb_runner = d.start_heartbeat(self.hb)
 
@@ -595,7 +622,7 @@ class _SessionRun:
         if not repo:
             return
         try:
-            self.d.lease.release(repo, self.sid)
+            self.d.lease.release(repo, self.sid, **self._owner_kw())
         except Exception:  # noqa: BLE001 - expires after the TTL
             log.warning("lease release failed session_id=%s", self.sid, exc_info=True)
 
@@ -680,6 +707,7 @@ def build_worker_deps() -> WorkerDeps:
         git=getattr(repo_source, "git", None) or GitRunner(),
         workspace_root=root,
         live=live,
+        worker_id=config.env("DEV_AGENT_WORKER_ID") or None,
         lease_ttl_sec=float(config.lease_ttl_sec()),
         autosave_sec=config.autosave_sec(),
         min_free_gb=config.min_free_gb(),

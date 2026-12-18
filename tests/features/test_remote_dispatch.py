@@ -256,7 +256,7 @@ def test_launch_failure_requeues_and_is_not_lost_or_doubled() -> None:
 
 def test_lease_denied_after_dequeue_requeues() -> None:
     class RacyLease(MemoryRepoLease):
-        def acquire(self, repo, session_id):  # another replica took the last slot
+        def acquire(self, repo, session_id, owner=None):  # another replica took the last slot
             raise BadRequestError("repo lease full")
 
     store, queue, lease = MemorySessionStore(), GlobalSpawnQueue(), RacyLease()

@@ -43,6 +43,8 @@ WORKER_ENV_ALLOWLIST: frozenset[str] = frozenset({
     "DEV_AGENT_EXECUTION", "DEV_AGENT_SESSION_STORE", "DEV_AGENT_EVENT_LOG",
     "DEV_AGENT_QUEUE", "DEV_AGENT_LEASE", "DEV_AGENT_LEASE_TTL_SEC",
     "DEV_AGENT_AUTO_RESUME_MAX", "DEV_AGENT_AUTOSAVE_SEC", "DEV_AGENT_WORKER_STOP_GRACE_SEC",
+    # lease owner of the run; session Jobs always set it from the session (never copied)
+    "DEV_AGENT_WORKER_ID",
     "DEV_AGENT_REDIS_HOST", "DEV_AGENT_REDIS_PORT", "DEV_AGENT_REDIS_DB",
     "DEV_AGENT_PG_CONNECT_TIMEOUT_SEC", "DEV_AGENT_PG_STATEMENT_TIMEOUT_MS",
     # caps
@@ -153,16 +155,31 @@ def _job(name: str, labels: dict[str, str], command: list[str], *, mirror_rw: bo
     }
 
 
-def session_job_manifest(session: Any) -> dict[str, Any]:
-    """One Job per run; a resume gets its own name so a finished Job cannot block it."""
+def session_job_name(session: Any) -> str:
+    """One name per run: a resume gets its own, so a finished Job cannot block it.
+
+    Also the run's lease owner (DEV_AGENT_WORKER_ID): a worker of an earlier run of the
+    same session cannot renew or release the lease of this one.
+    """
     sid = session.id
     parts = [sid] if not session.resume_count else [sid, f"r{session.resume_count}"]
-    return _job(
-        job_name("dev-agent", *parts),
+    return job_name("dev-agent", *parts)
+
+
+def session_job_manifest(session: Any) -> dict[str, Any]:
+    sid = session.id
+    name = session_job_name(session)
+    manifest = _job(
+        name,
         {"app": WORKER_APP, "session": sid},
         ["python", "-m", "am_dev_agent.worker.run_session", sid],
         mirror_rw=False,
     )
+    container = manifest["spec"]["template"]["spec"]["containers"][0]
+    owner = getattr(session, "worker_id", None) or name
+    container["env"] = [e for e in container["env"] if e["name"] != "DEV_AGENT_WORKER_ID"]
+    container["env"].append({"name": "DEV_AGENT_WORKER_ID", "value": owner})
+    return manifest
 
 
 def op_job_manifest(op: str, session_id: str, attempt: int = 0) -> dict[str, Any]:

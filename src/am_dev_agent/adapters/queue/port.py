@@ -24,4 +24,9 @@ class SpawnQueuePort(Protocol):
         """True when the session still holds a running slot and its expiry was extended."""
         ...
 
+    def contains(self, session_id: str) -> bool:
+        """True while the session waits or holds a live running slot. Read-only: never
+        renews, admits or frees anything. Raises when the backend cannot answer."""
+        ...
+
     def stats(self) -> dict[str, Any]: ...

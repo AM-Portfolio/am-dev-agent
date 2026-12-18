@@ -62,6 +62,7 @@ from am_dev_agent.shared.config import (
     enabled_backends,
     execution_mode,
     hub_sse_url,
+    max_auto_resumes,
 )
 from am_dev_agent.shared.errors import BadRequestError, ConflictError, NotFoundError
 from am_dev_agent.shared.logging_setup import get_logger
@@ -211,6 +212,7 @@ class CodingBackendRegistry:
 
         session_id = self._store.new_id()
         repo_name = (repo or "").strip() or None
+        priority = max(0, int(priority or 0))
         log.info(
             "start_session begin session_id=%s backend=%s repo=%s phase=%s autonomy=%s dry_run=%s",
             session_id,
@@ -240,9 +242,7 @@ class CodingBackendRegistry:
         # Phase F: admit into global FIFO first (fail closed on disk/queue max).
         # Lease still acquired at start today for worktree isolation; dequeue
         # spawn respects global parallel via spawn_queue.mark_running.
-        self.spawn_queue.admit(
-            session_id, repo=repo_name, priority=max(0, int(priority or 0))
-        )
+        self.spawn_queue.admit(session_id, repo=repo_name, priority=priority)
 
         if repo_name:
             self.lease.acquire(repo_name, session_id)
@@ -319,6 +319,7 @@ class CodingBackendRegistry:
                         "worktree collision — sessions must not share a working directory"
                     )
 
+        session.priority = priority
         self._seed_and_start_workflow(session, task_clean, interaction)
         if (
             not coding_dry_run()
@@ -417,15 +418,14 @@ class CodingBackendRegistry:
         priority: int,
     ) -> CodingSession:
         """Remote execution: persist `queued`, then admit; a worker Job runs the CLI."""
+        session.priority = priority  # every later re-admit (resume, requeue, reaper) reuses it
         self._seed_and_start_workflow(session, task_clean, interaction)
         session.logs.append("queued for a remote worker (DEV_AGENT_EXECUTION=remote)")
         session.updated_at = time.time()
         # Persist before admitting: a dispatcher in another replica must find the row.
         stored = self._store.put(session)
         try:
-            self.spawn_queue.admit(
-                session.id, repo=session.repo, priority=max(0, int(priority or 0))
-            )
+            self.spawn_queue.admit(session.id, repo=session.repo, priority=priority)
         except Exception as exc:
             self._store.patch(
                 session.id,
@@ -741,7 +741,7 @@ class CodingBackendRegistry:
         if execution_mode() == "remote":
             return self._requeue_remote_resume(session)
         if not coding_dry_run() and self.runtime.can_spawn(target):
-            self.spawn_queue.admit(session.id, repo=session.repo, priority=0)
+            self.spawn_queue.admit(session.id, repo=session.repo, priority=session.priority)
             self.spawn_queue.mark_running(session.id)
             self.runtime.spawn(
                 session,
@@ -757,7 +757,7 @@ class CodingBackendRegistry:
         session.logs.append("queued for a remote worker (resume)")
         stored = self._store.put(session)
         try:
-            self.spawn_queue.admit(session.id, repo=session.repo, priority=0)
+            self.spawn_queue.admit(session.id, repo=session.repo, priority=session.priority)
         except Exception as exc:
             self._store.patch(
                 session.id,
@@ -773,9 +773,16 @@ class CodingBackendRegistry:
 
         Dry-run sessions have no process by design and are left alone. In remote
         execution the CLI runs in worker pods, never in this process, so a missing local
-        process says nothing; the lease-driven reaper (Task 11) handles lost workers.
+        process says nothing: one reaper pass decides by the repo lease instead (and the
+        dispatch thread keeps running it).
         """
-        if coding_dry_run() or execution_mode() == "remote":
+        if execution_mode() == "remote":
+            from am_dev_agent.features.coordination import reaper
+
+            return reaper.reap_once(
+                self._store, self.lease, self, max_resumes=max_auto_resumes()
+            )
+        if coding_dry_run():
             return []
         paused: list[str] = []
         for s in self._store.list(limit=500):

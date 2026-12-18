@@ -127,6 +127,21 @@ def read_checkpoint(session_id: str) -> dict[str, Any] | None:
     return _checkpoint_store().read(session_id)
 
 
+def restamp_checkpoint(session: CodingSession, *, reason: str, detail: str | None) -> dict[str, Any]:
+    """Set why the run stopped on the last checkpoint, keeping its WIP commit and TODO.
+
+    For a stop recorded by someone other than the worker (the reaper): the worker's last
+    checkpoint says "autosave", which the handoff would report as the stop reason.
+    Without a checkpoint a fresh one is written (no WIP commit).
+    """
+    cp = read_checkpoint(session.id)
+    if cp is None:
+        return write_checkpoint(session, reason=reason, detail=detail, wip_sha=None)
+    data = {**cp, "reason": reason, "detail": detail, "at": time.time()}
+    _checkpoint_store().write(session.id, data)
+    return data
+
+
 def build_handoff(session: CodingSession, cp: dict[str, Any] | None) -> str:
     """Brief that tells the next agent where the previous one stopped."""
     cp = cp or {}

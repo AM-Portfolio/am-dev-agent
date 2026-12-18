@@ -164,3 +164,39 @@ def test_redis_down_acquire_raises_but_release_and_renew_do_not():
         lease.acquire("r", "a")
     lease.release("r", "a")  # swallowed
     assert lease.renew("r", "a") is False
+
+
+def test_owner_guards_renew_and_release(make_lease):
+    lease = make_lease()
+    lease.acquire("r", "s", owner="w1")
+    assert lease.renew("r", "s", owner="w1") is True
+    assert lease.renew("r", "s", owner="w0") is False
+    lease.release("r", "s", owner="w0")  # not the owner: no-op
+    assert [o.session_id for o in lease.occupants("r")] == ["s"]
+    assert lease.occupants("r")[0].owner == "w1"
+    lease.acquire("r", "s", owner="w1")  # idempotent for the same owner
+    with pytest.raises(BadRequestError):
+        lease.acquire("r", "s", owner="w2")  # another run of the same session
+    assert lease.renew("r", "s") is True  # owner None: unchecked (backwards compatible)
+    lease.release("r", "s", owner="w1")
+    assert lease.occupants("r") == []
+
+
+def test_lease_without_owner_still_works(make_lease):
+    lease = make_lease()
+    lease.acquire("r", "s")
+    assert lease.occupants("r")[0].owner is None
+    assert lease.renew("r", "s") is True
+    lease.release("r", "s")
+    assert lease.occupants("r") == []
+
+
+def test_stale_owner_cannot_renew_after_expiry_and_new_owner(redis_lease_factory):
+    lease = redis_lease_factory(ttl_sec=1)
+    lease.acquire("r", "s", owner="old")
+    time.sleep(1.2)
+    lease.acquire("r", "s", owner="new")  # expired: the new run takes it
+    assert lease.renew("r", "s", owner="old") is False
+    lease.release("r", "s", owner="old")
+    assert lease.renew("r", "s", owner="new") is True
+    assert lease.occupants("r")[0].owner == "new"

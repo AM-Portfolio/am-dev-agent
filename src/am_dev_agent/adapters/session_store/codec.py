@@ -94,6 +94,8 @@ def session_from_dict(data: dict[str, Any]) -> CodingSession:
         vendor_session_id=data.get("vendor_session_id"),
         pause_reason=data.get("pause_reason"),
         resume_count=int(data.get("resume_count") or 0),
+        priority=int(data.get("priority") or 0),
+        worker_id=data.get("worker_id"),
         op_running=data.get("op_running"),
         op_seq=int(data.get("op_seq") or 0),
         op_started_at=(
@@ -130,6 +132,8 @@ def session_to_dict(session: CodingSession) -> dict[str, Any]:
         "vendor_session_id": session.vendor_session_id,
         "pause_reason": session.pause_reason,
         "resume_count": session.resume_count,
+        "priority": session.priority,
+        "worker_id": session.worker_id,
         "op_running": session.op_running,
         "op_seq": session.op_seq,
         "op_started_at": session.op_started_at,

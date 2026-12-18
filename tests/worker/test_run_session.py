@@ -1532,3 +1532,112 @@ def test_cli_env_keeps_bedrock_region_and_profile_but_not_aws_keys():
     assert set(scrub_cli_env(env)) == {
         "CLAUDE_CODE_USE_BEDROCK", "AWS_REGION", "AWS_DEFAULT_REGION", "AWS_PROFILE",
     }
+
+
+# ---------------------------------------------------------------- lease owner (Task 11)
+
+
+class OwnerLease(MemoryRepoLease):
+    """Memory lease that records the owner of every call."""
+
+    def __init__(self) -> None:
+        super().__init__(max_parallel=3)
+        self.calls: list[tuple[str, str | None]] = []
+
+    def acquire(self, repo, session_id, owner=None):
+        self.calls.append(("acquire", owner))
+        return super().acquire(repo, session_id, owner=owner)
+
+    def renew(self, repo, session_id, owner=None):
+        self.calls.append(("renew", owner))
+        return super().renew(repo, session_id, owner=owner)
+
+    def release(self, repo, session_id, owner=None):
+        self.calls.append(("release", owner))
+        super().release(repo, session_id, owner=owner)
+
+
+def test_worker_uses_its_owner_on_acquire_renew_release(tmp_path, clock):
+    lease = OwnerLease()
+    deps = make_deps(tmp_path, clock, lease=lease, worker_id="dev-agent-code-w1",
+                     runtime=FakeCli(clock, duration=50))
+    assert run_session(SID, deps=deps) == EXIT_DONE
+    names = {name for name, _ in lease.calls}
+    assert names == {"acquire", "renew", "release"}
+    assert {owner for _, owner in lease.calls} == {"dev-agent-code-w1"}
+
+
+def test_worker_owner_falls_back_to_the_session_worker_id(tmp_path, clock):
+    lease = OwnerLease()
+    deps = make_deps(tmp_path, clock, lease=lease,
+                     session=queued_session(worker_id="dev-agent-code-w1-r2"))
+    assert run_session(SID, deps=deps) == EXIT_DONE
+    assert {owner for _, owner in lease.calls} == {"dev-agent-code-w1-r2"}
+
+
+class NewOwnerTakesOver(FakeCli):
+    """At t+10 the old lease is gone and the resumed run (another owner) holds it."""
+
+    def __init__(self, clock, lease) -> None:
+        super().__init__(clock, duration=500)
+        self.lease = lease
+        self.taken = False
+
+    def tick(self) -> None:
+        if not self.taken and self.clock() >= self.started + 10:
+            self.taken = True
+            MemoryRepoLease.release(self.lease, REPO, SID)
+            MemoryRepoLease.acquire(self.lease, REPO, SID, owner="dev-agent-code-w1-r1")
+
+
+def test_stale_worker_with_old_owner_cannot_renew_new_owners_lease(tmp_path, clock):
+    lease = OwnerLease()
+    cli = NewOwnerTakesOver(clock, lease)
+    deps = make_deps(tmp_path, clock, lease=lease, runtime=cli, worker_id="dev-agent-code-w1")
+    assert run_session(SID, deps=deps) == EXIT_LOST_LEASE
+    assert cli.killed
+    (rec,) = lease.occupants(REPO)
+    assert rec.owner == "dev-agent-code-w1-r1"  # the new run keeps its lease
+    assert ("release", "dev-agent-code-w1") not in lease.calls
+
+
+class PriorityQueue(FakeQueue):
+    def __init__(self) -> None:
+        super().__init__()
+        self.priorities: list[int] = []
+
+    def admit(self, session_id, *, repo=None, priority=0):
+        self.priorities.append(priority)
+        super().admit(session_id, repo=repo, priority=priority)
+
+
+def test_requeue_keeps_the_session_priority(tmp_path, clock):
+    queue = PriorityQueue()
+    deps = make_deps(tmp_path, clock, queue=queue, session=queued_session(priority=6),
+                     disk_free_bytes=lambda _p: 0)
+    assert run_session(SID, deps=deps) == EXIT_NOT_CLAIMABLE
+    assert deps.store.get(SID).status == "queued"
+    assert queue.priorities == [6]
+
+
+def test_job_manifest_sets_worker_id_once_from_the_session(monkeypatch):
+    from am_dev_agent.adapters.dispatch.job_manifest import (
+        WORKER_ENV_ALLOWLIST,
+        session_job_manifest,
+    )
+
+    assert "DEV_AGENT_WORKER_ID" in WORKER_ENV_ALLOWLIST
+    monkeypatch.setenv("DEV_AGENT_WORKER_ID", "api-own-value")  # never leaks into a Job
+    m = session_job_manifest(queued_session(resume_count=2, worker_id="dev-agent-code-w1-r2"))
+    env = m["spec"]["template"]["spec"]["containers"][0]["env"]
+    ids = [e["value"] for e in env if e["name"] == "DEV_AGENT_WORKER_ID"]
+    assert ids == ["dev-agent-code-w1-r2"] == [m["metadata"]["name"]]
+
+
+def test_late_job_of_an_earlier_run_does_not_claim(tmp_path, clock):
+    deps = make_deps(tmp_path, clock, worker_id="dev-agent-code-w1",
+                     session=queued_session(resume_count=1, worker_id="dev-agent-code-w1-r1"))
+    assert run_session(SID, deps=deps) == EXIT_NOT_CLAIMABLE
+    assert deps.store.get(SID).status == "queued"
+    assert deps.runtime.spawned == []
+    assert deps.queue.done == []  # the slot belongs to the new run

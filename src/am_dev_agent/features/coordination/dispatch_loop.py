@@ -7,6 +7,10 @@ failure after dequeue puts the item back in the queue (or pauses the session whe
 that fails), so nothing is lost and nothing is launched twice. A session whose launch
 keeps failing is paused (dispatch_failed) after DEV_AGENT_DISPATCH_MAX_ATTEMPTS tries,
 counted in the caller-owned `attempts` dict (per process, reset on success).
+
+The lease is taken with owner = the run's Job name, recorded on the session as
+`worker_id` (the Job passes it to the worker as DEV_AGENT_WORKER_ID), so a worker of an
+earlier run of the same session cannot renew or release this run's lease.
 """
 
 from __future__ import annotations
@@ -15,6 +19,7 @@ from enum import Enum
 from typing import Any
 
 from am_dev_agent.adapters.coding.op_marker import op_live, op_note
+from am_dev_agent.adapters.dispatch.job_manifest import session_job_name
 from am_dev_agent.adapters.queue.global_queue import QueueItem
 from am_dev_agent.shared.config import dispatch_max_attempts, repo_parallel_max
 from am_dev_agent.shared.errors import ConflictError, NotFoundError
@@ -110,31 +115,33 @@ def _launch(
             log.info("dispatch waits session_id=%s: %s", sid, op_note(session))
         queue.mark_done(sid)  # frees the running slot now; run_once re-admits after the pass
         return _Outcome.DEFERRED
+    owner = session_job_name(session)
     if item.repo:
         try:
-            leases.acquire(item.repo, sid)
+            leases.acquire(item.repo, sid, owner=owner)
         except Exception as exc:  # full (another replica won the slot) or Redis down
             log.info("dispatch lease denied session_id=%s repo=%s: %s", sid, item.repo, exc)
             _requeue(item, queue, store)
             return _Outcome.RETRY
     try:
         session = store.patch(
-            sid, {}, expect_status=_QUEUED, append_logs=["dispatch: launching worker"]
+            sid, {"worker_id": owner}, expect_status=_QUEUED,
+            append_logs=[f"dispatch: launching worker {owner}"],
         )
     except (ConflictError, NotFoundError) as exc:  # cancelled meanwhile
         log.info("dispatch skips session_id=%s: %s", sid, exc)
-        _release(leases, item)
+        _release(leases, item, owner)
         queue.mark_done(sid)
         return _Outcome.DROPPED
     except Exception:
         log.exception("dispatch store patch failed session_id=%s", sid)
-        _release(leases, item)
+        _release(leases, item, owner)
         _requeue(item, queue, store)
         return _Outcome.RETRY
     try:
         dispatcher.launch(session)
     except Exception as exc:
-        _release(leases, item)
+        _release(leases, item, owner)
         tries = attempts.get(sid, 0) + 1
         if tries >= dispatch_max_attempts():
             log.error("dispatch launch failed session_id=%s attempt=%s; pausing: %s", sid, tries, exc)
@@ -151,11 +158,11 @@ def _launch(
     return _Outcome.LAUNCHED
 
 
-def _release(leases: Any, item: QueueItem) -> None:
+def _release(leases: Any, item: QueueItem, owner: str | None = None) -> None:
     if not item.repo:
         return
     try:
-        leases.release(item.repo, item.session_id)
+        leases.release(item.repo, item.session_id, owner=owner)
     except Exception:
         log.exception("lease release failed session_id=%s; it will expire", item.session_id)
 

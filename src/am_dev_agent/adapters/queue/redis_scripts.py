@@ -62,6 +62,18 @@ redis.call('ZADD', KEYS[2], string.format('%.6f', now + tonumber(ARGV[2])), ARGV
 return 1
 """
 
+# KEYS: waiting, running. ARGV: session. 1 when waiting or holding a live running slot.
+# Read-only (no prelude): an expired running member counts as absent but is not removed.
+CONTAINS = """
+if redis.call('ZSCORE', KEYS[1], ARGV[1]) then return 1 end
+local exp = redis.call('ZSCORE', KEYS[2], ARGV[1])
+if not exp then return 0 end
+local t = redis.call('TIME')
+local now = tonumber(t[1]) + tonumber(t[2]) / 1000000
+if tonumber(exp) > now then return 1 end
+return 0
+"""
+
 # KEYS: waiting, running. Returns {waiting, live running}.
 COUNTS = PRELUDE + """
 return {redis.call('ZCARD', KEYS[1]), redis.call('ZCARD', KEYS[2])}

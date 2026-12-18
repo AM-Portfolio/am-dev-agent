@@ -118,6 +118,12 @@ class GlobalSpawnQueue:
         with self._lock:
             return session_id in self._running
 
+    def contains(self, session_id: str) -> bool:
+        with self._lock:
+            return session_id in self._running or any(
+                item.session_id == session_id for item in self._q
+            )
+
     def stats(self) -> dict[str, Any]:
         with self._lock:
             depth = len(self._q)

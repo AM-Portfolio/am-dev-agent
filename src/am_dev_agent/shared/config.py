@@ -348,6 +348,34 @@ def auto_resume_max() -> int:
     return _int_min("DEV_AGENT_AUTO_RESUME_MAX", 3, 0)
 
 
+def max_auto_resumes() -> int:
+    """Automatic resumes of a session after a lost worker; then it stays paused.
+
+    DEV_AGENT_MAX_AUTO_RESUMES (default 2); the older DEV_AGENT_AUTO_RESUME_MAX is read
+    when only it is set.
+    """
+    if env("DEV_AGENT_MAX_AUTO_RESUMES"):
+        return _int_min("DEV_AGENT_MAX_AUTO_RESUMES", 2, 0)
+    if env("DEV_AGENT_AUTO_RESUME_MAX"):
+        return _int_min("DEV_AGENT_AUTO_RESUME_MAX", 2, 0)
+    return 2
+
+
+def reap_interval_sec() -> float:
+    """Seconds between reaper passes on the dispatch thread (remote execution)."""
+    return _float_min("DEV_AGENT_REAP_INTERVAL_SEC", 15.0, 0.1)
+
+
+def reap_grace_sec() -> float:
+    """A running session without a lease is reaped only this long after its last write."""
+    return _float_min("DEV_AGENT_REAP_GRACE_SEC", 2.0 * lease_ttl_sec(), 0.0)
+
+
+def reap_queued_age_sec() -> float:
+    """A queued session in no queue set is re-admitted this long after its last write."""
+    return _float_min("DEV_AGENT_REAP_QUEUED_AGE_SEC", 120.0, 0.0)
+
+
 def autosave_sec() -> float:
     """Seconds between worker WIP commit + push of a dirty tree (work lost on pod death)."""
     return _float_min("DEV_AGENT_AUTOSAVE_SEC", 120.0, 10.0)
