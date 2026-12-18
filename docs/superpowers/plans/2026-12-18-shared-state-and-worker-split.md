@@ -23,8 +23,8 @@
 | 7 Repo source and VPS mirror | ✅ done |
 | 8 Execution mode and dispatcher | ✅ done |
 | 9 Detached worker | ✅ done |
-| 10 Remote-safe cancel, changes, rebase | 🔄 in progress |
-| 11 Reaper and auto-resume | ⏳ waiting |
+| 10 Remote-safe cancel, changes, rebase | ✅ done |
+| 11 Reaper and auto-resume | 🔄 in progress |
 | 12 Work item and code-enforced validators | ⏳ waiting |
 | 13 Workflow wiring and merge gate | ⏳ waiting |
 | 14 Deploy, docs and cleanup | ⏳ waiting |
@@ -271,7 +271,7 @@
 
 ### Task 10: Remote-safe cancel, changes and rebase
 
-**Status: 🔄 IN PROGRESS**
+**Status: ✅ DONE and reviewed** — commits a7d3ef8, 385d24c, c736fa0 (2 fix rounds).
 
 **Files:**
 - Modify: `src/am_dev_agent/adapters/coding/registry.py:689-720` (`cancel_session`), `src/am_dev_agent/adapters/merge/manager.py` (`refresh_changes`, `rebase`, cleanup paths that use `session.worktree_path`)
@@ -292,7 +292,7 @@
 
 ### Task 11: Reaper and automatic resume
 
-**Status: ⏳ waiting**
+**Status: 🔄 IN PROGRESS**
 
 **Files:**
 - Create: `src/am_dev_agent/features/coordination/reaper.py`
