@@ -27,7 +27,7 @@ env:
   DEV_AGENT_LEASE: "redis"
   DEV_AGENT_REDIS_DB: "5"
   DEV_AGENT_REDIS_KEY_PREFIX: "am-dev-agent-dev:"
-  DEV_AGENT_REPO_SOURCE: "mirror"
+  DEV_AGENT_REPO_SOURCE: "clone"
   DEV_AGENT_MIRROR_ROOT: "/mirror"
   DEV_AGENT_MIRROR_CLAIM: "am-dev-agent-mirror"
   DEV_AGENT_GIT_BASE_URL: "https://github.com/AM-Portfolio"
