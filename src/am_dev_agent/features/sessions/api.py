@@ -197,6 +197,12 @@ def approve_session(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT, detail=str(exc)
         ) from exc
+    coding.temporal.record_stage(
+        session.work_id or session.id,
+        stage="approval",
+        status="approved",
+        detail=f"by={_user.user_id}",
+    )
     log.info("approve_session session_id=%s by=%s status=%s", session_id, _user.user_id, session.status)
     return {"item": session.to_dict(), "approvedBy": _user.user_id}
 

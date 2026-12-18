@@ -149,6 +149,9 @@ def test_github_failure_webhook_assigns_p0_for_main_and_p1_for_develop(monkeypat
     assert r_feat.json()["status"] == "paused"
     assert r_feat.json()["pauseReason"] == "awaiting_approval"
     assert r_feat.json()["approvalRequired"] is True
+    assert r_feat.json()["mcpTool"] == "dev_agent_approve_session"
+    assert "/approve" in r_feat.json()["approveEndpoint"]
+    assert isinstance(r_feat.json()["notifiedChannels"], list)
 
     r_dev = client.post("/api/v1/dev-agent/webhooks/github-failure", json={
         "repo": "am-x", "branch": "develop", "sha": "222", "url": "https://gh/2",
