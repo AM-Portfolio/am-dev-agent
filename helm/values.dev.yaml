@@ -14,28 +14,38 @@ vault:
       path: "apps/data/dev/infra/postgres"
     redis:
       path: "apps/data/dev/infra/redis"
-env:
-  DEV_AGENT_BYPASS_AUTH: "0"
-  DEV_AGENT_PUBLIC_URL: "https://am-dev.asrax.in"
-  DEV_AGENT_MCP_HUB_SSE: "https://am-dev.asrax.in/hub/sse"
-  DEV_AGENT_CODING_DRY_RUN: "1"
-  DEV_AGENT_TEMPORAL_ENABLED: "1"
-  DEV_AGENT_EXECUTION: "remote"
-  DEV_AGENT_SESSION_STORE: "pg"
-  DEV_AGENT_EVENT_LOG: "pg"
-  DEV_AGENT_QUEUE: "redis"
-  DEV_AGENT_LEASE: "redis"
-  DEV_AGENT_REDIS_DB: "5"
-  DEV_AGENT_REDIS_KEY_PREFIX: "am-dev-agent-dev:"
-  DEV_AGENT_REPO_SOURCE: "clone"
-  DEV_AGENT_MIRROR_ROOT: "/mirror"
-  DEV_AGENT_MIRROR_CLAIM: "am-dev-agent-mirror"
-  DEV_AGENT_GIT_BASE_URL: "https://github.com/AM-Portfolio"
-  DEV_AGENT_WORKER_IMAGE: "ghcr.io/am-portfolio/am-dev-agent/am-dev-agent-worker:latest"
-  DEV_AGENT_WORKER_NAMESPACE: "am-apps-dev"
-  DEV_AGENT_WORKER_SERVICE_ACCOUNT: "am-backend-sa"
-  DEV_AGENT_WORKER_SECRET: "am-dev-agent-worker-secrets"
-  DEV_AGENT_WORKER_SECRET_NAME: "am-dev-agent-worker-secrets"
+    # Runtime settings live in Vault. Dev only: keep the block here, so other envs get no
+    # path-less entry. Every name below must exist at the path.
+    runtime:
+      path: "apps/data/dev/services/am-dev-agent"
+      mappings:
+        DEV_AGENT_PUBLIC_URL: "DEV_AGENT_PUBLIC_URL"
+        DEV_AGENT_MCP_HUB_SSE: "DEV_AGENT_MCP_HUB_SSE"
+        DEV_AGENT_TEMPORAL_ENABLED: "DEV_AGENT_TEMPORAL_ENABLED"
+        DEV_AGENT_EXECUTION: "DEV_AGENT_EXECUTION"
+        DEV_AGENT_SESSION_STORE: "DEV_AGENT_SESSION_STORE"
+        DEV_AGENT_EVENT_LOG: "DEV_AGENT_EVENT_LOG"
+        DEV_AGENT_QUEUE: "DEV_AGENT_QUEUE"
+        DEV_AGENT_LEASE: "DEV_AGENT_LEASE"
+        DEV_AGENT_REDIS_KEY_PREFIX: "DEV_AGENT_REDIS_KEY_PREFIX"
+        DEV_AGENT_REPO_SOURCE: "DEV_AGENT_REPO_SOURCE"
+        DEV_AGENT_MIRROR_ROOT: "DEV_AGENT_MIRROR_ROOT"
+        DEV_AGENT_MIRROR_PVC: "DEV_AGENT_MIRROR_PVC"
+        DEV_AGENT_GIT_BASE_URL: "DEV_AGENT_GIT_BASE_URL"
+        DEV_AGENT_WORKER_IMAGE: "DEV_AGENT_WORKER_IMAGE"
+        DEV_AGENT_WORKER_NAMESPACE: "DEV_AGENT_WORKER_NAMESPACE"
+        DEV_AGENT_CLI_HOME_PVC: "DEV_AGENT_CLI_HOME_PVC"
+        DEV_AGENT_WORKER_SECRET: "DEV_AGENT_WORKER_SECRET"
+
+# The API reads the mirror to decide whether a repo is ready to dispatch.
+extraVolumes:
+  - name: mirror
+    persistentVolumeClaim:
+      claimName: am-dev-agent-mirror
+extraVolumeMounts:
+  - name: mirror
+    mountPath: /mirror
+    readOnly: true
 
 # API stays under /api/v1/dev-agent (no prefix strip needed).
 ingress:

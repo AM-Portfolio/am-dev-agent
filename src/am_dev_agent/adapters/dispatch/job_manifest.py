@@ -28,6 +28,9 @@ log = get_logger("dispatch.manifest")
 WORKER_APP = "am-dev-agent-worker"
 MIRROR_APP = "am-dev-agent-mirror"
 WORKSPACE = "/workspace"
+# Claude refuses --dangerously-skip-permissions as root; 1000 is "node" in the login pod too.
+CLI_UID = 1000
+CLI_HOME = "/home/node"
 TTL_AFTER_FINISHED_SEC = 3600
 # Delivered only via secretKeyRef: (env name, optional?)
 SECRET_KEYS: tuple[tuple[str, bool], ...] = (
@@ -157,6 +160,25 @@ def _job(name: str, labels: dict[str, str], command: list[str], *, mirror_rw: bo
     }
 
 
+def _run_as_cli_user(manifest: dict[str, Any]) -> None:
+    """Session and op Jobs run unprivileged. The mirror Job writes the shared volume, so not it."""
+    manifest["spec"]["template"]["spec"]["securityContext"] = {
+        "runAsUser": CLI_UID, "runAsGroup": CLI_UID, "fsGroup": CLI_UID, "runAsNonRoot": True,
+    }
+
+
+def _mount_cli_home(manifest: dict[str, Any]) -> None:
+    """The volume holding the CLI's own login (deploy/dev-cli-worker.yaml), when configured."""
+    claim = env("DEV_AGENT_CLI_HOME_PVC")
+    if not claim:
+        return
+    spec = manifest["spec"]["template"]["spec"]
+    spec["volumes"].append({"name": "cli-home", "persistentVolumeClaim": {"claimName": claim}})
+    container = spec["containers"][0]
+    container["volumeMounts"].append({"name": "cli-home", "mountPath": CLI_HOME})
+    container["env"].append({"name": "HOME", "value": CLI_HOME})
+
+
 def session_job_name(session: Any) -> str:
     """One name per run: a resume gets its own, so a finished Job cannot block it.
 
@@ -178,6 +200,8 @@ def session_job_manifest(session: Any) -> dict[str, Any]:
         mirror_rw=False,
     )
     container = manifest["spec"]["template"]["spec"]["containers"][0]
+    _run_as_cli_user(manifest)
+    _mount_cli_home(manifest)
     owner = getattr(session, "worker_id", None) or name
     container["env"] = [e for e in container["env"] if e["name"] != "DEV_AGENT_WORKER_ID"]
     container["env"].append({"name": "DEV_AGENT_WORKER_ID", "value": owner})
@@ -196,6 +220,7 @@ def op_job_manifest(op: str, session_id: str, attempt: int = 0) -> dict[str, Any
         ["python", "-m", "am_dev_agent.worker.run_op", op, session_id, "--seq", str(seq)],
         mirror_rw=False,
     )
+    _run_as_cli_user(manifest)
     # Killed before its marker goes stale (OP_STALE_SEC): a taken-over op is never still running.
     manifest["spec"]["activeDeadlineSeconds"] = OP_JOB_DEADLINE_SEC
     return manifest

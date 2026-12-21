@@ -1,0 +1,50 @@
+# Dev CLI login pod: sign Claude Code in once; session Jobs mount the same home volume
+# (DEV_AGENT_CLI_HOME_PVC). No secrets here. Sessions can read and change that login and its settings.
+# Apply:  kubectl --kubeconfig ~/.asrax/kubeconfig.dev apply -f deploy/dev-cli-worker.yaml
+# Sign in: kubectl --kubeconfig ~/.asrax/kubeconfig.dev exec -it -n am-apps-dev deploy/am-dev-agent-cli-worker -- claude
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: am-dev-agent-cli-home
+  namespace: am-apps-dev
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: am-dev-agent-cli-worker
+  namespace: am-apps-dev
+  labels: {app: am-dev-agent-cli-worker}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: am-dev-agent-cli-worker}
+  template:
+    metadata:
+      labels: {app: am-dev-agent-cli-worker}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {runAsUser: 1000, runAsGroup: 1000, fsGroup: 1000}
+      containers:
+        - name: am-dev-agent-cli-worker
+          image: node:22-bookworm
+          env:
+            - {name: HOME, value: /home/node}
+            - {name: NPM_CONFIG_PREFIX, value: /home/node/.npm-global}
+            - {name: PATH, value: "/home/node/.npm-global/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}
+          command: ["/bin/sh", "-c"]
+          args:
+            - command -v claude >/dev/null || npm i -g @anthropic-ai/claude-code@2.1.354; echo READY; exec sleep infinity
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {cpu: "1", memory: 1Gi}
+          volumeMounts:
+            - {name: home, mountPath: /home/node}
+      volumes:
+        - name: home
+          persistentVolumeClaim: {claimName: am-dev-agent-cli-home}
