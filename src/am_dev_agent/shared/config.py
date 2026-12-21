@@ -238,6 +238,14 @@ def skills_catalog_root() -> Path:
     return (Path.home() / ".asrax" / "skills").resolve()
 
 
+def profiles_catalog_root() -> Path:
+    """Role profiles installed by amctl, next to the skills folder by default."""
+    raw = env("DEV_AGENT_PROFILES_ROOT")
+    if raw:
+        return Path(raw).expanduser().resolve()
+    return (skills_catalog_root().parent / "profiles").resolve()
+
+
 def _truthy(raw: str) -> bool:
     return raw.lower() in {"1", "true", "yes", "on"}
 

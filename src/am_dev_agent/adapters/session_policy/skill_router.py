@@ -6,6 +6,11 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from am_dev_agent.adapters.session_policy.profiles import (
+    MAX_PROFILE_SKILLS,
+    Profile,
+    pick_profile,
+)
 from am_dev_agent.shared.logging_setup import get_logger
 
 log = get_logger("skill_router")
@@ -93,6 +98,7 @@ _KNOWN_PHASES = frozenset(_PHASE_SKILLS.keys())
 class SkillSuggestion:
     phase: str
     suggested_skills: list[str]
+    profile: str | None = None
     matched_rules: list[str] = field(default_factory=list)
     unavailable: list[str] = field(default_factory=list)
     instruction: str = SKILL_ROUTING_INSTRUCTION
@@ -100,6 +106,7 @@ class SkillSuggestion:
     def to_dict(self) -> dict[str, Any]:
         return {
             "phase": self.phase,
+            "profile": self.profile,
             "suggestedSkills": list(self.suggested_skills),
             "matchedRules": list(self.matched_rules),
             "unavailable": list(self.unavailable),
@@ -123,6 +130,7 @@ def suggest_skills(
     phase: str | None = None,
     available: set[str] | None = None,
     extra_phase_skills: dict[str, list[str]] | None = None,
+    profiles: dict[str, Profile] | None = None,
 ) -> SkillSuggestion:
     """Combine phase pack + query keyword hits; optionally filter to available catalog."""
     ph = infer_phase(query, explicit_phase=phase)
@@ -153,6 +161,16 @@ def suggest_skills(
             for s in skills:
                 _add(s)
 
+    chosen = pick_profile(q, profiles) if profiles else None
+    if chosen is not None:
+        added = 0
+        for s in chosen.skills:
+            if added >= MAX_PROFILE_SKILLS:
+                break
+            if s.strip() and s.strip() not in seen:
+                _add(s)
+                added += 1
+
     unavailable: list[str] = []
     if available is not None:
         filtered: list[str] = []
@@ -173,6 +191,7 @@ def suggest_skills(
     return SkillSuggestion(
         phase=ph,
         suggested_skills=ordered,
+        profile=chosen.id if chosen else None,
         matched_rules=matched,
         unavailable=unavailable,
     )

@@ -46,6 +46,7 @@ from am_dev_agent.adapters.session_policy.policy import (
     resolve_ask,
 )
 from am_dev_agent.adapters.session_policy.catalog import list_available_skills
+from am_dev_agent.adapters.session_policy.profiles import load_profiles
 from am_dev_agent.adapters.session_policy.skill_router import suggest_skills
 from am_dev_agent.adapters.session_store.factory import build_session_store
 from am_dev_agent.adapters.session_store.memory import MemorySessionStore
@@ -381,11 +382,13 @@ class CodingBackendRegistry:
 
         catalog = list_available_skills()
         available = catalog if catalog else None
+        profiles = load_profiles()
         suggestion = suggest_skills(
             task_clean,
             phase=phase,  # None → infer from query keywords
             available=available,
             extra_phase_skills=skills,
+            profiles=profiles,
         )
         interaction = default_session_policy(
             autonomy=autonomy or default_autonomy(),
@@ -402,6 +405,7 @@ class CodingBackendRegistry:
             phase=interaction.phase,
             available=available,
             extra_phase_skills=interaction.skills,
+            profiles=profiles,
         )
         interaction.suggested_skills = list(suggestion.suggested_skills)
         interaction.unavailable_skills = list(suggestion.unavailable)
