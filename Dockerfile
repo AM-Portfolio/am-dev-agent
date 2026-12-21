@@ -19,6 +19,13 @@ COPY migrations/ migrations/
 COPY src/ src/
 RUN pip install --no-cache-dir ".[pg,redis,k8s,temporal,mcp]"
 
+# amctl catalog (skills, profiles, agents, rules...) staged into ./catalog by scripts/stage-catalog.sh.
+# Empty in CI builds; then the router simply has no catalog to filter against.
+COPY catalog/ /opt/asrax/
+
+ENV DEV_AGENT_SKILLS_ROOT=/opt/asrax/skills \
+    DEV_AGENT_PROFILES_ROOT=/opt/asrax/profiles
+
 ENV TZ=Asia/Kolkata \
     DEV_AGENT_HOST=0.0.0.0 \
     DEV_AGENT_PORT=8095

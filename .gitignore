@@ -23,3 +23,7 @@ Thumbs.db
 
 # Local process logs (DEV_AGENT_FILE_LOG=1)
 logs/
+
+# Skill/profile catalog staged from ~/.asrax at build time (scripts/stage-catalog.sh)
+catalog/*
+!catalog/.gitkeep
