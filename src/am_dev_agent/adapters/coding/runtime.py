@@ -12,6 +12,14 @@ from pathlib import Path
 from typing import Any
 
 from am_dev_agent.adapters.coding.prompt import build_prompt
+from am_dev_agent.adapters.coding.stream_detail import (
+    diff_stats,
+    head_sha,
+    merge_stats,
+    parse_skill_uses,
+    parse_work_summary,
+)
+from am_dev_agent.adapters.workflow.evidence import parse_todos
 from am_dev_agent.adapters.coding.ask_bridge import parse_ask_payload
 from am_dev_agent.adapters.coding.base import CodingSession, which_any
 from am_dev_agent.adapters.coding.limits import detect_limit
@@ -86,9 +94,7 @@ def _clip(text: str, limit: int = _MIRROR_MAX) -> str:
 
 
 def _stream_json_enabled() -> bool:
-    """stream-json only when file logging is on; DEV_AGENT_CLAUDE_STREAM_JSON=0 opts out."""
-    if not file_log_enabled():
-        return False
+    """On so skills and tools are seen; DEV_AGENT_CLAUDE_STREAM_JSON=0 opts out."""
     flag = os.environ.get("DEV_AGENT_CLAUDE_STREAM_JSON", "1").strip().lower()
     return flag not in {"0", "false", "no", "off"}
 
@@ -339,6 +345,22 @@ class CodingRuntime:
             session.id, {"type": "spawned", "pid": proc.pid, "backend": session.backend}
         )
 
+        if stream_json and session.used_skills is None:
+            session.used_skills = []
+        git_env = env  # `env` is reused below for the result envelope
+        start_sha = head_sha(cwd, env)
+        earlier_stats = dict(session.diff_stats)
+        sent_todos: list[dict[str, Any]] = []
+
+        def _tick_todos() -> None:
+            todos = [
+                {"text": text, "done": done}
+                for text, done in parse_todos(Path(cwd), session.slug or "")
+            ]
+            if todos and todos != sent_todos:
+                sent_todos[:] = todos
+                append_event(session.id, {"type": "todo", "items": todos})
+
         def _emit(text: str) -> None:
             append_event(session.id, {"type": "stdout", "line": text})
             session.logs.append(text)
@@ -383,6 +405,11 @@ class CodingRuntime:
                         _emit(text)
                         continue
                     parsed_any = True
+                    for name in parse_skill_uses(text):
+                        if name not in session.used_skills:
+                            session.used_skills.append(name)
+                    _tick_todos()
+                    session.work_summary = parse_work_summary(text) or session.work_summary
                     texts, tools = parsed
                     for name in tools:
                         log.info("coding tool session_id=%s name=%s", session.id, name)
@@ -410,6 +437,9 @@ class CodingRuntime:
                     ended_at,
                     duration,
                 )
+                _tick_todos()
+                if start_sha:
+                    session.diff_stats = merge_stats(earlier_stats, diff_stats(cwd, start_sha, git_env))
                 append_event(
                     session.id,
                     {"type": "spawn_exit", "code": code, "duration_sec": round(duration, 1)},

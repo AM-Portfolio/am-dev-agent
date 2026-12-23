@@ -61,6 +61,9 @@ class CodingSession:
     op_result: dict[str, Any] | None = None
     work_id: str | None = None
     docs_only: bool = False  # no approved design: commit and push only docs/
+    used_skills: list[str] | None = None  # None: not recorded (no stream to read)
+    diff_stats: dict[str, Any] = field(default_factory=dict)
+    work_summary: str = ""
     version: int = 0  # bumped by the store on every write (optimistic concurrency)
 
     def to_dict(self) -> dict[str, Any]:
@@ -111,6 +114,9 @@ class CodingSession:
             "phase": self.session_policy.phase,
             "suggestedSkills": list(self.session_policy.suggested_skills),
             "workId": self.work_id,
+            "usedSkills": self.used_skills,
+            "diffStats": self.diff_stats,
+            "workSummary": self.work_summary,
         }
 
 

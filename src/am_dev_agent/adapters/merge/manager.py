@@ -2,10 +2,17 @@
 
 from __future__ import annotations
 
+import os
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Protocol
 
+from am_dev_agent.worker.cli_env import scrub_cli_env
+from am_dev_agent.adapters.coding.stream_detail import diff_stats
+from am_dev_agent.adapters.workflow.engine import WorkflowEngine
+from am_dev_agent.adapters.workflow.progress import build_progress, work_sessions
+from am_dev_agent.adapters.workflow.summary import build_summary, render_markdown, summary_block, with_summary
+from am_dev_agent.adapters.workflow.stages import default_specs
 from am_dev_agent.adapters.change_tracker.overlap import OverlapClass, classify_overlap
 from am_dev_agent.adapters.change_tracker.tracker import ChangeSet, ChangeTracker
 from am_dev_agent.adapters.coding.base import CodingSession
@@ -104,11 +111,39 @@ class GhPrOpener:
             timeout=30,
             check=False,
         )
+        if proc.returncode != 0 and "already exists" in (proc.stderr or ""):
+            url = self._update_summary(full_repo, branch, body)
+            if url:
+                return url
         if proc.returncode != 0:
             raise BadRequestError(
                 f"gh pr create failed ({full_repo} {branch}->{base}): {(proc.stderr or proc.stdout).strip()[:200]}"
             )
         return proc.stdout.strip().splitlines()[-1].strip()
+
+    def _update_summary(self, repo: str, branch: str, body: str) -> str | None:
+        """Replace only our block in an open PR; what people wrote stays."""
+        import json
+        import subprocess
+
+        block = summary_block(body)
+        if block is None:
+            return None
+
+        def _gh(*args: str) -> Any:
+            return subprocess.run(
+                ["gh", "pr", *args, "--repo", repo],
+                capture_output=True, text=True, encoding="utf-8", timeout=30, check=False,
+            )
+
+        view = _gh("view", branch, "--json", "body,url")
+        if view.returncode != 0:
+            return None
+        current = json.loads(view.stdout)
+        edited = _gh("edit", branch, "--body", with_summary(current.get("body") or "", block))
+        if edited.returncode != 0:
+            log.warning("pr summary not updated %s %s: %s", repo, branch, edited.stderr.strip()[:200])
+        return current.get("url")
 
 
 def build_pr_opener() -> PrOpener:
@@ -200,6 +235,24 @@ class MergeManager:
                 }
             )
         return rows
+
+    def _add_summary(self, session: CodingSession, body: str) -> str:
+        """The stage table for the PR. A summary that cannot be built never blocks it."""
+        if self.work_store is None or not session.work_id:
+            return body
+        try:
+            item = self.work_store.get(session.work_id)
+            sessions = work_sessions(item, self.store, self.store.get)
+            sessions[session.id] = session
+            progress = build_progress(item, sessions, WorkflowEngine(default_specs()))
+            against = (
+                diff_stats(session.worktree_path, session.base_sha, scrub_cli_env(dict(os.environ)))
+                if session.worktree_path else {}
+            )
+            return with_summary(body, render_markdown(build_summary(progress, against_target=against)))
+        except Exception:  # noqa: BLE001
+            log.exception("pr summary failed session_id=%s", session.id)
+            return body
 
     def enqueue(self, session_id: str) -> CodingSession:
         session = self.store.get(session_id)
@@ -331,6 +384,7 @@ class MergeManager:
             f"Soft: {len(soft)} Hard: {len(hard)}\n"
             f"\nHuman merge only — agent must not merge.\n"
         )
+        body = self._add_summary(session, body)
         if not session.branch:
             raise BadRequestError("session has no branch (worktree missing)")
         url = self.pr_opener.open_pr(

@@ -65,9 +65,34 @@ def parse_open_todos(worktree: Path, slug: str) -> tuple[str, ...]:
     return tuple(open_items)
 
 
+_TODO_ITEM_RE = re.compile(r"^\s*[-*]\s*\[([ xX])\]\s*(.+?)\s*$")
+
+
+def parse_todos(worktree: Path, slug: str) -> tuple[tuple[str, bool], ...]:
+    """(text, done) for each task in docs/<slug>/TODO.md."""
+    text = _pack_text(worktree, slug, "TODO.md", 65536)
+    # Capped: the agent writes this file and the list goes into an event.
+    items: list[tuple[str, bool]] = []
+    size = 0
+    for line in text.splitlines():
+        if not (m := _TODO_ITEM_RE.match(line)):
+            continue
+        task = m.group(2)[:300]
+        size += len(task.encode("utf-8")) + 32
+        if len(items) == 200 or size > 48_000:  # an event holds 64 KiB
+            break
+        items.append((task, m.group(1) != " "))
+    return tuple(items)
+
+
 def read_design(worktree: Path, slug: str, *, limit: int = 65536) -> str:
-    """Text of docs/<slug>/PLAN.md, or "". The agent controls the worktree, and this
-    text is served by the API, so a path that leads outside it is refused."""
+    """Text of docs/<slug>/PLAN.md, or ""."""
+    return _pack_text(worktree, slug, "PLAN.md", limit)
+
+
+def _pack_text(worktree: Path, slug: str, name: str, limit: int) -> str:
+    """The agent controls the worktree, and this text is served by the API, so a path
+    that leads outside it is refused."""
     if not (slug or "").strip():
         return ""
     try:
@@ -75,12 +100,12 @@ def read_design(worktree: Path, slug: str, *, limit: int = 65536) -> str:
         docs = (root / "docs").resolve()
         if not docs.is_relative_to(root):
             return ""
-        path = (docs / slug / "PLAN.md").resolve()
+        path = (docs / slug / name).resolve()
         if not path.is_relative_to(docs) or not path.is_file():
             return ""
         return path.read_text(encoding="utf-8", errors="replace")[:limit]
     except OSError as exc:
-        log.warning("cannot read design for %s: %s", slug, exc)
+        log.warning("cannot read %s for %s: %s", name, slug, exc)
         return ""
 
 

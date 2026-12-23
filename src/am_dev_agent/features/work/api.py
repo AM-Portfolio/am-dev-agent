@@ -5,17 +5,22 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from am_dev_agent.adapters.coding.runtime import get_live_events
 from am_dev_agent.adapters.work_store.codec import work_item_to_dict
 from am_dev_agent.adapters.workflow.model import Launch, WorkItem
-from am_dev_agent.adapters.workflow.progress import design_snapshot
+from am_dev_agent.adapters.workflow.progress import build_progress, design_snapshot, work_sessions
 from am_dev_agent.adapters.workflow.service import (
     format_failure_addendum,
     request_design_changes,
     retrigger_stage,
     skip_stage,
 )
+from am_dev_agent.adapters.workflow.summary import build_summary, render_markdown
+from am_dev_agent.features.sessions import service
+from am_dev_agent.features.work.stream import work_frames
 from am_dev_agent.shared.auth import UserContext, caller_identity, require_mutate, require_read
 from am_dev_agent.shared.deps import AppDeps
 from am_dev_agent.shared.errors import (
@@ -117,6 +122,67 @@ def get_work(
     if item is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="work item not found")
     return {"item": _serialize(item)}
+
+
+def read_progress(
+    coding: Any, work_id: str, ticks: dict[str, tuple[int, Any]] | None = None
+) -> dict[str, Any]:
+    """`ticks` remembers how far each session's events were read, for a stream."""
+    item = coding.work_store.get(work_id)
+    if item is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="work item not found")
+    sessions = work_sessions(item, coding.store, coding.get_session)
+    return build_progress(
+        item, sessions, coding.workflow_engine, todos=_latest_todos(coding, sessions, {} if ticks is None else ticks)
+    )
+
+
+def _latest_todos(
+    coding: Any, sessions: dict[str, Any], ticks: dict[str, tuple[int, Any]]
+) -> list[dict[str, Any]] | None:
+    """Task ticks from the newest session that reported any. Reads only new events."""
+    for session in sorted(sessions.values(), key=lambda s: s.created_at, reverse=True):
+        seen, todos = ticks.get(session.id, (0, None))
+        for event in service.events(coding, session.id, after=seen):
+            seen += 1
+            if event.get("type") == "todo":
+                todos = event.get("items")
+        ticks[session.id] = (seen, todos)
+        if todos:
+            return todos
+    return None
+
+
+@router.get("/api/v1/dev-agent/work/{work_id}/progress")
+def get_progress(
+    work_id: str,
+    request: Request,
+    stream: bool = Query(False),
+    _user: UserContext = Depends(require_read),
+) -> Any:
+    coding = _deps(request).coding
+    snapshot = read_progress(coding, work_id)  # 404 before the stream opens
+    if not stream:
+        return snapshot
+    ticks: dict[str, tuple[int, Any]] = {}
+    frames = work_frames(
+        read_progress=lambda: read_progress(coding, work_id, ticks),
+        read_events=lambda sid, after: service.events(coding, sid, after=after),
+        live=get_live_events(),
+        cursor=request.headers.get("last-event-id", ""),
+        disconnected=request.is_disconnected,
+    )
+    return StreamingResponse(frames, media_type="text/event-stream")
+
+
+@router.get("/api/v1/dev-agent/work/{work_id}/summary")
+def get_summary(
+    work_id: str,
+    request: Request,
+    _user: UserContext = Depends(require_read),
+) -> dict[str, Any]:
+    summary = build_summary(read_progress(_deps(request).coding, work_id))
+    return {**summary, "markdown": render_markdown(summary)}
 
 
 @router.post("/api/v1/dev-agent/work/{work_id}/retrigger")
