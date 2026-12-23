@@ -14,11 +14,62 @@ from typing import Any
 from am_dev_agent.adapters.coding.ask_bridge import parse_ask_payload
 from am_dev_agent.adapters.coding.base import CodingSession, which_any
 from am_dev_agent.adapters.coding.limits import detect_limit
+from am_dev_agent.adapters.coding.vault_mcp_token import fetch_vault_mcp_token
 from am_dev_agent.adapters.session_policy import output_contract
 from am_dev_agent.shared.config import cache_dir, file_log_enabled, hub_sse_url
 from am_dev_agent.shared.logging_setup import get_logger
 
 log = get_logger("coding.runtime")
+
+
+SEED_MAX_CHARS = 12000
+
+# Cache dumps go first when the seed is over the cap; routing and contract never do.
+_DROPPABLE_SECTIONS = (
+    "## Asrax chat memory",
+    "## GitNexus",
+    "## Prior search",
+    "## Prior analysis",
+)
+
+
+def _split_sections(seed: str) -> list[str]:
+    """Split a seed into its top-level `## ` sections (head text is section 0)."""
+    sections: list[str] = []
+    current: list[str] = []
+    for line in seed.splitlines(keepends=True):
+        if line.startswith("## ") and current:
+            sections.append("".join(current))
+            current = []
+        current.append(line)
+    if current:
+        sections.append("".join(current))
+    return sections
+
+
+def _trim_seed(seed: str, cap: int = SEED_MAX_CHARS) -> str:
+    if len(seed) <= cap:
+        return seed
+    sections = _split_sections(seed)
+    for heading in _DROPPABLE_SECTIONS:
+        if sum(len(x) for x in sections) <= cap:
+            break
+        sections = [x for x in sections if not x.startswith(heading)]
+    return "".join(sections)
+
+
+def compose_prompt(session: CodingSession, resume_prompt: str | None) -> str:
+    """The text handed to the coding CLI.
+
+    A resume brief is sent as is (it already carries the task). A first run gets the
+    context seed (skill routing, work rules, output contract) followed by the task.
+    """
+    if resume_prompt:
+        return resume_prompt
+    seed = (session.context_seed or "").strip()
+    if not seed:
+        return session.task
+    return _trim_seed(seed).rstrip() + "\n\n## Task\n" + session.task
 
 
 def session_events_path(session_id: str) -> Path:
@@ -164,7 +215,7 @@ class CodingRuntime:
     ) -> SpawnHandle | None:
         """Start the CLI. `prompt` replaces the task (resume brief); `resume_id` is the
         vendor session id for Claude's native --resume."""
-        task = prompt or session.task
+        task = compose_prompt(session, prompt)
         if session.backend not in _SPAWNABLE:
             log.info(
                 "spawn skipped session_id=%s backend=%s reason=backend_not_spawnable",
@@ -199,11 +250,17 @@ class CodingRuntime:
         env = os.environ.copy()
         if hub_sse_url():  # prod has no Hub: do not hand the CLI a URL
             env["AM_MCP_HUB_SSE"] = hub_sse_url()
+            mcp_tok = fetch_vault_mcp_token()
+            if mcp_tok:
+                env["AM_MCP_HUB_TOKEN"] = mcp_tok
+            else:
+                env.pop("AM_MCP_HUB_TOKEN", None)
         else:
             env.pop("AM_MCP_HUB_SSE", None)
+            env.pop("AM_MCP_HUB_TOKEN", None)
         env["DEV_AGENT_SESSION_ID"] = session.id
         if session.context_seed:
-            env["DEV_AGENT_CONTEXT_SEED"] = session.context_seed[:12000]
+            env["DEV_AGENT_CONTEXT_SEED"] = session.context_seed[:SEED_MAX_CHARS]
 
         stream_json = False
         # Non-interactive: Claude/Gemini need -p or they open a TTY session.
@@ -250,6 +307,10 @@ class CodingRuntime:
             session_events_path(session.id),
             stream_json,
             started_at,
+        )
+        append_event(
+            session.id,
+            {"type": "prompt_sent", "chars": len(task), "prompt": task},
         )
         append_event(
             session.id,
