@@ -1,4 +1,4 @@
-# Dev CLI login pod: sign Claude Code in once; session Jobs mount the same home volume
+# Dev CLI login pod: amctl setup plus the CLI logins. Sign Claude Code in once; session Jobs mount the same home volume
 # (DEV_AGENT_CLI_HOME_PVC). No secrets here. Sessions can read and change that login and its settings.
 # Apply:  kubectl --kubeconfig ~/.asrax/kubeconfig.dev apply -f deploy/dev-cli-worker.yaml
 # Sign in: kubectl --kubeconfig ~/.asrax/kubeconfig.dev exec -it -n am-apps-dev deploy/am-dev-agent-cli-worker -- claude
@@ -32,14 +32,21 @@ spec:
       securityContext: {runAsUser: 1000, runAsGroup: 1000, fsGroup: 1000}
       containers:
         - name: am-dev-agent-cli-worker
-          image: node:22-bookworm
+          # deploy/cli-setup.Dockerfile: worker image plus amctl. Each start syncs skills, rules,
+          # agents and the dev MCP hub into the home volume that session Jobs mount.
+          image: ghcr.io/am-portfolio/am-dev-agent/am-dev-agent-cli:local-amctl
           env:
             - {name: HOME, value: /home/node}
-            - {name: NPM_CONFIG_PREFIX, value: /home/node/.npm-global}
-            - {name: PATH, value: "/home/node/.npm-global/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}
+            - {name: ENABLE_CLAUDEAI_MCP_SERVERS, value: "false"}
           command: ["/bin/sh", "-c"]
           args:
-            - command -v claude >/dev/null || npm i -g @anthropic-ai/claude-code@2.1.354; echo READY; exec sleep infinity
+            - |
+              python -m am_cli.main ai sync --ide claude --ide codex --ide gemini --ide antigravity --all \
+                || echo AMCTL-SYNC-FAILED
+              # Claude Code skips an entry that has a url but no type (amctl writes none). The oauth block is a
+              # client registered on dev identity, which needs an exact localhost redirect (not a secret).
+              python -c "import json,os; p=os.path.expanduser('~/.claude.json'); d=json.load(open(p)); [s.setdefault('type','http') for s in d.get('mcpServers',{}).values() if 'url' in s]; d.get('mcpServers',{}).get('am-mcp-hub-dev',{}).update(oauth={'clientId':'mcp_G3_9HZ8_Yl91DK5BqZMLvw','callbackPort':8765}); json.dump(d,open(p,'w'),indent=2)"
+              echo READY; exec sleep infinity
           resources:
             requests: {cpu: 50m, memory: 128Mi}
             limits: {cpu: "1", memory: 1Gi}

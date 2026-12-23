@@ -97,6 +97,8 @@ def test_cli_login_volume_is_mounted_only_into_session_jobs(monkeypatch) -> None
     mounts = session["spec"]["template"]["spec"]["containers"][0]["volumeMounts"]
     assert {"name": "cli-home", "mountPath": "/home/node"} in mounts
     assert _literal_env(session)["HOME"] == "/home/node"
+    # a subscription login would otherwise bring the owner's claude.ai connectors with it
+    assert _literal_env(session)["ENABLE_CLAUDEAI_MCP_SERVERS"] == "false"
     assert "cli-home" not in claims(op_job_manifest("push", "code-abc123"))
     assert "cli-home" not in claims(mirror_job_manifest("am-repo"))
 

@@ -177,6 +177,8 @@ def _mount_cli_home(manifest: dict[str, Any]) -> None:
     container = spec["containers"][0]
     container["volumeMounts"].append({"name": "cli-home", "mountPath": CLI_HOME})
     container["env"].append({"name": "HOME", "value": CLI_HOME})
+    # Never give an unattended session the login owner's claude.ai connectors (mail, drive, ...).
+    container["env"].append({"name": "ENABLE_CLAUDEAI_MCP_SERVERS", "value": "false"})
 
 
 def session_job_name(session: Any) -> str:
