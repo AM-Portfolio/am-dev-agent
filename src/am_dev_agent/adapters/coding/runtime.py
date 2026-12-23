@@ -451,7 +451,8 @@ def _pause(session: CodingSession, *, reason: str, detail: str | None) -> None:
 
     append_event(session.id, {"type": reason, "detail": detail})
     sha = checkpoint.wip_commit(
-        session.worktree_path, f"wip: {session.slug or session.id} paused ({reason})"
+        session.worktree_path, f"wip: {session.slug or session.id} paused ({reason})",
+        **({"docs_only": True} if session.docs_only else {}),
     )
     cp = checkpoint.write_checkpoint(session, reason=reason, detail=detail, wip_sha=sha)
     session.status = "paused"

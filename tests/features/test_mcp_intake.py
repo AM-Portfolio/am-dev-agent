@@ -104,7 +104,7 @@ def test_mcp_start_session_visible_on_rest(tmp_path) -> None:
     r = client.get(f"/api/v1/dev-agent/sessions/{sid}", headers=hdr)
     assert r.status_code == 200
     assert r.json()["item"]["id"] == sid
-    assert r.json()["item"]["task"] == "fix via mcp"
+    assert r.json()["item"]["task"].startswith("fix via mcp\n\nStage requirements (plan):")
 
     own = client.get("/api/v1/dev-agent/ownership", headers=hdr)
     assert own.status_code == 200

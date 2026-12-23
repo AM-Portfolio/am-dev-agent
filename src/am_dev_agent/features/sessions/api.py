@@ -16,7 +16,7 @@ from am_dev_agent.features.sessions.models import (
     StartCodingSessionBody,
     SubmitAskBody,
 )
-from am_dev_agent.shared.auth import UserContext, require_mutate, require_read
+from am_dev_agent.shared.auth import UserContext, caller_identity, require_mutate, require_read
 from am_dev_agent.shared.config import sse_idle_sec, sse_keepalive_sec
 from am_dev_agent.shared.deps import AppDeps
 from am_dev_agent.shared.errors import (
@@ -180,6 +180,10 @@ def approve_session(
     """Approve an awaiting_approval session so it is queued/launched."""
     coding = _deps(request).coding
     try:
+        current = coding.get_session(session_id)
+        if current is not None and coding.awaiting_design(current) is not None:
+            item = coding.approve_work_plan(current, by=caller_identity(_user))
+            return {"item": current.to_dict(), "workId": item.id, "approvedBy": _user.user_id}
         session = coding.resume_session(session_id)
     except GuardrailBlockedError as exc:
         raise HTTPException(
@@ -190,9 +194,12 @@ def approve_session(
             status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)
         ) from exc
     except BadRequestError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
-        ) from exc
+        code = (
+            status.HTTP_403_FORBIDDEN
+            if "only a human" in str(exc)
+            else status.HTTP_400_BAD_REQUEST
+        )
+        raise HTTPException(status_code=code, detail=str(exc)) from exc
     except ConflictError as exc:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT, detail=str(exc)
@@ -353,6 +360,19 @@ def cliq_session_action_execute(
     cur = coding.get_session(session_id)
     if cur is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="session not found")
+    if coding.awaiting_design(cur) is not None:
+        try:
+            coding.approve_work_plan(cur, by="human:cliq")
+        except (BadRequestError, ConflictError, GuardrailBlockedError) as exc:
+            return HTMLResponse(
+                f"<html><body style='font-family:system-ui;padding:32px'><h3>Cannot Approve</h3>"
+                f"<p>{escape(str(exc))}</p></body></html>",
+                status_code=status.HTTP_409_CONFLICT,
+            )
+        return HTMLResponse(
+            f"<html><body style='font-family:system-ui;padding:32px'><h3>Design approved</h3>"
+            f"<p>Implementation is starting for <b>{escape(cur.repo or '-')}</b> ({escape(cur.branch or '-')}).</p></body></html>"
+        )
     if cur.status in {"queued", "running"}:
         return HTMLResponse(
             f"<html><body style='font-family:system-ui;padding:32px'><h3>Already Approved</h3>"
@@ -361,12 +381,10 @@ def cliq_session_action_execute(
     try:
         if cur.status == "paused":
             session = coding.resume_session(session_id)
-        elif cur.work_id:
-            wi = coding.work_store.get(cur.work_id)
-            if wi is None:
-                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="work item not found")
-            session = coding.launch_work_stage(
-                wi, "implement", requester="cliq", backend=cur.backend
+        elif cur.work_id and getattr(coding.work_store.get(cur.work_id), "plan_approved_by", None):
+            return HTMLResponse(
+                f"<html><body style='font-family:system-ui;padding:32px'><h3>Already Approved</h3>"
+                f"<p><b>{escape(cur.repo or '-')}</b> ({escape(cur.branch or '-')}) has an approved design.</p></body></html>"
             )
         else:
             raise BadRequestError(f"session status={cur.status} cannot be approved")

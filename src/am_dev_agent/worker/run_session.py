@@ -47,8 +47,9 @@ from am_dev_agent.adapters.coding.checkpoint import (
 from am_dev_agent.adapters.coding.runtime import configure_event_log, pause_session
 from am_dev_agent.adapters.coding.session_fields import delta, draft
 from am_dev_agent.adapters.session_store.codec import session_from_dict, session_to_dict
+from am_dev_agent.adapters.coding.write_scope import limited_to_docs
 from am_dev_agent.adapters.work_store.factory import build_work_store
-from am_dev_agent.adapters.workflow.evidence import collect_evidence
+from am_dev_agent.adapters.workflow.evidence import collect_evidence, read_design
 from am_dev_agent.adapters.workflow.model import Launch, WorkItem
 from am_dev_agent.adapters.workflow.service import (
     VALID_STAGES,
@@ -446,10 +447,14 @@ class _SessionRun:
         work = self.work
         self._fence()
         if work.worktree_path:
-            self.saver.commit(work, "finished")
-            if self.saver.unpushed:
-                self.saver.push(work)
+            self.saver.finish(work)
             self.saver.refresh_changes(work)
+        if work.worktree_path and (work.session_policy.phase or "") == "plan":
+            # Kept on the session: the worktree does not outlive this Job.
+            text = read_design(Path(work.worktree_path), work.slug or "")
+            if text:
+                res = work.result if isinstance(work.result, dict) else {"kind": "plan"}
+                work.result = {**res, "design": text}
         if not self._lease_ours():
             return self._lost()
         self._unfence()
@@ -479,10 +484,6 @@ class _SessionRun:
             pr_url=work.pr_url,
         )
         autonomy = (work.session_policy.autonomy or "").strip().lower()
-        plan_gate = (
-            autonomy != "autonomous"
-            and work.session_policy.gates.get("plan") == "require_approval"
-        )
         auto = autonomy != "manual"
 
         def _launch(item: WorkItem, action: Launch) -> None:
@@ -513,20 +514,36 @@ class _SessionRun:
                 skills=dict(work.session_policy.skills),
             )
             nxt.priority = work.priority
+            nxt.docs_only = limited_to_docs(action.stage, item.repo, item)
             self.d.store.put(nxt)
             self.d.queue.admit(nxt.id, repo=nxt.repo, priority=nxt.priority)
 
         try:
-            advance_work_item(
+            before = self.d.work_store.get(work.work_id)
+            prior = before.stages.get(stage) if before is not None else None
+            first_finish = prior is None or self.sid not in prior.session_ids
+            action = advance_work_item(
                 work.work_id,
                 self.sid,
                 stage=stage,
                 evidence=evidence,
                 work_store=self.d.work_store,
-                plan_requires_approval=plan_gate,
                 auto_launch=auto,
                 launch_stage=_launch,
             )
+            if first_finish and stage == "plan" and getattr(action, "reason", "") == "awaiting_approval":
+                from am_dev_agent.adapters import notifications
+
+                item = self.d.work_store.get(work.work_id)
+                notifications.notify_design_waiting(
+                    session_id=self.sid,
+                    work_id=item.id,
+                    repo=item.repo,
+                    branch=item.branch,
+                    slug=item.slug,
+                    priority=work.priority,
+                    plan_result=evidence.plan_result,
+                )
         except Exception:  # noqa: BLE001 - never lose worker done exit on advance error
             log.exception("work item advance failed session_id=%s work_id=%s", self.sid, work.work_id)
 

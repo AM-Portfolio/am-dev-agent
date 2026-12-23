@@ -183,6 +183,12 @@ def dev_agent_approve_session(session_id: str) -> dict[str, Any]:
     """Approve a paused/awaiting_approval session (e.g. from CI failure) to run."""
     deps = get_deps()
     try:
+        current = deps.coding.get_session(session_id)
+        if current is not None and deps.coding.awaiting_design(current) is not None:
+            return {
+                "ok": False,
+                "error": "design approval needs a person: approve in the API or Cliq, not through MCP",
+            }
         session = deps.coding.resume_session(session_id)
     except (NotFoundError, BadRequestError) as exc:
         return {"ok": False, "error": str(exc)}

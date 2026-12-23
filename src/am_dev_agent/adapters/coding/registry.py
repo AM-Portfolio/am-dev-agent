@@ -14,6 +14,14 @@ from am_dev_agent.adapters.coding.codex import CodexAdapter
 from am_dev_agent.adapters.coding.hermes import HermesAdapter
 from am_dev_agent.adapters.coding.openhands import OpenHandsAdapter
 from am_dev_agent.adapters.coding.checkpoint import build_handoff, read_checkpoint, wip_commit
+from am_dev_agent.adapters.coding.write_scope import (
+    REFUSED,
+    docs_push_sha,
+    limited_to_docs,
+    local_git,
+    off_branch_note,
+    past_design,
+)
 from am_dev_agent.adapters.coding.op_marker import op_live, op_note
 from am_dev_agent.adapters.coding.remote_session import new_remote_session
 from am_dev_agent.adapters.coding.session_fields import delta, draft
@@ -58,14 +66,23 @@ from am_dev_agent.adapters.temporal.coordinator import (
 from am_dev_agent.adapters.work_store.factory import build_work_store
 from am_dev_agent.adapters.work_store.port import WorkItemStorePort
 from am_dev_agent.adapters.workflow.engine import WorkflowEngine
-from am_dev_agent.adapters.workflow.evidence import collect_evidence
-from am_dev_agent.adapters.workflow.model import Action, Evidence, Launch, Stage, WorkItem
+from am_dev_agent.adapters.workflow.evidence import collect_evidence, read_design
+from am_dev_agent.adapters.workflow.model import (
+    Action,
+    Done,
+    Evidence,
+    Launch,
+    Stage,
+    WorkItem,
+)
 from am_dev_agent.adapters.workflow.service import (
     VALID_STAGES,
     advance_work_item,
+    approve_plan,
     build_stage_task,
     format_failure_addendum,
     get_or_create_work_item,
+    stage_instruction,
 )
 from am_dev_agent.adapters.workflow.stages import default_specs
 from am_dev_agent.shared.config import (
@@ -89,6 +106,9 @@ _LIVE_STATUSES = frozenset({"queued", "running", "waiting_for_user", "paused"})
 _WAITING = frozenset({"waiting_for_user"})
 _WORKER_ALIVE = frozenset({"running", "waiting_for_user"})  # remote: a worker pod owns these
 _CANCEL_TRIES = 3
+# Phases a caller may name without an approved design; every other one needs it.
+_NO_DESIGN_PHASES = frozenset({"plan", "analysis", "review"})
+_DESIGN_FIRST_NOTE = "no approved design: the {phase} request runs as plan first"
 
 
 class CodingBackendRegistry:
@@ -145,24 +165,50 @@ class CodingBackendRegistry:
             and session.status not in {"cancelled", "paused"}
         ):
             self._commit_and_push_phase(session)
+        self._attach_design(session)
         stored = self._store.put(session)
         if stored.work_id and stored.status not in {"cancelled", "paused"}:
             self._advance_on_finish(stored)
+
+    def _attach_design(self, session: CodingSession) -> None:
+        """Keep the plan's text on the session: the worktree may not outlive it."""
+        if (session.session_policy.phase or "") != "plan" or not session.worktree_path:
+            return
+        text = read_design(Path(session.worktree_path), session.slug or "")
+        if text:
+            res = session.result if isinstance(session.result, dict) else {"kind": "plan"}
+            session.result = {**res, "design": text}
 
     def _commit_and_push_phase(self, session: CodingSession) -> None:
         import subprocess
 
         phase = (session.session_policy.phase or "phase").strip().lower()
         try:
-            wip_commit(session.worktree_path, f"wip({phase}): session {session.id}")
+            wip_commit(
+                session.worktree_path, f"wip({phase}): session {session.id}",
+                **({"docs_only": True} if session.docs_only else {}),
+            )
         except Exception as exc:  # noqa: BLE001 - best-effort phase commit
             log.warning("phase commit failed session_id=%s: %s", session.id, exc)
         branch = (session.branch or "").strip()
         if not branch or branch in {"main", "master", "develop"}:
             return
+        source = branch
+        if session.docs_only:
+            run = local_git(str(session.worktree_path))
+            note = off_branch_note(run, branch)
+            if note:
+                session.logs.append(note)
+            sha = docs_push_sha(run, branch, session.base_sha)
+            if sha is None:
+                session.logs.append(REFUSED)
+                log.warning("%s session_id=%s", REFUSED, session.id)
+                return
+            source = f"{sha}:refs/heads/{branch}"
         try:
             subprocess.run(
-                ["git", "-C", str(session.worktree_path), "push", "-u", "origin", branch],
+                ["git", "-C", str(session.worktree_path), "push",
+                 *([] if session.docs_only else ["-u"]), "origin", source],
                 capture_output=True,
                 text=True,
                 timeout=30,
@@ -210,10 +256,6 @@ class CodingBackendRegistry:
         if stage not in VALID_STAGES:
             return None
         autonomy = (session.session_policy.autonomy or "").strip().lower()
-        plan_gate = (
-            autonomy != "autonomous"
-            and session.session_policy.gates.get("plan") == "require_approval"
-        )
         auto = autonomy != "manual"
 
         def _launch(item: WorkItem, action: Launch) -> None:
@@ -225,6 +267,10 @@ class CodingBackendRegistry:
                 addendum=format_failure_addendum(action.stage, action.failures),
             )
 
+        before = self.work_store.get(session.work_id)
+        prior = before.stages.get(stage) if before is not None else None
+        first_finish = prior is None or session.id not in prior.session_ids
+
         action = advance_work_item(
             session.work_id,
             session.id,
@@ -232,7 +278,6 @@ class CodingBackendRegistry:
             evidence=evidence,
             work_store=self.work_store,
             engine=self.workflow_engine,
-            plan_requires_approval=plan_gate,
             auto_launch=auto,
             launch_stage=_launch,
         )
@@ -252,29 +297,50 @@ class CodingBackendRegistry:
                     status="completed",
                     detail=f"work={item.id}",
                 )
-            elif (
-                type(action).__name__ == "Wait"
-                and getattr(action, "reason", "") == "awaiting_approval"
-            ):
-                from am_dev_agent.adapters.notifications import notify_approval_needed
+            elif first_finish and stage == "plan" and getattr(action, "reason", "") == "awaiting_approval":
+                from am_dev_agent.adapters import notifications
 
-                plan_summary = ""
-                if isinstance(evidence.plan_result, dict):
-                    plan_obj = evidence.plan_result.get("plan") or evidence.plan_result
-                    if isinstance(plan_obj, dict):
-                        plan_summary = str(plan_obj.get("summary") or "")
-                notify_approval_needed(
+                notifications.notify_design_waiting(
                     session_id=session.id,
                     work_id=item.id,
                     repo=item.repo,
                     branch=item.branch,
-                    sha="latest",
-                    run_url="",
-                    priority_label=f"P{0 if session.priority >= 100 else 1 if session.priority >= 50 else 2}",
-                    summary=plan_summary or f"Plan completed for {item.slug}; ready for review.",
-                    review_url=evidence.pr_url or "",
+                    slug=item.slug,
+                    priority=session.priority,
+                    plan_result=evidence.plan_result,
                 )
         return action
+
+    def awaiting_design(self, session: CodingSession) -> WorkItem | None:
+        """The session's work item, if its design is waiting for a person."""
+        item = self.work_store.get(session.work_id) if session.work_id else None
+        plan = item.stages.get("plan") if item is not None else None
+        # Only the session that wrote the plan stands for the design; a CI or other
+        # session sharing the work item keeps its own approve/resume.
+        if plan is None or plan.session_ids[-1:] != [session.id]:
+            return None
+        action = self.workflow_engine.next_action(item)
+        return item if getattr(action, "reason", "") == "awaiting_approval" else None
+
+    def approve_work_plan(self, session: CodingSession, *, by: str) -> WorkItem:
+        """Record a person's design approval and launch implement."""
+
+        def _launch(item: WorkItem, action: Launch) -> None:
+            self.launch_work_stage(
+                item, action.stage, requester=session.requester, backend=session.backend
+            )
+
+        item = approve_plan(
+            session.work_id or "",
+            by=by,
+            work_store=self.work_store,
+            engine=self.workflow_engine,
+            launch_stage=_launch,
+        )
+        self.temporal.record_stage(
+            item.id, stage="approval", status="approved", detail=f"by={by}"
+        )
+        return item
 
     def launch_work_stage(
         self,
@@ -390,9 +456,16 @@ class CodingBackendRegistry:
             extra_phase_skills=skills,
             profiles=profiles,
         )
+        requested_phase = (phase or suggestion.phase or "implement").strip().lower()
+        # Only a phase the caller named can skip the design check: task keywords are not a promise,
+        # and an unknown phase name would otherwise turn into implement.
+        explicit = (phase or "").strip().lower()
+        design_needed = explicit not in _NO_DESIGN_PHASES and self._needs_design(
+            task=task_clean, repo=(repo or "").strip(), slug=slug, work_id=work_id
+        )
         interaction = default_session_policy(
             autonomy=autonomy or default_autonomy(),
-            phase=phase or suggestion.phase,
+            phase="plan" if design_needed else requested_phase,
             wait_timeout_sec=wait_timeout_sec
             if wait_timeout_sec is not None
             else ask_wait_timeout_sec(),
@@ -443,6 +516,14 @@ class CodingBackendRegistry:
             active_sessions=active_count,
         )
 
+        # Added after the duplicate-work check, which compares the caller's own task.
+        if design_needed:
+            slug = effective_slug
+            task_clean = (
+                f"{task_clean}\n\nStage requirements (plan): "
+                f"{stage_instruction('plan', effective_slug)}"
+            )
+
         if execution_mode() == "remote":
             session = new_remote_session(
                 session_id=session_id,
@@ -465,6 +546,9 @@ class CodingBackendRegistry:
                 if repo_name
                 else None
             )
+            if design_needed:
+                session.logs.append(_DESIGN_FIRST_NOTE.format(phase=requested_phase))
+            self._limit_writes(session, interaction.phase)
             return self._queue_remote(session, task_clean, interaction, priority)
 
         # Phase F: admit into global FIFO first (fail closed on disk/queue max).
@@ -561,6 +645,9 @@ class CodingBackendRegistry:
                 slug=item_slug,
                 branch=item_branch,
             ).id
+        if design_needed:
+            session.logs.append(_DESIGN_FIRST_NOTE.format(phase=requested_phase))
+        self._limit_writes(session, interaction.phase)
         self._seed_and_start_workflow(session, task_clean, interaction)
         if (
             not coding_dry_run()
@@ -650,6 +737,51 @@ class CodingBackendRegistry:
                 "phase": interaction.phase,
             },
         )
+
+    def _require_design_to_resume(self, session: CodingSession) -> None:
+        """A code session paused before the gate existed must not slip past it."""
+        phase = (session.session_policy.phase or "").strip().lower()
+        if phase in _NO_DESIGN_PHASES or not session.repo or not session.work_id:
+            return
+        item = self.work_store.get(session.work_id)
+        if item is None:
+            return
+        if past_design(item):
+            return
+        raise BadRequestError(f"cannot resume: the design for work {item.id} is not approved")
+
+    def _limit_writes(self, session: CodingSession, phase: str) -> None:
+        item = self.work_store.get(session.work_id) if session.work_id else None
+        session.docs_only = limited_to_docs(phase, session.repo, item)
+
+    def _needs_design(
+        self, *, task: str, repo: str, slug: str | None, work_id: str | None
+    ) -> bool:
+        """True when a code-writing request must be turned into a plan first.
+
+        Raises while a design is waiting for approval: a second plan would be ignored.
+        """
+        if not repo:
+            return False
+        item = self.work_store.get(work_id) if work_id else None
+        if item is None:
+            key = slug or derive_slug(task, slug, kind=kind_for(task))
+            item = self.work_store.get_by_key(repo, key)
+        if item is None:
+            return True
+        if isinstance(self.workflow_engine.next_action(item), Done):
+            raise BadRequestError(
+                f"work {item.id} is already finished; start new work with a new slug"
+            )
+        plan = item.stages.get("plan")
+        status = plan.status if plan is not None else "pending"
+        if past_design(item):
+            return False
+        if status == "passed":
+            raise BadRequestError(
+                f"the design for work {item.id} is waiting for approval; approve it first"
+            )
+        return True
 
     def _queue_remote(
         self,
@@ -926,6 +1058,7 @@ class CodingBackendRegistry:
             raise NotFoundError("not found")
         if session.status != "paused":
             raise BadRequestError(f"only a paused session can resume (status={session.status})")
+        self._require_design_to_resume(session)
         if op_live(session):  # the op rewrites the branch the worker would push to
             raise BadRequestError(f"cannot resume: {op_note(session)}; resume after it finishes")
         target = (backend or session.backend).strip()

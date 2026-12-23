@@ -9,12 +9,14 @@ from pydantic import BaseModel, Field
 
 from am_dev_agent.adapters.work_store.codec import work_item_to_dict
 from am_dev_agent.adapters.workflow.model import Launch, WorkItem
+from am_dev_agent.adapters.workflow.progress import design_snapshot
 from am_dev_agent.adapters.workflow.service import (
     format_failure_addendum,
+    request_design_changes,
     retrigger_stage,
     skip_stage,
 )
-from am_dev_agent.shared.auth import UserContext, require_mutate, require_read
+from am_dev_agent.shared.auth import UserContext, caller_identity, require_mutate, require_read
 from am_dev_agent.shared.deps import AppDeps
 from am_dev_agent.shared.errors import (
     BadRequestError,
@@ -48,16 +50,6 @@ def _http(exc: Exception) -> HTTPException:
     return HTTPException(status_code=500, detail=str(exc))
 
 
-def _caller_identity(user: UserContext) -> str:
-    uid = (user.user_id or "").strip()
-    lower = uid.lower()
-    if lower == "system" or lower.startswith(("agent", "bot", "svc:", "service:")):
-        return uid
-    if lower.startswith("human:"):
-        return uid
-    return f"human:{uid}"
-
-
 class RetriggerBody(BaseModel):
     stage: str = Field(..., min_length=1)
 
@@ -65,6 +57,10 @@ class RetriggerBody(BaseModel):
 class SkipBody(BaseModel):
     stage: str = Field(..., min_length=1)
     reason: str = Field(..., min_length=1)
+
+
+class DesignChangesBody(BaseModel):
+    feedback: str = Field(..., min_length=1, max_length=8000)
 
 
 def _serialize(item: WorkItem) -> dict[str, Any]:
@@ -165,8 +161,56 @@ def skip_work_stage(
             work_id,
             body.stage,
             reason=body.reason,
-            by=_caller_identity(user),
+            by=caller_identity(user),
             work_store=coding.work_store,
+        )
+    except (NotFoundError, BadRequestError, ConflictError, GuardrailBlockedError) as exc:
+        raise _http(exc) from exc
+    return {"item": _serialize(item)}
+
+
+@router.get("/api/v1/dev-agent/work/{work_id}/design")
+def get_design(
+    work_id: str,
+    request: Request,
+    _user: UserContext = Depends(require_read),
+) -> dict[str, Any]:
+    coding = _deps(request).coding
+    item = coding.work_store.get(work_id)
+    if item is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="work item not found")
+    return design_snapshot(item, coding.get_session)
+
+
+@router.post("/api/v1/dev-agent/work/{work_id}/design/changes")
+def change_design(
+    work_id: str,
+    body: DesignChangesBody,
+    request: Request,
+    user: UserContext = Depends(require_mutate),
+) -> dict[str, Any]:
+    coding = _deps(request).coding
+
+    def _launch(item: WorkItem, action: Launch) -> None:
+        feedback = action.failures[0].message
+        coding.launch_work_stage(
+            item,
+            action.stage,
+            requester=user.user_id,
+            addendum=(
+                f"\n\nThe reviewer asked for changes to the design:\n{feedback}\n"
+                "Update PLAN.md and TODO.md."
+            ),
+        )
+
+    try:
+        item = request_design_changes(
+            work_id,
+            by=caller_identity(user),
+            feedback=body.feedback,
+            work_store=coding.work_store,
+            engine=coding.workflow_engine,
+            launch_stage=_launch,
         )
     except (NotFoundError, BadRequestError, ConflictError, GuardrailBlockedError) as exc:
         raise _http(exc) from exc

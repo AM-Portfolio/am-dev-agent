@@ -13,13 +13,14 @@ log = get_logger("session_policy")
 
 Autonomy = Literal["ask_always", "recommend", "autonomous"]
 Phase = Literal[
-    "plan", "analysis", "implement", "write", "build", "test", "review", "merge"
+    "plan", "analysis", "implement", "write", "build", "test", "review", "pr", "deploy",
+    "merge",
 ]
 Gate = Literal["require_approval", "auto_with_recommended", "human_only"]
 
 _VALID_AUTONOMY = frozenset({"ask_always", "recommend", "autonomous"})
 _VALID_PHASE = frozenset(
-    {"plan", "analysis", "implement", "write", "build", "test", "review", "merge"}
+    {"plan", "analysis", "implement", "write", "build", "test", "review", "pr", "deploy", "merge"}
 )
 _VALID_GATE = frozenset(
     {"require_approval", "auto_with_recommended", "human_only"}
@@ -35,6 +36,8 @@ _DEFAULT_GATES: dict[str, Gate] = {
     "build": "auto_with_recommended",
     "test": "auto_with_recommended",
     "review": "require_approval",
+    "pr": "auto_with_recommended",
+    "deploy": "auto_with_recommended",
     "merge": "human_only",
 }
 

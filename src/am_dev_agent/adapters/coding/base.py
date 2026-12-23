@@ -60,6 +60,7 @@ class CodingSession:
     op_started_at: float | None = None
     op_result: dict[str, Any] | None = None
     work_id: str | None = None
+    docs_only: bool = False  # no approved design: commit and push only docs/
     version: int = 0  # bumped by the store on every write (optimistic concurrency)
 
     def to_dict(self) -> dict[str, Any]:

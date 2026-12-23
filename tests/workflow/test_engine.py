@@ -22,7 +22,7 @@ from am_dev_agent.shared.errors import BadRequestError
 
 GOOD = Evidence(
     commits_ahead=1,
-    changed_files=("a.py",),
+    changed_files=("docs/s/PLAN.md",),
     todo_open=(),
     plan_result={"plan": {"todo": [{"text": "t", "done": False}]}},
     review_result={"review": {"verdict": "approve", "findings": []}},
@@ -55,6 +55,8 @@ def item(engine):
 def pass_through(engine, item, *stages):
     for i, stage in enumerate(stages):
         item = engine.record(item, stage, GOOD, session_id=f"pass-{stage}-{i}")
+        if stage == "plan":
+            item = engine.approve_plan(item, by="human:test")
     return item
 
 

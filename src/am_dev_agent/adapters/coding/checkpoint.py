@@ -18,6 +18,7 @@ from am_dev_agent.adapters.checkpoint_store.factory import build_checkpoint_stor
 from am_dev_agent.adapters.checkpoint_store.port import CheckpointStorePort
 from am_dev_agent.adapters.coding.base import CodingSession
 from am_dev_agent.adapters.coding.runtime import event_count
+from am_dev_agent.adapters.coding.write_scope import DOCS
 from am_dev_agent.shared.logging_setup import get_logger
 
 log = get_logger("coding.checkpoint")
@@ -73,15 +74,16 @@ def _git(worktree: str, *args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def wip_commit(worktree: str | None, message: str) -> str | None:
-    """Commit everything in the worktree locally (never pushed). Returns the sha or None."""
+def wip_commit(worktree: str | None, message: str, *, docs_only: bool = False) -> str | None:
+    """Commit everything (or only docs/) locally, never pushed. Returns the sha or None."""
     if not worktree or not Path(worktree).is_dir():
         return None
     try:
-        if not _git(worktree, "status", "--porcelain").stdout.strip():
+        only = ("--", DOCS) if docs_only else ()
+        if not _git(worktree, "status", "--porcelain", *only).stdout.strip():
             return None
-        _git(worktree, "add", "-A")
-        done = _git(worktree, "commit", "-m", message)
+        _git(worktree, "add", "-A", *only)
+        done = _git(worktree, "commit", "-m", message, *only)
         if done.returncode != 0:
             log.warning("wip commit failed worktree=%s err=%s", worktree, done.stderr[-200:])
             return None

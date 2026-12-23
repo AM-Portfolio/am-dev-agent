@@ -72,6 +72,8 @@ class WorkItem:
     version: int
     created_at: float
     updated_at: float
+    # "human:<user>" who approved the design; None until approved.
+    plan_approved_by: str | None = None
 
 
 @dataclass(frozen=True)
@@ -83,6 +85,7 @@ class Launch:
 @dataclass(frozen=True)
 class Wait:
     stage: Stage
+    reason: str = ""
 
 
 @dataclass(frozen=True)

@@ -47,7 +47,7 @@ def count_commits_ahead(worktree: Path, base_sha: str) -> int:
 def list_changed_files(worktree: Path, base_sha: str) -> tuple[str, ...]:
     if not (base_sha or "").strip():
         return ()
-    rc, lines = _git_lines(worktree, "diff", "--name-only", f"{base_sha}..HEAD")
+    rc, lines = _git_lines(worktree, "diff", "--name-only", "--no-renames", f"{base_sha}..HEAD")
     return tuple(lines) if rc == 0 else ()
 
 
@@ -63,6 +63,25 @@ def parse_open_todos(worktree: Path, slug: str) -> tuple[str, ...]:
         if m:
             open_items.append(m.group(1))
     return tuple(open_items)
+
+
+def read_design(worktree: Path, slug: str, *, limit: int = 65536) -> str:
+    """Text of docs/<slug>/PLAN.md, or "". The agent controls the worktree, and this
+    text is served by the API, so a path that leads outside it is refused."""
+    if not (slug or "").strip():
+        return ""
+    try:
+        root = worktree.resolve()
+        docs = (root / "docs").resolve()
+        if not docs.is_relative_to(root):
+            return ""
+        path = (docs / slug / "PLAN.md").resolve()
+        if not path.is_relative_to(docs) or not path.is_file():
+            return ""
+        return path.read_text(encoding="utf-8", errors="replace")[:limit]
+    except OSError as exc:
+        log.warning("cannot read design for %s: %s", slug, exc)
+        return ""
 
 
 def run_check_command(

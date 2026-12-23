@@ -103,6 +103,10 @@ def session_from_dict(data: dict[str, Any]) -> CodingSession:
         ),
         op_result=data.get("op_result"),
         work_id=data.get("work_id"),
+        docs_only=bool(data.get(
+            "docs_only",
+            (data.get("session_policy") or {}).get("phase") in {"plan", "analysis", "review"}
+        )),
         version=int(data.get("version") or 0),
     )
 
@@ -162,5 +166,6 @@ def session_to_dict(session: CodingSession) -> dict[str, Any]:
         "pending_prompt": pending,
         "last_answer": session.last_answer,
         "work_id": session.work_id,
+        "docs_only": session.docs_only,
         "version": session.version,
     }
