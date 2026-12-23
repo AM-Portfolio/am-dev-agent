@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from am_dev_agent.adapters.coding.prompt import build_prompt
 from am_dev_agent.adapters.coding.ask_bridge import parse_ask_payload
 from am_dev_agent.adapters.coding.base import CodingSession, which_any
 from am_dev_agent.adapters.coding.limits import detect_limit
@@ -184,6 +185,9 @@ class CodingRuntime:
         """Start the CLI. `prompt` replaces the task (resume brief); `resume_id` is the
         vendor session id for Claude's native --resume."""
         task = prompt or session.task
+        # Only Claude Code: the other launchers cannot take a multi-line prompt on Windows.
+        if session.backend == "claude-code" and not resume_id:  # a native resume has the brief
+            task = build_prompt(session, task)
         if session.backend not in _SPAWNABLE:
             log.info(
                 "spawn skipped session_id=%s backend=%s reason=backend_not_spawnable",
@@ -227,6 +231,7 @@ class CodingRuntime:
             env = self.env_filter(env)
 
         stream_json = False
+        stdin_prompt: str | None = None
         # Non-interactive: Claude/Gemini need -p or they open a TTY session.
         if session.backend == "claude-code":
             stream_json = _stream_json_enabled()
@@ -243,7 +248,11 @@ class CodingRuntime:
                 cmd.append("--dangerously-skip-permissions")
             if resume_id:
                 cmd += ["--resume", resume_id]
-            cmd.append(task)
+            if binary.lower().endswith((".cmd", ".bat")):
+                # A Windows batch launcher cuts an argument at its first newline.
+                stdin_prompt = task
+            else:
+                cmd.append(task)
         elif session.backend == "antigravity":
             if Path(binary).stem.lower() == "agy":
                 # Antigravity's own CLI: -p takes the prompt; headless cannot approve tools.
@@ -289,7 +298,10 @@ class CodingRuntime:
                 env=env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
+                stdin=subprocess.PIPE if stdin_prompt is not None else None,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 bufsize=1,
                 **group,
             )
@@ -307,6 +319,12 @@ class CodingRuntime:
             session.status = "failed"
             session.error = f"spawn_failed: {exc}"
             return None
+
+        if stdin_prompt is not None:
+            # In a thread: a long prompt must not block while the CLI is still starting.
+            threading.Thread(
+                target=_send_prompt, args=(proc, stdin_prompt), daemon=True
+            ).start()
 
         handle = SpawnHandle(session_id=session.id, pid=proc.pid, process=proc)
         session.status = "running"
@@ -439,6 +457,14 @@ class CodingRuntime:
             log.info("spawn terminate session_id=%s", session_id)
             handle.process.terminate()
             append_event(session_id, {"type": "spawn_terminated"})
+
+
+def _send_prompt(proc: subprocess.Popen, prompt: str) -> None:
+    try:
+        proc.stdin.write(prompt)
+        proc.stdin.close()
+    except (OSError, ValueError) as exc:
+        log.warning("prompt not delivered pid=%s: %s", proc.pid, exc)
 
 
 def pause_session(session: CodingSession, *, reason: str, detail: str | None = None) -> None:

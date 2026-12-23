@@ -297,10 +297,7 @@ async def webhook_github_failure(
         sess = new_remote_session(
             session_id=sid,
             backend=str(data.get("backend") or "claude-code"),
-            task=(
-                f"{task}\n\nStage requirements (plan): {stage_instruction('plan', slug)} "
-                "Do not change code yet."
-            ),
+            task=f"{task}\n\nStage requirements (plan): {stage_instruction('plan', slug)}",
             requester="github-ci",
             repo=repo,
             slug=slug,

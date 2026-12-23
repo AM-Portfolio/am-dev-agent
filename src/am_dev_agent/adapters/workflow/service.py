@@ -55,7 +55,9 @@ def stage_instruction(stage: Stage, slug: str) -> str:
     if stage == "plan":
         return (
             f"Write docs/{slug}/PLAN.md and docs/{slug}/TODO.md with `- [ ]` task items, "
-            "and end with DEV_AGENT_RESULT: {...}."
+            "and end with DEV_AGENT_RESULT: {...}. Do not change code yet: "
+            "a person approves this design first. In TODO.md list only work the implementing "
+            "session can finish itself: no approval, review, deploy or report items."
         )
     if stage == "implement":
         return (

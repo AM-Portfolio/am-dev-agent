@@ -133,6 +133,8 @@ def suggest_skills(
     profiles: dict[str, Profile] | None = None,
 ) -> SkillSuggestion:
     """Combine phase pack + query keyword hits; optionally filter to available catalog."""
+    # Route on what was asked, not on the stage instructions we appended to it.
+    query = (query or "").split("\n\nStage requirements (", 1)[0]
     ph = infer_phase(query, explicit_phase=phase)
     packs = dict(_PHASE_SKILLS)
     if extra_phase_skills:
