@@ -37,11 +37,12 @@ def get_or_create_work_item(
     repo: str,
     slug: str,
     branch: str,
+    autopilot: bool = False,
 ) -> WorkItem:
     existing = store.get_by_key(repo, slug)
     if existing is not None:
         return existing
-    item = engine.new_item(repo=repo, slug=slug, branch=branch)
+    item = replace(engine.new_item(repo=repo, slug=slug, branch=branch), autopilot=autopilot)
     try:
         return store.put(item)
     except ConflictError:

@@ -14,7 +14,7 @@ import pytest
 
 from am_dev_agent.adapters.change_tracker.tracker import ChangeSet
 from am_dev_agent.adapters.coding.base import CodingSession
-from am_dev_agent.adapters.coding.runtime import append_event
+from am_dev_agent.adapters.coding.runtime import CodingRuntime, append_event
 from am_dev_agent.adapters.git_worktree.manager import WorktreeInfo
 from am_dev_agent.adapters.repo_lease.memory import MemoryRepoLease
 from am_dev_agent.adapters.repo_source.port import PreparedRepo
@@ -1672,3 +1672,84 @@ def test_session_owned_by_another_run_takes_the_lost_lease_path(tmp_path, clock,
     assert stored.logs[-1] == "new run"  # the old run wrote nothing after the hand-over
     assert deps.queue.done == []  # the slot is the new run's
     assert not any(name == "release" for name, _ in lease.calls)
+
+
+class AsksOnce(FakeCli):
+    """Raises one choice mid-run, as the output pump does."""
+
+    asked = False
+
+    def tick(self) -> None:
+        if not self.asked:
+            self.asked = True
+            self.on_ask(SID, {"question": "which?", "options": ["a", "b"], "recommended": "b", "reason": "r"})
+
+
+def test_autopilot_pick_is_kept_and_traced_by_the_worker(tmp_path, clock, monkeypatch):
+    from am_dev_agent.adapters.coding import tracing
+    from am_dev_agent.adapters.coding.registry import CodingBackendRegistry
+
+    store, cli, traced = MemorySessionStore(), AsksOnce(clock), []
+    registry = CodingBackendRegistry(store=store, runtime=CodingRuntime())
+    cli.on_ask = registry._on_cli_ask
+    session = queued_session()
+    session.session_policy.autonomy = "autonomous"
+    monkeypatch.setattr(tracing, "send", lambda s, **kw: traced.append(list(s.decisions)))
+    run_session(SID, deps=make_deps(tmp_path, clock, session=session, store=store, runtime=cli))
+    assert [d["pick"] for d in store.get(SID).decisions] == ["b"]
+    assert [d["pick"] for d in traced[-1]] == ["b"]
+
+
+# ---------------------------------------------------------------- asks, and pinned follow-ups
+
+
+def test_a_run_that_ends_on_a_question_waits_for_the_answer(tmp_path, clock):
+    from am_dev_agent.adapters.coding.base import PendingPrompt
+
+    ask = PendingPrompt(question="Delete it?", options=["y", "n"], recommended="y", phase="implement",
+                        timeout_sec=600)
+    deps = make_deps(tmp_path, clock, session=queued_session(pending_prompt=ask))
+    assert run_session(SID, deps=deps) == EXIT_DONE
+    got = deps.store.get(SID)
+    assert (got.status, got.pause_reason) == ("paused", "awaiting_answer")
+    assert got.pending_prompt.question == "Delete it?"
+
+
+def test_a_follow_up_session_keeps_the_pin_and_never_pushes(tmp_path, clock):
+    from am_dev_agent.adapters.session_policy.policy import default_session_policy
+    from am_dev_agent.adapters.work_store.memory import MemoryWorkItemStore
+    from am_dev_agent.adapters.workflow.engine import WorkflowEngine
+    from am_dev_agent.adapters.workflow.stages import default_specs
+    from am_dev_agent.adapters.workflow.service import get_or_create_work_item
+
+    works = MemoryWorkItemStore()
+    item = get_or_create_work_item(works, WorkflowEngine(default_specs()), repo=REPO, slug="the-thing", branch=BRANCH)
+    session = queued_session(work_id=item.id, no_push=True, start_commit="a" * 40,
+                             session_policy=default_session_policy(phase="plan"))
+
+    class Worktrees(FakeWorktrees):
+        def create(self, *, base_commit=None, **kw):
+            return super().create(**kw)
+
+    deps = make_deps(tmp_path, clock, session=session, work_store=works,
+                     repo_source=ProbingRepoSource(missing_branch=True), worktrees=Worktrees(tmp_path / "ws"))
+    run_session(SID, deps=deps)
+    (follow,) = [s for s in deps.store.list(limit=10) if s.id != SID]
+    assert follow.no_push is True and follow.start_commit == "a" * 40
+
+
+def test_a_pinned_session_is_pinned_again_while_its_branch_is_not_on_the_remote(tmp_path, clock):
+    from am_dev_agent.worker.workspace import prepare_workspace
+
+    pins = []
+
+    class Worktrees(FakeWorktrees):
+        def create(self, *, base_commit=None, **kw):
+            pins.append(base_commit)
+            return super().create(**kw)
+
+    session = queued_session(start_commit="a" * 40, base_sha="a" * 40)
+    for missing in (True, False):
+        prepare_workspace(session, repo_source=ProbingRepoSource(missing_branch=missing),
+                          worktrees=Worktrees(tmp_path / "ws"), root=tmp_path / str(missing))
+    assert pins == ["a" * 40, None]

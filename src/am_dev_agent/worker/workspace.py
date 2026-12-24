@@ -58,6 +58,8 @@ def prepare_workspace(
             raise
         log.info("branch %s not pushed yet session_id=%s; starting from prod", branch, session.id)
         prepared = repo_source.prepare(repo, dest=dest, branch=None)
+    # A pushed branch already holds the work; without one, start again from the pinned commit.
+    pin = None if branch else session.start_commit
     info = worktrees.create(
         repo=repo,
         session_id=session.id,
@@ -65,6 +67,7 @@ def prepare_workspace(
         slug=session.slug,
         repo_root=prepared.repo_root,
         base_branch=prepared.base_branch,
+        **({"base_commit": pin} if pin else {}),
     )
     if session.branch and info.branch != session.branch:
         log.warning(
@@ -163,6 +166,8 @@ class WorkspaceSaver:
         return sha
 
     def push(self, session: CodingSession) -> bool:
+        if session.no_push:
+            return True
         if not session.worktree_path or not session.branch:
             return False
         source = "HEAD"

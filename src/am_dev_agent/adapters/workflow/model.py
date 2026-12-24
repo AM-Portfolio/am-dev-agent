@@ -75,6 +75,8 @@ class WorkItem:
     updated_at: float
     # "human:<user>" who approved the design; None until approved.
     plan_approved_by: str | None = None
+    # Set when the work starts; later stages inherit it.
+    autopilot: bool = False
 
 
 @dataclass(frozen=True)

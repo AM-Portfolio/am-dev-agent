@@ -102,6 +102,7 @@ class GitWorktreeManager:
         repo_root: Path | str | None = None,
         base_branch: str | None = None,
         branch: str | None = None,
+        base_commit: str | None = None,
     ) -> WorktreeInfo:
         """Create or reuse the worktree for this work (feature/<slug> or fix/<slug>).
 
@@ -153,10 +154,18 @@ class GitWorktreeManager:
         else:
             repo_root = self.resolve_repo_root(repo)
         wt_path = wt_base / dirname
-        base = self._resolve_base(repo_root, wanted=base_branch)
+        base = (
+            self._pinned(repo_root, base_commit)
+            if base_commit
+            else self._resolve_base(repo_root, wanted=base_branch)
+        )
         _run(["git", "worktree", "prune"], cwd=repo_root)
 
         held_at = self._worktree_holding(repo_root, branch)
+        if base_commit and (held_at is not None or self._branch_exists(repo_root, branch)):
+            raise BadRequestError(
+                f"branch {branch} already exists; a pinned session needs its own slug"
+            )
         if held_at is not None:
             if held_at.resolve() == repo_root.resolve():
                 raise BadRequestError(
@@ -230,6 +239,18 @@ class GitWorktreeManager:
             info.branch,
         )
         return info
+
+    def _pinned(self, repo_root: Path, commit: str) -> str:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--verify", "--quiet", f"{commit}^{{commit}}"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise BadRequestError(f"commit {commit} is not in {repo_root}")
+        return proc.stdout.strip()
 
     def _branch_exists(self, repo_root: Path, branch: str) -> bool:
         proc = subprocess.run(

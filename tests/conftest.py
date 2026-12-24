@@ -21,6 +21,9 @@ def _default_guardrails_for_legacy_tests(monkeypatch):
     monkeypatch.setenv("DEV_AGENT_MAX_DAILY_FEATURES", "0")
     # CI has no skills installed; test_skill_gate turns the gate on.
     monkeypatch.setenv("DEV_AGENT_SKILL_GATE", "0")
+    # A machine with Langfuse set up must not receive traces from test runs.
+    for name in ("LANGFUSE_HOST", "LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY"):
+        monkeypatch.delenv(name, raising=False)
 
 
 @pytest.fixture

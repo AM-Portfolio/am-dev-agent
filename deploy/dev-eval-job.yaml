@@ -1,0 +1,40 @@
+# One eval run in dev. Set RUN_NAME, then:
+#   kubectl --kubeconfig ~/.asrax/kubeconfig.dev apply -f deploy/dev-eval-job.yaml
+# Re-apply after deleting the finished Job to resume: results stay on the volume.
+# Sessions are started through the API's in-cluster /mcp route, which has no login check.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: am-dev-agent-eval-results
+  namespace: am-apps-dev
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 100Mi
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: am-dev-agent-eval-run
+  namespace: am-apps-dev
+spec:
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      containers:
+        - name: run
+          # local-p7 plus pyyaml and evals/
+          image: ghcr.io/am-portfolio/am-dev-agent/am-dev-agent:local-p7-evals
+          workingDir: /app
+          command: ["python", "-m", "evals.run", "baseline", "--cap", "20"]
+          envFrom: [{secretRef: {name: am-dev-agent-dev-synced-secrets}}]
+          env:
+            - {name: DEV_AGENT_URL, value: "http://am-dev-agent-dev:8095"}
+          volumeMounts:
+            - {name: results, mountPath: /app/evals/results}
+      volumes:
+        - name: results
+          persistentVolumeClaim: {claimName: am-dev-agent-eval-results}

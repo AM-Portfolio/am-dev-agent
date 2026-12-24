@@ -79,7 +79,7 @@ def test_submit_ask_waits_then_auto_resolves(reg):
         assert (s.pending_prompt.options, s.pending_prompt.recommended) == (["x", "y"], "y")
         assert s.logs[-1].startswith("waiting_for_user phase=review")
     reg.store.patch(sid, {"session_policy": {**_policy(got), "autonomy": "autonomous"}})
-    out = reg.submit_ask(sid, question="q2?", options=["m", "n"], phase="implement")
+    out = reg.submit_ask(sid, question="q2?", options=["m", "n"], recommended="m", phase="implement")
     assert (out.status, out.last_answer, out.pending_prompt) == ("running", "m", None)
     assert reg.store.get(sid).logs[-1].startswith("ask_auto_resolved phase=implement")
 
@@ -90,11 +90,11 @@ def _policy(s):
     return session_to_dict(s)["session_policy"]
 
 
-def test_expired_ask_auto_applies_recommended(reg):
+def test_expired_ask_keeps_waiting(reg):
     sid = _waiting(reg, asked_at=time.time() - 10_000)
     got = reg.get_session(sid)
-    assert (got.status, got.last_answer, got.pending_prompt) == ("running", "b", None)
-    assert reg.store.get(sid).logs[-1].startswith("ask_timeout_auto_recommended")
+    assert (got.status, got.last_answer) == ("waiting_for_user", None)
+    assert got.pending_prompt is not None
 
 
 def test_cancel_sets_cancelled_and_persists(reg):

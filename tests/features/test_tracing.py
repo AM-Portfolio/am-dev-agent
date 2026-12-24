@@ -248,3 +248,25 @@ def test_a_huge_input_is_masked_quickly(sent):
 @pytest.mark.parametrize("leaked", ['export PASSWORD="ab hunter2', "password='abc;hunter2"])
 def test_a_quote_that_never_closes_is_still_hidden(leaked):
     assert "hunter2" not in mask(leaked)
+
+
+def test_the_trace_holds_the_whole_task_masked_and_the_commits(sent, monkeypatch):
+    monkeypatch.setenv("DEV_AGENT_COMMIT", "abc1234")
+    session = _session()
+    session.task = "do the thing. " * 100 + f"token {TOKEN} END\n\nStage requirements (x)"
+    session.base_sha = "f" * 40
+    tracing.send(session, stage_passed=None)
+    (trace,) = _batch(sent, "trace-create")
+    assert len(trace["input"]) > 1000 and trace["input"].endswith("END") and TOKEN not in trace["input"]
+    assert trace["metadata"]["devAgentCommit"] == "abc1234"
+    assert trace["metadata"]["baseSha"] == "f" * 40
+
+
+def test_a_very_long_task_is_cut_without_leaking_or_stalling(sent):
+    session = _session()
+    session.task = "a" * 19_990 + " " + TOKEN + "b" * 100_000
+    started = time.time()
+    tracing.send(session, stage_passed=None)
+    (trace,) = _batch(sent, "trace-create")
+    assert len(trace["input"]) <= 20_000 and "ghp_" not in trace["input"]
+    assert time.time() - started < 10

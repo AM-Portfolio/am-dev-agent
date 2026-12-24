@@ -1,0 +1,7 @@
+id: hub-litellm-key
+repo: am-platform
+base_sha: 2b2c3d78d703ca12247f1a7f1581a1522482c89a
+stage: plan
+source: "fix f84f278bc"
+task: |-
+  The hub tool litellm_list_models fails where only LITELLM_MASTER_KEY is configured. Design the fix.

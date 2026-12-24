@@ -34,6 +34,7 @@ def build_summary(
         "added": added,
         "removed": removed,
         "changedFiles": files,
+        "decisions": progress.get("decisions") or [],
         "stages": [
             {
                 "name": s["name"],
@@ -88,6 +89,13 @@ def render_markdown(summary: dict[str, Any]) -> str:
         ]
         if len(summary["changedFiles"]) > _MAX_FILES:
             out.append(f"- and {len(summary['changedFiles']) - _MAX_FILES} more")
+    if summary.get("decisions"):
+        out += ["", "Decisions:"]
+        out += [
+            f"- {d['stage']}: {_cell(d['question'])} -> **{_cell(d['pick'])}** ({d['how']})"
+            + (f": {_cell(d['reason'])}" if d.get("reason") else "")
+            for d in summary["decisions"][:_MAX_FILES]
+        ]
     return "\n".join(out)
 
 

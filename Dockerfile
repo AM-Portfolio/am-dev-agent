@@ -26,6 +26,10 @@ COPY catalog/ /opt/asrax/
 ENV DEV_AGENT_SKILLS_ROOT=/opt/asrax/skills \
     DEV_AGENT_PROFILES_ROOT=/opt/asrax/profiles
 
+# Recorded in each trace. CI and local builds pass --build-arg DEV_AGENT_COMMIT=<sha>.
+ARG DEV_AGENT_COMMIT=""
+ENV DEV_AGENT_COMMIT=$DEV_AGENT_COMMIT
+
 ENV TZ=Asia/Kolkata \
     DEV_AGENT_HOST=0.0.0.0 \
     DEV_AGENT_PORT=8095

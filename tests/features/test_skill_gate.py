@@ -17,6 +17,10 @@ from am_dev_agent.adapters.dispatch import job_manifest
 from am_dev_agent.features.webhooks import api as webhooks
 from am_dev_agent.features.webhooks.models import N8nWorkBody
 from am_dev_agent.adapters.coding.remote_session import new_remote_session
+from am_dev_agent.adapters.coding.registry import CodingBackendRegistry
+from am_dev_agent.adapters.session_store.memory import MemorySessionStore
+from am_dev_agent.adapters.work_store.memory import MemoryWorkItemStore
+from am_dev_agent.shared.errors import BadRequestError
 from am_dev_agent.adapters.session_policy.policy import default_session_policy
 from am_dev_agent.adapters.session_policy.required_skills import missing_after, required_for
 from am_dev_agent.adapters.workflow.engine import WorkflowEngine
@@ -127,6 +131,16 @@ def test_a_backend_that_cannot_be_gated_may_not_run_a_gated_stage(gated, tmp_pat
     s = _session(tmp_path, backend="codex")
     assert _spawn(s) is None and "cannot be gated" in s.error
     assert _spawn(_session(tmp_path, backend="codex", phase="analysis"))
+
+
+def test_a_gated_stage_cannot_resume_on_a_backend_without_the_gate(gated, tmp_path):
+    reg = CodingBackendRegistry(store=MemorySessionStore(), work_store=MemoryWorkItemStore())
+    s = _session(tmp_path)
+    s.repo, s.status = None, "paused"  # no repo: the design check is not what refuses
+    reg.store.put(s)
+    with pytest.raises(BadRequestError, match="cannot be gated"):
+        reg.resume_session(s.id, backend="codex")
+    assert reg.store.get(s.id).status == "paused"
 
 
 def _transcript(tmp_path, *records):

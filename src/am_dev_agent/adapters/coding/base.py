@@ -47,6 +47,8 @@ class CodingSession:
     pending_prompt: PendingPrompt | None = None
     last_answer: str | None = None
     slug: str | None = None
+    start_commit: str | None = None  # pinned by the caller; the branch starts here
+    no_push: bool = False  # eval runs: the branch never leaves the worker
     result: dict[str, Any] | None = None
     vendor_session_id: str | None = None  # CLI's own session id (native resume)
     pause_reason: str | None = None  # limit_hit | worker_lost while status == paused
@@ -65,6 +67,7 @@ class CodingSession:
     loaded_skills: list[str] = field(default_factory=list)  # proven by a result
     diff_stats: dict[str, Any] = field(default_factory=dict)
     work_summary: str = ""
+    decisions: list[dict[str, Any]] = field(default_factory=list)  # one per answered question
     version: int = 0  # bumped by the store on every write (optimistic concurrency)
 
     def to_dict(self) -> dict[str, Any]:
@@ -118,6 +121,7 @@ class CodingSession:
             "usedSkills": self.used_skills,
             "diffStats": self.diff_stats,
             "workSummary": self.work_summary,
+            "decisions": list(self.decisions),
         }
 
 

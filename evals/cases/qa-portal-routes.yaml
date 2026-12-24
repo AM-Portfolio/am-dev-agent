@@ -1,0 +1,7 @@
+id: qa-portal-routes
+repo: am-qa-agents
+base_sha: 6c4fdf978b144ece84a0e01d49d9bd87811921d0
+stage: plan
+source: "fix 346c7e092"
+task: |-
+  The services, datasets and flows pages of the QA portal UI are no longer reachable. Design the fix.

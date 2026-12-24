@@ -464,6 +464,7 @@ class _SessionRun:
         if not self._lease_ours():
             return self._lost()
         self._unfence()
+        self._hold_for_answer()
         persisted = self._persist()
         if self._foreign:  # handed to another run: its slot and lease, not ours
             return self._lost()
@@ -475,7 +476,25 @@ class _SessionRun:
         log.info("worker done session_id=%s status=%s persisted=%s", self.sid, work.status, persisted)
         return EXIT_DONE if persisted else EXIT_STORE_UNAVAILABLE
 
+    def _hold_for_answer(self) -> None:
+        """A run that ended on a question is paused until a person answers: the stage is not judged."""
+        if self.work.status != "coding_done":
+            return
+        try:
+            stored = self.d.store.get(self.sid)
+        except Exception:  # noqa: BLE001 - the write below fails too and is reported there
+            return
+        if stored is not None and stored.pending_prompt is not None:
+            self.work.pending_prompt = stored.pending_prompt
+            self.work.status, self.work.pause_reason = "paused", "awaiting_answer"
+
     def _trace(self) -> None:
+        # Asks are written straight to the store by the registry, not to `work`.
+        try:
+            stored = self.d.store.get(self.sid)
+            self.work.decisions = list(stored.decisions) if stored else self.work.decisions
+        except Exception:  # noqa: BLE001
+            log.warning("decision log not read for the trace session_id=%s", self.sid)
         tracing.send(self.work, stage_passed=tracing.stage_result(self.work, self.d.work_store))
 
     def _advance_work(self) -> None:
@@ -525,6 +544,7 @@ class _SessionRun:
                 skills=dict(work.session_policy.skills),
             )
             nxt.priority = work.priority
+            nxt.no_push, nxt.start_commit = work.no_push, work.start_commit
             nxt.docs_only = limited_to_docs(action.stage, item.repo, item)
             self.d.store.put(nxt)
             self.d.queue.admit(nxt.id, repo=nxt.repo, priority=nxt.priority)

@@ -12,6 +12,7 @@
 dist/
 .mypy_cache/
 .coverage
+evals/results/
 htmlcov/
 
 # OS / IDE

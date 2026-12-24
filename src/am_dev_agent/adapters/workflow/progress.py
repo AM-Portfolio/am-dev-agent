@@ -157,4 +157,9 @@ def build_progress(
         "tasks": todos or _tasks(item, sessions),
         "prUrl": item.pr_url,
         "updatedAt": item.updated_at,
+        "autopilot": item.autopilot,
+        "decisions": sorted(
+            (d for s in stages for i in s["sessionIds"] for d in sessions[i].decisions),
+            key=lambda d: d.get("at", 0),
+        ),
     }

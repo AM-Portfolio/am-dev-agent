@@ -173,5 +173,9 @@ def build_handoff(session: CodingSession, cp: dict[str, Any] | None) -> str:
     tail = [ln for ln in session.logs[-40:] if ln.strip()][-8:]
     if tail:
         lines += ["", "Last output of the previous run:"] + [f"> {ln[:200]}" for ln in tail]
+    answered = [d for d in session.decisions if d.get("how") == "human"]
+    if answered:
+        lines += ["", "Questions already answered by the user, follow these:"]
+        lines += [f"- {d.get('question')} -> {d.get('pick')}" for d in answered]
     lines += ["", "Original task:", session.task]
     return "\n".join(lines)

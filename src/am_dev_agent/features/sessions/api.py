@@ -79,6 +79,8 @@ def start_session(
         gates=body.gates,
         skills=body.skills,
         slug=body.slug,
+        base_commit=body.baseSha,
+        no_push=body.noPush,
         priority=body.priority if body.priority is not None else 50,
         idempotency_key=(idem or "").strip() or None,
     )
@@ -510,6 +512,7 @@ def submit_ask(
             recommended=body.recommended,
             phase=body.phase,
             skill=body.skill,
+            reason=body.reason,
         )
     except NotFoundError as exc:
         raise HTTPException(

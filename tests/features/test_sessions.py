@@ -158,12 +158,12 @@ def test_ask_implement_auto_recommended() -> None:
             "backend": "openhands",
             "task": "write code",
             "phase": "implement",
-            "autonomy": "recommend",
+            "autonomy": "autonomous",
         },
     )
     assert started.status_code == 200
     sid = started.json()["item"]["id"]
-    assert started.json()["item"]["policy"]["interaction"]["autonomy"] == "recommend"
+    assert started.json()["item"]["policy"]["interaction"]["autonomy"] == "autonomous"
 
     ask = client.post(
         f"/api/v1/dev-agent/sessions/{sid}/ask",

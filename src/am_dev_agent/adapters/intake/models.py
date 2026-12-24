@@ -26,6 +26,8 @@ class WorkRequest:
     callback_url: str | None = None
     external_ref: str | None = None
     slug: str | None = None
+    base_commit: str | None = None
+    no_push: bool = False
 
     def to_meta(self) -> dict[str, Any]:
         return {

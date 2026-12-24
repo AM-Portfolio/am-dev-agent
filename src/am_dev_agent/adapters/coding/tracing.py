@@ -27,6 +27,7 @@ from am_dev_agent.shared.logging_setup import get_logger
 log = get_logger("tracing")
 _INPUT_KEYS = ("skill", "file_path", "command", "pattern", "path", "description", "url")
 _CUT = 500
+_TASK_CUT = 20_000  # the whole prompt, so a scored result can be explained
 _MAX_STEPS = 500
 _lock = threading.Lock()
 _runs: dict[str, dict[str, Any]] = {}
@@ -50,6 +51,11 @@ def _now() -> str:
 def _clean(text: Any) -> str:
     # Cut before masking too: masking a very long unbroken input is slow.
     return mask(str(text)[: _CUT * 8])[:_CUT]
+
+
+def _task(text: str) -> str:
+    # Mask a little past the cut, so a secret on the boundary is not left half visible.
+    return mask(text[: _TASK_CUT + 500])[:_TASK_CUT]
 
 
 def _command(text: Any) -> str:
@@ -126,14 +132,20 @@ def _batch(session: Any, run: dict[str, Any], stage_passed: bool | None) -> list
         "name": f"dev-agent {phase}",
         "sessionId": session.work_id or session.id,
         "userId": session.requester,
-        "input": _clean(session.task.split("\n\nStage requirements (", 1)[0]),
+        "input": _task(session.task.split("\n\nStage requirements (", 1)[0]),
         "output": _clean(session.work_summary or session.error or ""),
         "tags": [t for t in (session.backend, session.repo, phase) if t],
         "metadata": {
             "devAgentSession": session.id, "repo": session.repo, "status": session.status,
+            "devAgentCommit": os.environ.get("DEV_AGENT_COMMIT", ""), "baseSha": session.base_sha or "",
             "error": _clean(session.error or ""), "skillsRequired": required,
             "skillsLoaded": loaded, "skillsUsed": list(session.used_skills or []),
             "skillsMissed": missed, "rules": rule_names(dict(os.environ)),
+            "decisions": [
+                {**d, **{k: _clean(d.get(k, "")) for k in ("question", "pick", "reason")},
+                 "options": [_clean(o) for o in d.get("options", [])]}
+                for d in session.decisions
+            ],
             "gateBlocks": run["blocks"], "turns": result.get("num_turns"),
             "costUsd": result.get("total_cost_usd"), "durationMs": result.get("duration_ms"),
         },
