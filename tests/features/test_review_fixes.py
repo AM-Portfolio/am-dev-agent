@@ -162,3 +162,24 @@ def test_a_test_stage_without_skill_proof_fails_rather_than_skips():
 def test_an_env_assignment_before_a_write_is_not_sent():
     assert "SENTINEL" not in _command("PASSWORD=SENTINEL123 echo x > f")
     assert _command("echo hi 2>&1") == "echo hi 2>&1"
+
+
+def test_the_redis_key_prefix_reaches_the_worker_even_when_it_looks_like_a_key(monkeypatch):
+    from am_dev_agent.adapters.dispatch.job_manifest import worker_env
+
+    monkeypatch.setenv("DEV_AGENT_REDIS_KEY_PREFIX", "sk-dev:")
+    assert {"name": "DEV_AGENT_REDIS_KEY_PREFIX", "value": "sk-dev:"} in worker_env()
+
+
+def test_a_slug_typed_with_spaces_finds_its_work_item():
+    from am_dev_agent.adapters.workflow import service
+    from am_dev_agent.adapters.workflow.model import StageState
+    from am_dev_agent.shared.errors import BadRequestError
+
+    reg = _reg()
+    item = service.get_or_create_work_item(reg.work_store, reg.workflow_engine, repo="r",
+                                           slug="my-feature", branch="feature/my-feature")
+    item.stages["plan"] = StageState(status="passed")
+    reg.work_store.put(item)
+    with pytest.raises(BadRequestError):  # waiting for approval, not a new piece of work
+        reg._needs_design(task="add it", repo="r", slug="My Feature", work_id=None)

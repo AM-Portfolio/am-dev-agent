@@ -113,7 +113,8 @@ def worker_env() -> list[dict[str, Any]]:
         value = os.environ.get(name)
         if value is None:
             continue
-        if _SECRET_VALUE.search(value):
+        # A key namespace such as "sk-dev:" is not a key, and the API and worker must share it.
+        if name != "DEV_AGENT_REDIS_KEY_PREFIX" and _SECRET_VALUE.search(value):
             log.warning("worker env %s looks like it holds a credential; not copied", name)
             continue
         out.append({"name": name, "value": value})

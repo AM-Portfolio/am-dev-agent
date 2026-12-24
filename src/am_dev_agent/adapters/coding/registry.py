@@ -817,7 +817,7 @@ class CodingBackendRegistry:
             return False
         item = self.work_store.get(work_id) if work_id else None
         if item is None:
-            key = slug or derive_slug(task, slug, kind=kind_for(task))
+            key = derive_slug(task, slug, kind=kind_for(task))
             item = self.work_store.get_by_key(repo, key)
         if item is None:
             return True
