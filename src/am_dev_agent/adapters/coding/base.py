@@ -62,6 +62,7 @@ class CodingSession:
     work_id: str | None = None
     docs_only: bool = False  # no approved design: commit and push only docs/
     used_skills: list[str] | None = None  # None: not recorded (no stream to read)
+    loaded_skills: list[str] = field(default_factory=list)  # proven by a result
     diff_stats: dict[str, Any] = field(default_factory=dict)
     work_summary: str = ""
     version: int = 0  # bumped by the store on every write (optimistic concurrency)

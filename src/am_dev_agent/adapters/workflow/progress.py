@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from typing import Any
 
+from am_dev_agent.adapters.coding.skill_gate import has_skill
+from am_dev_agent.adapters.session_policy.required_skills import gate_enabled, required_for
 from am_dev_agent.adapters.coding.stream_detail import merge_stats
 from am_dev_agent.adapters.workflow.engine import WorkflowEngine
 from am_dev_agent.adapters.workflow.model import FINISHED, Blocked, Done, Wait, WorkItem
@@ -61,7 +63,7 @@ def _state(item: WorkItem, sessions: Mapping[str, Any], engine: WorkflowEngine) 
     if isinstance(action, Wait) and action.reason == "awaiting_approval":
         return action.stage, "waiting_approval", None
     if status in _STOPPED:
-        return action.stage, "stalled", None
+        return action.stage, "stalled", sessions[ids[-1]].error
     return action.stage, "running" if isinstance(action, Wait) else "ready", None
 
 
@@ -79,9 +81,16 @@ def _skills(sessions: list[Any]) -> dict[str, Any]:
         k for s in sessions for k in s.session_policy.suggested_skills))
     recorded = [s.used_skills for s in sessions if s.used_skills is not None]
     used = list(dict.fromkeys(k for r in recorded for k in r)) if recorded else None
+    required = list(dict.fromkeys(
+        k for s in sessions if gate_enabled()
+        for k in required_for(s.session_policy.phase, s.task)))
     return {
         "suggested": suggested,
         "used": used,
+        "required": required,
+        "missing": None if used is None else [
+            k for k in required
+            if not has_skill([n for s in sessions for n in s.loaded_skills], k)],
         # A plugin skill is reported as "plugin:name".
         "notUsed": None if used is None else [
             k for k in suggested if k not in used and k not in {u.split(":")[-1] for u in used}

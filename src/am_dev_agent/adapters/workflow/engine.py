@@ -29,6 +29,7 @@ from am_dev_agent.adapters.workflow.model import (
     Blocked,
     Done,
     Evidence,
+    Failure,
     Launch,
     Stage,
     StageSpec,
@@ -156,6 +157,11 @@ class WorkflowEngine:
             return self._with_stage(item, stage, state)
 
         failures = list(spec.validate(evidence))
+        if evidence.missing_skills:
+            names = ", ".join(evidence.missing_skills)
+            failures.append(
+                Failure("missing_skill", f"load with the Skill tool and follow: {names}")
+            )
         if failures:
             state.status, state.failures = "failed", failures
             if not seen:

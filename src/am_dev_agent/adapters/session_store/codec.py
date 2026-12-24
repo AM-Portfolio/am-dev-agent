@@ -110,6 +110,7 @@ def session_from_dict(data: dict[str, Any]) -> CodingSession:
         used_skills=(
             list(data["used_skills"]) if data.get("used_skills") is not None else None
         ),
+        loaded_skills=list(data.get("loaded_skills") or []),
         diff_stats=dict(data.get("diff_stats") or {}),
         work_summary=str(data.get("work_summary") or ""),
         version=int(data.get("version") or 0),
@@ -173,6 +174,7 @@ def session_to_dict(session: CodingSession) -> dict[str, Any]:
         "work_id": session.work_id,
         "docs_only": session.docs_only,
         "used_skills": None if session.used_skills is None else list(session.used_skills),
+        "loaded_skills": list(session.loaded_skills),
         "diff_stats": dict(session.diff_stats),
         "work_summary": session.work_summary,
         "version": session.version,

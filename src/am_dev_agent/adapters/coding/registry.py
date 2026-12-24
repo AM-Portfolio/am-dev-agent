@@ -3,9 +3,16 @@
 from __future__ import annotations
 
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from am_dev_agent.adapters.coding import tracing
+from am_dev_agent.adapters.session_policy.required_skills import (
+    gate_enabled,
+    missing_after,
+    required_for,
+)
 from am_dev_agent.adapters.change_tracker.tracker import ChangeTracker
 from am_dev_agent.adapters.coding.antigravity import AntigravityAdapter
 from am_dev_agent.adapters.coding.base import CodingBackendAdapter, CodingSession
@@ -169,6 +176,7 @@ class CodingBackendRegistry:
         stored = self._store.put(session)
         if stored.work_id and stored.status not in {"cancelled", "paused"}:
             self._advance_on_finish(stored)
+        tracing.send(stored, stage_passed=tracing.stage_result(stored, self.work_store))
 
     def _attach_design(self, session: CodingSession) -> None:
         """Keep the plan's text on the session: the worktree may not outlive it."""
@@ -250,6 +258,7 @@ class CodingBackendRegistry:
     def advance_session_work(
         self, session: CodingSession, evidence: Evidence
     ) -> Action | None:
+        evidence = replace(evidence, missing_skills=missing_after(session))
         if not session.work_id:
             return None
         stage = (session.session_policy.phase or "").strip().lower()
@@ -661,7 +670,7 @@ class CodingBackendRegistry:
                 session.id,
                 session.backend,
             )
-            self.runtime.spawn(session)
+            self._spawn_or_release(session)
         elif not coding_dry_run() and session.available and session.status == "queued":
             session.logs.append(
                 "queued — backend not spawnable locally (use Temporal worker / Phase F)"
@@ -1066,6 +1075,11 @@ class CodingBackendRegistry:
             raise NotFoundError(f"unknown backend: {target}")
         if not backend_enabled(target):
             raise BadRequestError(f"backend {target} is not enabled in this deployment")
+        # refuse before switching, or the paused session ends up failed for good
+        if target != "claude-code" and gate_enabled() and required_for(
+            session.session_policy.phase, session.task
+        ):
+            raise BadRequestError(f"backend {target} cannot be gated; resume on claude-code")
         if (
             execution_mode() != "remote"  # remote: a pod path; the worker re-prepares the branch
             and session.worktree_path
@@ -1129,12 +1143,22 @@ class CodingBackendRegistry:
         if not coding_dry_run() and self.runtime.can_spawn(target):
             self.spawn_queue.admit(session.id, repo=session.repo, priority=session.priority)
             self.spawn_queue.mark_running(session.id)
-            self.runtime.spawn(
+            self._spawn_or_release(
                 session,
                 prompt=prompt,
                 resume_id=session.vendor_session_id if same_native else None,
             )
         return self._store.put(session)
+
+    def _spawn_or_release(self, session: CodingSession, **kw: Any) -> Any:
+        """A refused start never exits, so its slot and lease are freed here."""
+        handle = self.runtime.spawn(session, **kw)
+        if handle is None and session.status == "failed":
+            self.spawn_queue.mark_done(session.id)
+            if session.repo:
+                self.lease.release(session.repo, session.id)
+            tracing.send(session, stage_passed=None)
+        return handle
 
     def _requeue_remote_resume(self, session: CodingSession) -> CodingSession:
         """Remote resume: back to `queued`; the worker builds its own handoff from the checkpoint."""

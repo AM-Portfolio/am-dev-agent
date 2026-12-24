@@ -342,7 +342,7 @@ def test_k8s_job_manifest_has_expected_shape(monkeypatch) -> None:
     refs = _secret_refs(m)
     assert set(refs) == {
         "DEV_AGENT_PG_URL", "DEV_AGENT_REDIS_URL", "DEV_AGENT_REDIS_USERNAME", "DEV_AGENT_REDIS_PASSWORD",
-        "GIT_TOKEN",
+        "GIT_TOKEN", "LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY",
     }
     assert {r["name"] for r in refs.values()} == {"am-dev-agent-worker-env"}
     assert all(r["key"] == name for name, r in refs.items())

@@ -39,6 +39,7 @@ def build_summary(
                 "name": s["name"],
                 "status": s["status"],
                 "skills": s["skills"]["used"],
+                "missingSkills": s["skills"].get("missing") or [],
                 "summary": s["summary"],
                 "changes": s["changes"],
             }
@@ -68,6 +69,8 @@ def render_markdown(summary: dict[str, Any]) -> str:
     for stage in summary["stages"]:
         used = stage["skills"]
         skills = "not recorded" if used is None else ", ".join(used) or "none"
+        if stage.get("missingSkills"):
+            skills += f" (missing: {', '.join(stage['missingSkills'])})"
         change = stage["changes"]
         size = (
             _size(len(change["files"]), change["added"], change["removed"])

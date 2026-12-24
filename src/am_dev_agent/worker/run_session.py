@@ -32,10 +32,12 @@ import sys
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import replace, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from am_dev_agent.adapters.coding import tracing
+from am_dev_agent.adapters.session_policy.required_skills import missing_after
 from am_dev_agent.adapters.coding import proc_group
 from am_dev_agent.adapters.coding.checkpoint import (
     build_handoff,
@@ -391,6 +393,7 @@ class _SessionRun:
             "lease lost session_id=%s; CLI stopped, branch pushed, session left to the reaper",
             self.sid,
         )
+        tracing.send(work, stage_passed=None)
         return EXIT_LOST_LEASE
 
     def _stop(self, reason: str, code: int) -> int:
@@ -408,6 +411,7 @@ class _SessionRun:
         self._free_slot()
         self._release_lease()
         log.warning("worker stopped session_id=%s reason=%s exit=%s", self.sid, reason, code)
+        self._trace()
         return code if persisted else EXIT_STORE_UNAVAILABLE
 
     def _terminated(self) -> int:
@@ -429,6 +433,8 @@ class _SessionRun:
         self._free_slot()
         self._release_lease()
         log.warning("worker terminated session_id=%s exit=%s", self.sid, code)
+        self.spool.flush()  # before the send: the stop watchdog may fire during it
+        self._trace()
         return code if persisted else EXIT_STORE_UNAVAILABLE
 
     def _pause(self, reason: str, *, detail: str) -> None:
@@ -465,8 +471,12 @@ class _SessionRun:
             self._advance_work()
         self._free_slot()
         self._release_lease()
+        self._trace()  # last: a slow Langfuse must not hold the slot
         log.info("worker done session_id=%s status=%s persisted=%s", self.sid, work.status, persisted)
         return EXIT_DONE if persisted else EXIT_STORE_UNAVAILABLE
+
+    def _trace(self) -> None:
+        tracing.send(self.work, stage_passed=tracing.stage_result(self.work, self.d.work_store))
 
     def _advance_work(self) -> None:
         work = self.work
@@ -483,6 +493,7 @@ class _SessionRun:
             review_result=res if res.get("kind") == "review" else None,
             pr_url=work.pr_url,
         )
+        evidence = replace(evidence, missing_skills=missing_after(work))
         autonomy = (work.session_policy.autonomy or "").strip().lower()
         auto = autonomy != "manual"
 
@@ -560,6 +571,7 @@ class _SessionRun:
             return self._lost()
         self._free_slot()
         self._release_lease()
+        self._trace()
         return EXIT_ERROR
 
     def _requeue(self, note: str, code: int) -> int:

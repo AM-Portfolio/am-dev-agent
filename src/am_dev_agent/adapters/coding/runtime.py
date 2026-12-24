@@ -11,11 +11,20 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from am_dev_agent.adapters.coding import tracing
+from am_dev_agent.adapters.coding.skill_gate import write_settings
+from am_dev_agent.adapters.session_policy.required_skills import (
+    disarming_settings,
+    gate_enabled,
+    not_installed,
+    required_for,
+)
 from am_dev_agent.adapters.coding.prompt import build_prompt
 from am_dev_agent.adapters.coding.stream_detail import (
     diff_stats,
     head_sha,
     merge_stats,
+    loaded_by,
     parse_skill_uses,
     parse_work_summary,
 )
@@ -191,6 +200,13 @@ class CodingRuntime:
         """Start the CLI. `prompt` replaces the task (resume brief); `resume_id` is the
         vendor session id for Claude's native --resume."""
         task = prompt or session.task
+        required = (
+            required_for(session.session_policy.phase, session.task) if gate_enabled() else []
+        )
+        if required and session.backend != "claude-code":
+            return self._refuse(
+                session, f"{session.backend} cannot be gated; this stage needs {', '.join(required)}"
+            )
         # Only Claude Code: the other launchers cannot take a multi-line prompt on Windows.
         if session.backend == "claude-code" and not resume_id:  # a native resume has the brief
             task = build_prompt(session, task)
@@ -220,6 +236,8 @@ class CodingRuntime:
                 session.id,
                 {"type": "spawn_failed", "reason": "binary_missing", "backend": session.backend},
             )
+            if required:
+                session.used_skills, session.loaded_skills = [], []  # nothing proven
             session.status = "unavailable"
             session.error = "backend_unavailable"
             return None
@@ -235,12 +253,24 @@ class CodingRuntime:
             env["DEV_AGENT_CONTEXT_SEED"] = session.context_seed[:12000]
         if self.env_filter is not None:
             env = self.env_filter(env)
+        env = tracing.without_keys(env)
+
+        if required:
+            problem = self._gate_problem(required, env, cwd)
+            if problem:
+                return self._refuse(session, problem)
+            session.used_skills = session.used_skills or []  # proof is now expected
+            if not resume_id:
+                task = (
+                    f"Before anything else, load with the Skill tool: {', '.join(required)}. "
+                    f"Other tools are blocked until then.\n\n{task}"
+                )
 
         stream_json = False
         stdin_prompt: str | None = None
         # Non-interactive: Claude/Gemini need -p or they open a TTY session.
         if session.backend == "claude-code":
-            stream_json = _stream_json_enabled()
+            stream_json = bool(required) or _stream_json_enabled()  # proof needs it
             if stream_json:
                 # stream-json under -p requires --verbose
                 cmd = [binary, "-p", "--output-format", "stream-json", "--verbose"]
@@ -252,6 +282,8 @@ class CodingRuntime:
             ).strip().lower()
             if skip not in {"0", "false", "no", "off"}:
                 cmd.append("--dangerously-skip-permissions")
+            if required:
+                cmd += ["--settings", write_settings(session.id, required)]
             if resume_id:
                 cmd += ["--resume", resume_id]
             if binary.lower().endswith((".cmd", ".bat")):
@@ -393,14 +425,19 @@ class CodingRuntime:
         def _pump() -> None:
             assert proc.stdout is not None
             parsed_any = False
+            pending_skills: dict[str, str] = {}
             try:
                 for line in proc.stdout:
                     text = line.rstrip("\n")
                     parsed = parse_stream_json_line(text) if stream_json else None
                     if stream_json:
+                        tracing.observe(session.id, text)
                         sid = stream_json_session_id(text)
                         if sid and sid != session.vendor_session_id:
                             session.vendor_session_id = sid
+                        for name in loaded_by(text, pending_skills):  # results are not "parsed" lines
+                            if name not in session.loaded_skills:
+                                session.loaded_skills.append(name)
                     if parsed is None:
                         _emit(text)
                         continue
@@ -477,6 +514,22 @@ class CodingRuntime:
             self._handles[session.id] = handle
         t.start()
         return handle
+
+    def _refuse(self, session: CodingSession, problem: str) -> None:
+        log.warning("spawn refused session_id=%s: %s", session.id, problem)
+        append_event(
+            session.id,
+            {"type": "spawn_failed", "reason": problem, "backend": session.backend},
+        )
+        session.status, session.error = "failed", problem
+        session.used_skills, session.loaded_skills = [], []  # nothing proven
+
+    def _gate_problem(self, required: list[str], env: dict[str, str], cwd: str) -> str | None:
+        settings = disarming_settings(cwd)
+        if settings:
+            return f"{settings} sets env vars, which could switch the skill gate off; remove them"
+        missing = not_installed(required, env)
+        return f"required skill or rules not installed: {', '.join(missing)}" if missing else None
 
     def cancel(self, session_id: str) -> None:
         with self._lock:

@@ -36,6 +36,21 @@ vault:
         DEV_AGENT_WORKER_NAMESPACE: "DEV_AGENT_WORKER_NAMESPACE"
         DEV_AGENT_CLI_HOME_PVC: "DEV_AGENT_CLI_HOME_PVC"
         DEV_AGENT_WORKER_SECRET: "DEV_AGENT_WORKER_SECRET"
+        LANGFUSE_HOST: "LANGFUSE_HOST"
+        LANGFUSE_PUBLIC_KEY: "LANGFUSE_PUBLIC_KEY"
+        LANGFUSE_SECRET_KEY: "LANGFUSE_SECRET_KEY"
+        DEV_AGENT_CODING_DRY_RUN: "DEV_AGENT_CODING_DRY_RUN"
+        DEV_AGENT_SKILL_GATE: "DEV_AGENT_SKILL_GATE"
+
+# The base file's limits are too small for dev, and its images also need ghcr-creds.
+resources:
+  requests: { cpu: 200m, memory: 256Mi }
+  limits: { cpu: "2", memory: 2Gi }
+global:
+  image:
+    imagePullSecrets:
+      - name: ghcr-creds
+      - name: regcred
 
 # The API reads the mirror to decide whether a repo is ready to dispatch.
 extraVolumes:

@@ -34,14 +34,14 @@ Use the suggestedSkills list for this session as the primary set; add others onl
 _PHASE_SKILLS: dict[str, list[str]] = {
     "plan": [
         "am-requirement",
-        "superpowers-brainstorming",
-        "superpowers-writing-plans",
-        "superpowers-using-git-worktrees",
+        "superpowers:brainstorming",
+        "superpowers:writing-plans",
+        "superpowers:using-git-worktrees",
     ],
     "analysis": [
         "am-code-intelligence",
         "am-repo-catalog",
-        "superpowers-systematic-debugging",
+        "superpowers:systematic-debugging",
     ],
     "implement": [
         "am-service-api",
@@ -58,23 +58,23 @@ _PHASE_SKILLS: dict[str, list[str]] = {
         "am-repo-structure",
     ],
     "test": [
-        "superpowers-test-driven-development",
+        "superpowers:test-driven-development",
         "am-qa-playwright",
-        "superpowers-verification-before-completion",
+        "superpowers:verification-before-completion",
     ],
     "review": [
         "am-code-review",
-        "superpowers-requesting-code-review",
-        "superpowers-verification-before-completion",
+        "superpowers:requesting-code-review",
+        "superpowers:verification-before-completion",
     ],
     "merge": [],
 }
 
 # Keyword → skills (additive). First matching phase hint can also shift phase.
 _QUERY_RULES: list[tuple[re.Pattern[str], list[str], str | None]] = [
-    (re.compile(r"\b(plan|spec|requirement|brainstorm|design doc)\b", re.I), ["am-requirement", "superpowers-writing-plans"], "plan"),
-    (re.compile(r"\b(review|pr review|code review|critique)\b", re.I), ["am-code-review", "superpowers-requesting-code-review"], "review"),
-    (re.compile(r"\b(test|pytest|playwright|e2e|tdd|coverage)\b", re.I), ["superpowers-test-driven-development", "am-qa-playwright"], "test"),
+    (re.compile(r"\b(plan|spec|requirement|brainstorm|design doc)\b", re.I), ["am-requirement", "superpowers:writing-plans"], "plan"),
+    (re.compile(r"\b(review|pr review|code review|critique)\b", re.I), ["am-code-review", "superpowers:requesting-code-review"], "review"),
+    (re.compile(r"\b(test|pytest|playwright|e2e|tdd|coverage)\b", re.I), ["superpowers:test-driven-development", "am-qa-playwright"], "test"),
     (re.compile(r"\b(openapi|api|dto|endpoint|contract|sdk)\b", re.I), ["am-service-api", "am-specs-contract-quality"], "implement"),
     (re.compile(r"\b(gitops|argocd|helm|deploy|kind|fleet)\b", re.I), ["am-gitops", "am-deploy", "am-kind-fleet"], "implement"),
     (re.compile(r"\b(vault|secret|credential)\b", re.I), ["am-vault-mappings"], None),
@@ -83,7 +83,7 @@ _QUERY_RULES: list[tuple[re.Pattern[str], list[str], str | None]] = [
     (re.compile(r"\b(db|schema|postgres|migration)\b", re.I), ["am-db-design"], None),
     (re.compile(r"\b(mcp|hub|tool)\b", re.I), ["am-mcp"], None),
     (re.compile(r"\b(ui|frontend|flutter|jarvis|stitch)\b", re.I), ["am-flutter-ui", "am-modern-ui-preview", "am-stitch"], "implement"),
-    (re.compile(r"\b(debug|bug|fix|root.?cause|incident)\b", re.I), ["superpowers-systematic-debugging"], "analysis"),
+    (re.compile(r"\b(debug|bug|fix|root.?cause|incident)\b", re.I), ["superpowers:systematic-debugging"], "analysis"),
     (re.compile(r"\b(write|docs|readme|adr|document)\b", re.I), ["am-requirement"], "write"),
     (re.compile(r"\b(build|compile|package|bake)\b", re.I), ["am-run-in-terminal"], "build"),
     (re.compile(r"\b(postman|collection)\b", re.I), ["am-postman"], None),
@@ -177,7 +177,8 @@ def suggest_skills(
     if available is not None:
         filtered: list[str] = []
         for s in ordered:
-            if s in available:
+            # "plugin:skill" lives in the CLI's home, which this listing cannot see.
+            if s in available or ":" in s:
                 filtered.append(s)
             else:
                 unavailable.append(s)

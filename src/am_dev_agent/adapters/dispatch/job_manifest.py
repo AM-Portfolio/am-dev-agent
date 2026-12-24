@@ -39,6 +39,8 @@ SECRET_KEYS: tuple[tuple[str, bool], ...] = (
     ("DEV_AGENT_REDIS_USERNAME", True),
     ("DEV_AGENT_REDIS_PASSWORD", True),
     ("GIT_TOKEN", False),
+    ("LANGFUSE_PUBLIC_KEY", True),
+    ("LANGFUSE_SECRET_KEY", True),
 )
 # The only config copied as literal values: non-secret settings the worker reads. A new
 # setting is NOT copied until it is added here (secrets go in SECRET_KEYS instead).
@@ -62,6 +64,8 @@ WORKER_ENV_ALLOWLIST: frozenset[str] = frozenset({
     # coding backends
     "DEV_AGENT_CODING_DRY_RUN", "DEV_AGENT_ENABLED_BACKENDS",
     "DEV_AGENT_CLAUDE_BIN", "DEV_AGENT_CLAUDE_SKIP_PERMISSIONS", "DEV_AGENT_CLAUDE_STREAM_JSON",
+    "DEV_AGENT_SKILL_GATE",
+    "LANGFUSE_HOST",
     "DEV_AGENT_CODEX_BIN", "DEV_AGENT_ANTIGRAVITY_BIN", "DEV_AGENT_ANTIGRAVITY_SKIP_PERMISSIONS",
     "DEV_AGENT_OPENHANDS_LOCAL", "DEV_AGENT_OPENHANDS_URL",
     "DEV_AGENT_HERMES_LOCAL", "DEV_AGENT_HERMES_URL",

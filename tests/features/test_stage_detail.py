@@ -129,7 +129,7 @@ def test_progress_reports_skills_and_changes_per_stage(world):  # noqa: F811
         reg.work_store.get(plan.work_id), {plan.id: session}, reg.workflow_engine)["stages"]
     assert stages[0]["skills"] == {
         "suggested": ["am-requirement", "am-kafka"], "used": ["am-requirement"],
-        "notUsed": ["am-kafka"]}
+        "notUsed": ["am-kafka"], "required": [], "missing": []}
     assert stages[0]["changes"]["added"] == 3
 
 

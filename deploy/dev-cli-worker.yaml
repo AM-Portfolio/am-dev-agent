@@ -34,7 +34,7 @@ spec:
         - name: am-dev-agent-cli-worker
           # deploy/cli-setup.Dockerfile: worker image plus amctl. Each start syncs skills, rules,
           # agents and the dev MCP hub into the home volume that session Jobs mount.
-          image: ghcr.io/am-portfolio/am-dev-agent/am-dev-agent-cli:local-amctl
+          image: ghcr.io/am-portfolio/am-dev-agent/am-dev-agent-cli:local-amctl-rules
           env:
             - {name: HOME, value: /home/node}
             - {name: ENABLE_CLAUDEAI_MCP_SERVERS, value: "false"}

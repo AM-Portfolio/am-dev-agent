@@ -14,6 +14,30 @@ log = get_logger("stream_detail")
 _SKILL_FILE_RE = re.compile(r"([^/\\]+)[/\\]SKILL\.md$")
 
 
+def loaded_by(line: str, pending: dict[str, str]) -> list[str]:
+    """Skills proven loaded by this line: a Skill call whose result was not an error.
+
+    `pending` carries calls still waiting for their result between lines.
+    """
+    try:
+        blocks = json.loads(line)["message"]["content"]
+    except (ValueError, KeyError, TypeError):
+        return []
+    names: list[str] = []
+    for block in blocks if isinstance(blocks, list) else []:
+        if not isinstance(block, dict):
+            continue
+        if block.get("type") == "tool_use" and block.get("name") == "Skill":
+            skill = (block.get("input") or {}).get("skill")
+            if skill:
+                pending[str(block.get("id"))] = str(skill)
+        elif block.get("type") == "tool_result":
+            skill = pending.pop(str(block.get("tool_use_id")), None)
+            if skill and not block.get("is_error"):
+                names.append(skill)
+    return names
+
+
 def parse_skill_uses(line: str) -> list[str]:
     """Skill names in one stream-json line: a Skill call, or a Read of a SKILL.md."""
     try:
@@ -36,12 +60,29 @@ def parse_skill_uses(line: str) -> list[str]:
 
 
 _SECRET_RE = re.compile(
+    # tokens known by their prefix
     r"(\bgh[pousr]_[A-Za-z0-9]{16,}|\bgithub_pat_\w{16,}|\bsk-[\w-]{16,}|\bAKIA[0-9A-Z]{12,}"
     r"|\bhvs\.[\w-]{8,}|\bxox[abprs]-[\w-]{10,}|\beyJ[\w-]+\.[\w-]+\.[\w-]*"
-    r"|(?i:password|passwd|secret|token|api[_-]?key)\s*[=:]\s*[^\s,;]{6,}"
-    r"|(?<=://)[^/\s:@]+:[^/\s@]+(?=@))"
+    r"|\bglpat-[\w-]{16,}|\bAIza[\w-]{30,}|\b[ps]k-lf-[\w-]{8,}|\bamt_[\w-]{16,}"
+    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----(?s:.*?)(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)"
+    # named values: password=x, "password": "x y", LANGFUSE_SECRET_KEY=x
+    r"|(?i:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)[\w.-]{0,60}"
+    r"(?:\\?[\"'])?\s*(?:=|:(?!:))\s*"
+    r"(?:(?P<quote>\\?[\"'])(?:(?!(?P=quote)).)+(?:(?P=quote)|$)|[^\s\"']{6,})"
+    # headers, command flags, signed URLs, credentials inside a URL
+    r"|(?i:\bbearer\s+|\bauthorization[\"']?\s*[:=]\s*[\"']?(?:basic|token)\s+)[\w.+/=~-]{8,}"
+    r"|(?i:--(?:password|passwd|token|secret|client-secret|api-?key))(?:\s+|=)[^\s;|&]+"
+    r"|(?<!\S)(?:-u\s*|--user(?:\s+|=))[\"']?[A-Za-z_$][^\s:\"'=]*:[^\s\"']+"
+    r"|(?<!\S)-(?i:password)\s+[^\s;|&]+"
+    r"|(?i:\bsshpass\s+-p)\s*[^\s;|&]+"
+    r"|(?i:[?&](?:sig|signature|x-amz-signature|x-amz-credential|key)=)[^&\s\"']+"
+    r"|(?<=://)[^/\s@?#\"']+(?=@))"
 )
 _MAX_COUNTED_BYTES = 2 * 1024 * 1024
+
+
+def mask(text: str) -> str:
+    return _SECRET_RE.sub("***", text)
 
 
 def parse_work_summary(line: str) -> str:

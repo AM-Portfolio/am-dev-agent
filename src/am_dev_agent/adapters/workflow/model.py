@@ -38,6 +38,7 @@ class Evidence:
     deploy_exit: int | None = None
     deploy_configured: bool = False
     deploy_url: str | None = None
+    missing_skills: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

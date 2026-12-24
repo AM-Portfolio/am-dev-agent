@@ -80,7 +80,7 @@ class SessionContextSeeder:
             parts.append(f"branch: {branch or '-'}")
             parts.append(
                 "Work only on this branch in this worktree. If you are already in a linked "
-                "worktree, do not create another (superpowers-using-git-worktrees step 0)."
+                "worktree, do not create another (superpowers:using-git-worktrees step 0)."
             )
             parts.append("")
         if suggested_skills:

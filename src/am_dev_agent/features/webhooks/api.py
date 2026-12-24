@@ -176,7 +176,7 @@ async def webhook_n8n(
 
     req = WorkRequest(
         source="webhook",
-        backend=body.backend or "codex",
+        backend=body.backend or "claude-code",
         task=body.task,
         requester=body.requester or "n8n",
         repo=body.repo,
@@ -197,7 +197,7 @@ async def webhook_n8n(
         "webhook_n8n accepted session_id=%s reused=%s backend=%s",
         result.session_id,
         result.reused,
-        body.backend or "codex",
+        body.backend or "claude-code",
     )
     return JSONResponse(
         status_code=status.HTTP_202_ACCEPTED,
