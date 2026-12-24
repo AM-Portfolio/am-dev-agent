@@ -167,3 +167,26 @@ def notify_approval_needed(
             branch,
         )
     return sent
+
+
+def notify_design_waiting(
+    *, session_id: str, work_id: str, repo: str, branch: str, slug: str,
+    priority: int, plan_result: dict | None,
+) -> None:
+    """Tell a person a design waits for approval. Never fails the caller."""
+    plan = (plan_result or {}).get("plan") or plan_result or {}
+    summary = str(plan.get("summary") or "") if isinstance(plan, dict) else ""
+    try:
+        notify_approval_needed(
+            session_id=session_id,
+            work_id=work_id,
+            repo=repo,
+            branch=branch,
+            sha="latest",
+            run_url="",
+            priority_label=f"P{0 if priority >= 100 else 1 if priority >= 50 else 2}",
+            title=f"Approve design for {slug} in {repo}",
+            summary=summary or f"Plan completed for {slug}; ready for review.",
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.warning("design notification failed session_id=%s: %s", session_id, exc)

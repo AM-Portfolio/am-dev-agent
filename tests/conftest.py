@@ -19,6 +19,11 @@ def _default_guardrails_for_legacy_tests(monkeypatch):
     """Legacy unit tests omit priority and create >10 sessions; test_guardrails_controls unsets these."""
     monkeypatch.setenv("DEV_AGENT_MIN_PRIORITY", "0")
     monkeypatch.setenv("DEV_AGENT_MAX_DAILY_FEATURES", "0")
+    # CI has no skills installed; test_skill_gate turns the gate on.
+    monkeypatch.setenv("DEV_AGENT_SKILL_GATE", "0")
+    # A machine with Langfuse set up must not receive traces from test runs.
+    for name in ("LANGFUSE_HOST", "LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY"):
+        monkeypatch.delenv(name, raising=False)
 
 
 @pytest.fixture

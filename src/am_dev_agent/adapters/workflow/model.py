@@ -38,6 +38,7 @@ class Evidence:
     deploy_exit: int | None = None
     deploy_configured: bool = False
     deploy_url: str | None = None
+    missing_skills: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -72,6 +73,10 @@ class WorkItem:
     version: int
     created_at: float
     updated_at: float
+    # "human:<user>" who approved the design; None until approved.
+    plan_approved_by: str | None = None
+    # Set when the work starts; later stages inherit it.
+    autopilot: bool = False
 
 
 @dataclass(frozen=True)
@@ -83,6 +88,7 @@ class Launch:
 @dataclass(frozen=True)
 class Wait:
     stage: Stage
+    reason: str = ""
 
 
 @dataclass(frozen=True)

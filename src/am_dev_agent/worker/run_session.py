@@ -32,10 +32,12 @@ import sys
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import replace, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from am_dev_agent.adapters.coding import tracing
+from am_dev_agent.adapters.session_policy.required_skills import missing_after
 from am_dev_agent.adapters.coding import proc_group
 from am_dev_agent.adapters.coding.checkpoint import (
     build_handoff,
@@ -47,8 +49,9 @@ from am_dev_agent.adapters.coding.checkpoint import (
 from am_dev_agent.adapters.coding.runtime import configure_event_log, pause_session
 from am_dev_agent.adapters.coding.session_fields import delta, draft
 from am_dev_agent.adapters.session_store.codec import session_from_dict, session_to_dict
+from am_dev_agent.adapters.coding.write_scope import limited_to_docs
 from am_dev_agent.adapters.work_store.factory import build_work_store
-from am_dev_agent.adapters.workflow.evidence import collect_evidence
+from am_dev_agent.adapters.workflow.evidence import collect_evidence, read_design
 from am_dev_agent.adapters.workflow.model import Launch, WorkItem
 from am_dev_agent.adapters.workflow.service import (
     VALID_STAGES,
@@ -390,6 +393,7 @@ class _SessionRun:
             "lease lost session_id=%s; CLI stopped, branch pushed, session left to the reaper",
             self.sid,
         )
+        tracing.send(work, stage_passed=None)
         return EXIT_LOST_LEASE
 
     def _stop(self, reason: str, code: int) -> int:
@@ -407,6 +411,7 @@ class _SessionRun:
         self._free_slot()
         self._release_lease()
         log.warning("worker stopped session_id=%s reason=%s exit=%s", self.sid, reason, code)
+        self._trace()
         return code if persisted else EXIT_STORE_UNAVAILABLE
 
     def _terminated(self) -> int:
@@ -428,6 +433,8 @@ class _SessionRun:
         self._free_slot()
         self._release_lease()
         log.warning("worker terminated session_id=%s exit=%s", self.sid, code)
+        self.spool.flush()  # before the send: the stop watchdog may fire during it
+        self._trace()
         return code if persisted else EXIT_STORE_UNAVAILABLE
 
     def _pause(self, reason: str, *, detail: str) -> None:
@@ -446,22 +453,53 @@ class _SessionRun:
         work = self.work
         self._fence()
         if work.worktree_path:
-            self.saver.commit(work, "finished")
-            if self.saver.unpushed:
-                self.saver.push(work)
+            self.saver.finish(work)
             self.saver.refresh_changes(work)
+        if work.worktree_path and (work.session_policy.phase or "") == "plan":
+            # Kept on the session: the worktree does not outlive this Job.
+            text = read_design(Path(work.worktree_path), work.slug or "")
+            if text:
+                res = work.result if isinstance(work.result, dict) else {"kind": "plan"}
+                work.result = {**res, "design": text}
         if not self._lease_ours():
             return self._lost()
         self._unfence()
+        self._hold_for_answer()
         persisted = self._persist()
         if self._foreign:  # handed to another run: its slot and lease, not ours
             return self._lost()
         if persisted and self.d.work_store is not None and work.work_id and work.status not in {"cancelled", "paused"}:
             self._advance_work()
+        # Read while the lease is ours: a retry cannot run, so the stage status is this run's.
+        passed = tracing.stage_result(work, self.d.work_store)
         self._free_slot()
         self._release_lease()
+        self._trace(passed)  # last: a slow Langfuse must not hold the slot
         log.info("worker done session_id=%s status=%s persisted=%s", self.sid, work.status, persisted)
         return EXIT_DONE if persisted else EXIT_STORE_UNAVAILABLE
+
+    def _hold_for_answer(self) -> None:
+        """A run that ended on a question is paused until a person answers: the stage is not judged."""
+        if self.work.status != "coding_done":
+            return
+        try:
+            stored = self.d.store.get(self.sid)
+        except Exception:  # noqa: BLE001 - a question may be pending: do not call the run done
+            log.warning("pending question not read session_id=%s", self.sid, exc_info=True)
+            self.work.status, self.work.pause_reason = "paused", "awaiting_answer"
+            return
+        if stored is not None and stored.pending_prompt is not None:
+            self.work.pending_prompt = stored.pending_prompt
+            self.work.status, self.work.pause_reason = "paused", "awaiting_answer"
+
+    def _trace(self, passed: bool | None = None) -> None:
+        # Asks are written straight to the store by the registry, not to `work`.
+        try:
+            stored = self.d.store.get(self.sid)
+            self.work.decisions = list(stored.decisions) if stored else self.work.decisions
+        except Exception:  # noqa: BLE001
+            log.warning("decision log not read for the trace session_id=%s", self.sid)
+        tracing.send(self.work, stage_passed=passed)
 
     def _advance_work(self) -> None:
         work = self.work
@@ -478,11 +516,8 @@ class _SessionRun:
             review_result=res if res.get("kind") == "review" else None,
             pr_url=work.pr_url,
         )
+        evidence = replace(evidence, missing_skills=missing_after(work))
         autonomy = (work.session_policy.autonomy or "").strip().lower()
-        plan_gate = (
-            autonomy != "autonomous"
-            and work.session_policy.gates.get("plan") == "require_approval"
-        )
         auto = autonomy != "manual"
 
         def _launch(item: WorkItem, action: Launch) -> None:
@@ -513,20 +548,37 @@ class _SessionRun:
                 skills=dict(work.session_policy.skills),
             )
             nxt.priority = work.priority
+            nxt.no_push, nxt.start_commit = work.no_push, work.start_commit
+            nxt.docs_only = limited_to_docs(action.stage, item.repo, item)
             self.d.store.put(nxt)
             self.d.queue.admit(nxt.id, repo=nxt.repo, priority=nxt.priority)
 
         try:
-            advance_work_item(
+            before = self.d.work_store.get(work.work_id)
+            prior = before.stages.get(stage) if before is not None else None
+            first_finish = prior is None or self.sid not in prior.session_ids
+            action = advance_work_item(
                 work.work_id,
                 self.sid,
                 stage=stage,
                 evidence=evidence,
                 work_store=self.d.work_store,
-                plan_requires_approval=plan_gate,
                 auto_launch=auto,
                 launch_stage=_launch,
             )
+            if first_finish and stage == "plan" and getattr(action, "reason", "") == "awaiting_approval":
+                from am_dev_agent.adapters import notifications
+
+                item = self.d.work_store.get(work.work_id)
+                notifications.notify_design_waiting(
+                    session_id=self.sid,
+                    work_id=item.id,
+                    repo=item.repo,
+                    branch=item.branch,
+                    slug=item.slug,
+                    priority=work.priority,
+                    plan_result=evidence.plan_result,
+                )
         except Exception:  # noqa: BLE001 - never lose worker done exit on advance error
             log.exception("work item advance failed session_id=%s work_id=%s", self.sid, work.work_id)
 
@@ -543,6 +595,7 @@ class _SessionRun:
             return self._lost()
         self._free_slot()
         self._release_lease()
+        self._trace()
         return EXIT_ERROR
 
     def _requeue(self, note: str, code: int) -> int:

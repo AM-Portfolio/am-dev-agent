@@ -47,6 +47,8 @@ class CodingSession:
     pending_prompt: PendingPrompt | None = None
     last_answer: str | None = None
     slug: str | None = None
+    start_commit: str | None = None  # pinned by the caller; the branch starts here
+    no_push: bool = False  # eval runs: the branch never leaves the worker
     result: dict[str, Any] | None = None
     vendor_session_id: str | None = None  # CLI's own session id (native resume)
     pause_reason: str | None = None  # limit_hit | worker_lost while status == paused
@@ -60,6 +62,12 @@ class CodingSession:
     op_started_at: float | None = None
     op_result: dict[str, Any] | None = None
     work_id: str | None = None
+    docs_only: bool = False  # no approved design: commit and push only docs/
+    used_skills: list[str] | None = None  # None: not recorded (no stream to read)
+    loaded_skills: list[str] = field(default_factory=list)  # proven by a result
+    diff_stats: dict[str, Any] = field(default_factory=dict)
+    work_summary: str = ""
+    decisions: list[dict[str, Any]] = field(default_factory=list)  # one per answered question
     version: int = 0  # bumped by the store on every write (optimistic concurrency)
 
     def to_dict(self) -> dict[str, Any]:
@@ -110,6 +118,10 @@ class CodingSession:
             "phase": self.session_policy.phase,
             "suggestedSkills": list(self.session_policy.suggested_skills),
             "workId": self.work_id,
+            "usedSkills": self.used_skills,
+            "diffStats": self.diff_stats,
+            "workSummary": self.work_summary,
+            "decisions": list(self.decisions),
         }
 
 

@@ -14,6 +14,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from am_dev_agent.adapters.coding.write_scope import REFUSED, GitRun, docs_push_sha, off_branch_note
 from am_dev_agent.adapters.coding.base import CodingSession
 from am_dev_agent.adapters.git_worktree.manager import WorktreeInfo
 from am_dev_agent.adapters.repo_source.gitcmd import check_branch_name, check_repo_name
@@ -56,7 +57,10 @@ def prepare_workspace(
         if not branch or "not on the remote" not in str(exc):
             raise
         log.info("branch %s not pushed yet session_id=%s; starting from prod", branch, session.id)
+        branch = None
         prepared = repo_source.prepare(repo, dest=dest, branch=None)
+    # A pushed branch already holds the work; without one, start again from the pinned commit.
+    pin = None if branch else session.start_commit
     info = worktrees.create(
         repo=repo,
         session_id=session.id,
@@ -64,6 +68,7 @@ def prepare_workspace(
         slug=session.slug,
         repo_root=prepared.repo_root,
         base_branch=prepared.base_branch,
+        **({"base_commit": pin} if pin else {}),
     )
     if session.branch and info.branch != session.branch:
         log.warning(
@@ -73,12 +78,14 @@ def prepare_workspace(
     return info
 
 
-def push_branch(git: Any, worktree: str, branch: str, *, timeout: float) -> bool:
-    """Fast-forward push of HEAD to origin/<branch>. Never forced; False when rejected."""
+def push_branch(
+    git: Any, worktree: str, branch: str, *, timeout: float, source: str = "HEAD"
+) -> bool:
+    """Fast-forward push of `source` to origin/<branch>. Never forced; False when rejected."""
     ref = check_branch_name(branch)
     try:
         git.run(
-            ["push", "-q", "origin", f"HEAD:refs/heads/{ref}"],
+            ["push", "-q", "origin", f"{source}:refs/heads/{ref}"],
             cwd=Path(worktree),
             network=True,
             timeout=timeout,
@@ -118,9 +125,7 @@ class WorkspaceSaver:
         """
         if not self._safe_to_save(session):
             return None
-        sha = self._commit(
-            session.worktree_path, f"wip: {session.slug or session.id} autosave"
-        )
+        sha = self._wip(session, f"wip: {session.slug or session.id} autosave")
         if sha:
             self._unpushed = True
         if self._unpushed:
@@ -156,18 +161,58 @@ class WorkspaceSaver:
         return True
 
     def commit(self, session: CodingSession, why: str) -> str | None:
-        sha = self._commit(session.worktree_path, f"wip: {session.slug or session.id} {why}")
+        sha = self._wip(session, f"wip: {session.slug or session.id} {why}")
         if sha:
             self._unpushed = True
         return sha
 
     def push(self, session: CodingSession) -> bool:
+        if session.no_push:
+            return True
         if not session.worktree_path or not session.branch:
             return False
-        ok = push_branch(self._git, session.worktree_path, session.branch, timeout=self._timeout)
+        source = "HEAD"
+        if session.docs_only:
+            source = self._docs_sha(session)
+            if source is None:
+                if REFUSED not in session.logs:
+                    session.logs.append(REFUSED)
+                log.warning("%s session_id=%s", REFUSED, session.id)
+                return False
+        ok = push_branch(
+            self._git, session.worktree_path, session.branch, timeout=self._timeout, source=source
+        )
         if ok:
             self._unpushed = False
         return ok
+
+    def finish(self, session: CodingSession) -> None:
+        """Last commit and push of a run."""
+        self.commit(session, "finished")
+        # A docs-only CLI may have committed the files itself, leaving nothing for the WIP.
+        if self.unpushed or session.docs_only:
+            self.push(session)
+        if session.docs_only and session.branch:
+            # Also when there is nothing to push: the CLI may have committed elsewhere.
+            note = off_branch_note(self._runner(session), session.branch)
+            if note and note not in session.logs:
+                session.logs.append(note)
+
+    def _runner(self, session: CodingSession) -> GitRun:
+        def run(args: list[str], *, network: bool = False) -> str:
+            limit = self._timeout if network else _LOCAL_GIT_TIMEOUT
+            return self._git.run(
+                args, cwd=Path(session.worktree_path), network=network, timeout=limit
+            )
+
+        return run
+
+    def _docs_sha(self, session: CodingSession) -> str | None:
+        return docs_push_sha(self._runner(session), session.branch, session.base_sha)
+
+    def _wip(self, session: CodingSession, message: str) -> str | None:
+        limit = {"docs_only": True} if session.docs_only else {}
+        return self._commit(session.worktree_path, message, **limit)
 
     def refresh_changes(self, session: CodingSession) -> None:
         """changed_files / touched_symbols / touched_contracts from the branch diff."""

@@ -238,6 +238,14 @@ def skills_catalog_root() -> Path:
     return (Path.home() / ".asrax" / "skills").resolve()
 
 
+def profiles_catalog_root() -> Path:
+    """Role profiles installed by amctl, next to the skills folder by default."""
+    raw = env("DEV_AGENT_PROFILES_ROOT")
+    if raw:
+        return Path(raw).expanduser().resolve()
+    return (skills_catalog_root().parent / "profiles").resolve()
+
+
 def _truthy(raw: str) -> bool:
     return raw.lower() in {"1", "true", "yes", "on"}
 
@@ -367,12 +375,16 @@ def worker_namespace() -> str:
 
 
 def worker_service_account() -> str:
-    return env("DEV_AGENT_WORKER_SERVICE_ACCOUNT", "am-dev-agent-worker") or "am-dev-agent-worker"
+    return env("DEV_AGENT_WORKER_SERVICE_ACCOUNT", "am-backend-sa") or "am-backend-sa"
 
 
 def worker_secret_name() -> str:
     """Kubernetes Secret the worker reads its credentials from (secretKeyRef only)."""
-    return env("DEV_AGENT_WORKER_SECRET", "am-dev-agent-worker-env") or "am-dev-agent-worker-env"
+    return (
+        env("DEV_AGENT_WORKER_SECRET")
+        or env("DEV_AGENT_WORKER_SECRET_NAME")
+        or "am-dev-agent-worker-secrets"
+    )
 
 
 def mirror_pvc() -> str:

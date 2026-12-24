@@ -19,12 +19,19 @@ def _inner(result: dict | None, key: str) -> dict[str, Any]:
 
 
 def validate_plan(ev: Evidence) -> list[Failure]:
+    out: list[Failure] = []
+    code = [f for f in ev.changed_files if not f.startswith("docs/")]
+    if code:
+        out.append(Failure(
+            "code_before_approval",
+            "a plan may only change docs/; revert these files: " + ", ".join(code),
+        ))
     if ev.plan_result is None:
-        return [Failure("no_plan_file", "no plan result (PLAN.md / TODO.md) was produced")]
+        return [*out, Failure("no_plan_file", "no plan result (PLAN.md / TODO.md) was produced")]
     todo = _inner(ev.plan_result, "plan").get("todo")
     if not isinstance(todo, list) or not todo:
-        return [Failure("no_todo", "the plan lists no task items")]
-    return []
+        out.append(Failure("no_todo", "the plan lists no task items"))
+    return out
 
 
 def validate_implement(ev: Evidence) -> list[Failure]:

@@ -104,7 +104,7 @@ def test_mcp_start_session_visible_on_rest(tmp_path) -> None:
     r = client.get(f"/api/v1/dev-agent/sessions/{sid}", headers=hdr)
     assert r.status_code == 200
     assert r.json()["item"]["id"] == sid
-    assert r.json()["item"]["task"] == "fix via mcp"
+    assert r.json()["item"]["task"].startswith("fix via mcp\n\nStage requirements (plan):")
 
     own = client.get("/api/v1/dev-agent/ownership", headers=hdr)
     assert own.status_code == 200
@@ -143,3 +143,16 @@ def test_mcp_idempotency_reuses_session(tmp_path) -> None:
     assert r.status_code == 200
     assert r.json()["sessionId"] == a["sessionId"]
     assert r.json()["reused"] is True
+
+
+def test_mcp_start_takes_a_pinned_commit_and_no_push(tmp_path) -> None:
+    from am_dev_agent.mcp.tools import dev_agent_start_session
+
+    _client, _intake, app = _app(tmp_path)
+    bad = dev_agent_start_session(backend="openhands", task="t", base_sha="main")
+    assert bad["ok"] is False and "commit" in bad["error"]
+    out = dev_agent_start_session(
+        backend="openhands", task="pinned", repo="demo-repo", base_sha="a" * 40, no_push=True
+    )
+    stored = app.state.deps.coding.store.get(out["sessionId"])
+    assert stored.no_push is True and stored.start_commit == "a" * 40

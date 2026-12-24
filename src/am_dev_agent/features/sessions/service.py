@@ -102,6 +102,7 @@ def submit_ask(
     recommended: str | None = None,
     phase: str | None = None,
     skill: str | None = None,
+    reason: str = "",
 ) -> CodingSession:
     log.info(
         "submit_ask session_id=%s phase=%s skill=%s option_count=%s",
@@ -117,6 +118,7 @@ def submit_ask(
         recommended=recommended,
         phase=phase,
         skill=skill,
+        reason=reason,
     )
 
 

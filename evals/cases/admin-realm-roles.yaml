@@ -1,0 +1,7 @@
+id: admin-realm-roles
+repo: am-mkt-agents
+base_sha: 7e4482e70cf4c4621dfb0b5bdeedfdd5e9fcb0fa
+stage: plan
+source: "fix cd6548d22"
+task: |-
+  In dev, a user with the Keycloak realm role for marketing or admin is refused by the marketing agent. Design the fix.

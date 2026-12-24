@@ -15,9 +15,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key | gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg \
     && echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_22.x nodistro main" > /etc/apt/sources.list.d/nodesource.list \
     && apt-get update && apt-get install -y --no-install-recommends nodejs \
-    && npm install -g @anthropic-ai/claude-code@1.0.44 @google/gemini-cli@0.1.9 \
+    && npm install -g @anthropic-ai/claude-code@2.1.354 @google/gemini-cli@0.1.9 \
     && apt-get purge -y gnupg && apt-get autoremove -y \
     && rm -rf /var/lib/apt/lists/* /root/.npm
+
+# Session Jobs run as uid 1000; the mirror volume is root-owned, so git must be told to trust it.
+RUN useradd --uid 1000 --create-home --home-dir /home/node node \
+    && git config --system --add safe.directory '/mirror/*'
 
 WORKDIR /app
 
@@ -25,6 +29,10 @@ COPY pyproject.toml README.md ./
 COPY migrations/ migrations/
 COPY src/ src/
 RUN pip install --no-cache-dir ".[pg,redis,k8s,mcp]"
+
+# Recorded in each trace. CI and local builds pass --build-arg DEV_AGENT_COMMIT=<sha>.
+ARG DEV_AGENT_COMMIT=""
+ENV DEV_AGENT_COMMIT=$DEV_AGENT_COMMIT
 
 ENV TZ=Asia/Kolkata \
     DEV_AGENT_FILE_LOG=0

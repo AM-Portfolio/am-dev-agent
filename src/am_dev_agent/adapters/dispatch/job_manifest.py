@@ -28,13 +28,19 @@ log = get_logger("dispatch.manifest")
 WORKER_APP = "am-dev-agent-worker"
 MIRROR_APP = "am-dev-agent-mirror"
 WORKSPACE = "/workspace"
+# Claude refuses --dangerously-skip-permissions as root; 1000 is "node" in the login pod too.
+CLI_UID = 1000
+CLI_HOME = "/home/node"
 TTL_AFTER_FINISHED_SEC = 3600
 # Delivered only via secretKeyRef: (env name, optional?)
 SECRET_KEYS: tuple[tuple[str, bool], ...] = (
     ("DEV_AGENT_PG_URL", False),
     ("DEV_AGENT_REDIS_URL", True),
+    ("DEV_AGENT_REDIS_USERNAME", True),
     ("DEV_AGENT_REDIS_PASSWORD", True),
     ("GIT_TOKEN", False),
+    ("LANGFUSE_PUBLIC_KEY", True),
+    ("LANGFUSE_SECRET_KEY", True),
 )
 # The only config copied as literal values: non-secret settings the worker reads. A new
 # setting is NOT copied until it is added here (secrets go in SECRET_KEYS instead).
@@ -46,6 +52,7 @@ WORKER_ENV_ALLOWLIST: frozenset[str] = frozenset({
     # lease owner of the run; session Jobs always set it from the session (never copied)
     "DEV_AGENT_WORKER_ID",
     "DEV_AGENT_REDIS_HOST", "DEV_AGENT_REDIS_PORT", "DEV_AGENT_REDIS_DB",
+    "DEV_AGENT_REDIS_KEY_PREFIX",
     "DEV_AGENT_PG_CONNECT_TIMEOUT_SEC", "DEV_AGENT_PG_STATEMENT_TIMEOUT_MS",
     # caps
     "DEV_AGENT_GLOBAL_PARALLEL_MAX", "DEV_AGENT_REPO_PARALLEL_MAX", "DEV_AGENT_QUEUE_MAX",
@@ -57,6 +64,8 @@ WORKER_ENV_ALLOWLIST: frozenset[str] = frozenset({
     # coding backends
     "DEV_AGENT_CODING_DRY_RUN", "DEV_AGENT_ENABLED_BACKENDS",
     "DEV_AGENT_CLAUDE_BIN", "DEV_AGENT_CLAUDE_SKIP_PERMISSIONS", "DEV_AGENT_CLAUDE_STREAM_JSON",
+    "DEV_AGENT_SKILL_GATE",
+    "LANGFUSE_HOST",
     "DEV_AGENT_CODEX_BIN", "DEV_AGENT_ANTIGRAVITY_BIN", "DEV_AGENT_ANTIGRAVITY_SKIP_PERMISSIONS",
     "DEV_AGENT_OPENHANDS_LOCAL", "DEV_AGENT_OPENHANDS_URL",
     "DEV_AGENT_HERMES_LOCAL", "DEV_AGENT_HERMES_URL",
@@ -104,7 +113,8 @@ def worker_env() -> list[dict[str, Any]]:
         value = os.environ.get(name)
         if value is None:
             continue
-        if _SECRET_VALUE.search(value):
+        # A key namespace such as "sk-dev:" is not a key, and the API and worker must share it.
+        if name != "DEV_AGENT_REDIS_KEY_PREFIX" and _SECRET_VALUE.search(value):
             log.warning("worker env %s looks like it holds a credential; not copied", name)
             continue
         out.append({"name": name, "value": value})
@@ -155,6 +165,27 @@ def _job(name: str, labels: dict[str, str], command: list[str], *, mirror_rw: bo
     }
 
 
+def _run_as_cli_user(manifest: dict[str, Any]) -> None:
+    """Session and op Jobs run unprivileged. The mirror Job writes the shared volume, so not it."""
+    manifest["spec"]["template"]["spec"]["securityContext"] = {
+        "runAsUser": CLI_UID, "runAsGroup": CLI_UID, "fsGroup": CLI_UID, "runAsNonRoot": True,
+    }
+
+
+def _mount_cli_home(manifest: dict[str, Any]) -> None:
+    """The volume holding the CLI's own login (deploy/dev-cli-worker.yaml), when configured."""
+    claim = env("DEV_AGENT_CLI_HOME_PVC")
+    if not claim:
+        return
+    spec = manifest["spec"]["template"]["spec"]
+    spec["volumes"].append({"name": "cli-home", "persistentVolumeClaim": {"claimName": claim}})
+    container = spec["containers"][0]
+    container["volumeMounts"].append({"name": "cli-home", "mountPath": CLI_HOME})
+    container["env"].append({"name": "HOME", "value": CLI_HOME})
+    # Never give an unattended session the login owner's claude.ai connectors (mail, drive, ...).
+    container["env"].append({"name": "ENABLE_CLAUDEAI_MCP_SERVERS", "value": "false"})
+
+
 def session_job_name(session: Any) -> str:
     """One name per run: a resume gets its own, so a finished Job cannot block it.
 
@@ -176,6 +207,8 @@ def session_job_manifest(session: Any) -> dict[str, Any]:
         mirror_rw=False,
     )
     container = manifest["spec"]["template"]["spec"]["containers"][0]
+    _run_as_cli_user(manifest)
+    _mount_cli_home(manifest)
     owner = getattr(session, "worker_id", None) or name
     container["env"] = [e for e in container["env"] if e["name"] != "DEV_AGENT_WORKER_ID"]
     container["env"].append({"name": "DEV_AGENT_WORKER_ID", "value": owner})
@@ -194,6 +227,7 @@ def op_job_manifest(op: str, session_id: str, attempt: int = 0) -> dict[str, Any
         ["python", "-m", "am_dev_agent.worker.run_op", op, session_id, "--seq", str(seq)],
         mirror_rw=False,
     )
+    _run_as_cli_user(manifest)
     # Killed before its marker goes stale (OP_STALE_SEC): a taken-over op is never still running.
     manifest["spec"]["activeDeadlineSeconds"] = OP_JOB_DEADLINE_SEC
     return manifest

@@ -7,6 +7,7 @@
   The "test" stage with check_configured False is skipped by "system" with reason
   "no check command configured" (counts as satisfied although nominally required).
 - next_action(): first stage (pipeline order) not passed/skipped decides the action.
+  Implement never launches while the passed plan is unapproved (approve_plan()).
 - skip(): needs a non-blank reason and `by`. A required stage may only be waived by a
   human: by == "human" or by starting with "human:" (e.g. "human:alice"). Optional
   stages may be skipped by anyone.
@@ -28,6 +29,7 @@ from am_dev_agent.adapters.workflow.model import (
     Blocked,
     Done,
     Evidence,
+    Failure,
     Launch,
     Stage,
     StageSpec,
@@ -81,6 +83,10 @@ class WorkflowEngine:
         stages[stage] = state
         return replace(item, stages=stages, updated_at=self._now(), **kw)
 
+    def _needs_approval(self, item: WorkItem) -> bool:
+        # A plan a human skipped has no design to approve.
+        return self._state(item, "plan").status == "passed" and not item.plan_approved_by
+
     # -- API -------------------------------------------------------------------
 
     def new_item(
@@ -104,6 +110,8 @@ class WorkflowEngine:
             st = self._state(item, spec.name)
             if st.status in FINISHED:
                 continue
+            if spec.name == "implement" and st.status != "running" and self._needs_approval(item):
+                return Wait(stage="implement", reason="awaiting_approval")
             if st.status == "pending":
                 return Launch(stage=spec.name, failures=())
             if st.status == "running":
@@ -139,16 +147,21 @@ class WorkflowEngine:
         if not seen:
             state.session_ids.append(session_id)
 
-        if stage == "test" and not evidence.check_configured:
+        if stage == "test" and not evidence.check_configured and not evidence.missing_skills:
             state.status, state.failures = "skipped", []
             state.skip_reason, state.skipped_by = NO_CHECK_REASON, SYSTEM
             return self._with_stage(item, stage, state)
-        if stage == "deploy" and not evidence.deploy_configured:
+        if stage == "deploy" and not evidence.deploy_configured and not evidence.missing_skills:
             state.status, state.failures = "skipped", []
             state.skip_reason, state.skipped_by = "no deploy command configured", SYSTEM
             return self._with_stage(item, stage, state)
 
         failures = list(spec.validate(evidence))
+        if evidence.missing_skills:
+            names = ", ".join(evidence.missing_skills)
+            failures.append(
+                Failure("missing_skill", f"load with the Skill tool and follow: {names}")
+            )
         if failures:
             state.status, state.failures = "failed", failures
             if not seen:
@@ -157,6 +170,17 @@ class WorkflowEngine:
             state.status, state.failures = "passed", []
         extra = {"pr_url": evidence.pr_url} if stage == "pr" and not failures else {}
         return self._with_stage(item, stage, state, **extra)
+
+    def approve_plan(self, item: WorkItem, *, by: str) -> WorkItem:
+        by = (by or "").strip()
+        if not is_human(by):
+            raise BadRequestError("only a human (by='human:<user>') may approve a design")
+        plan = self._state(item, "plan")
+        if plan.status != "passed":
+            raise BadRequestError(f"there is no design to approve: stage plan is {plan.status}")
+        if item.plan_approved_by:
+            raise BadRequestError(f"the design is already approved by {item.plan_approved_by}")
+        return replace(item, plan_approved_by=by, updated_at=self._now())
 
     def skip(self, item: WorkItem, stage: Stage, *, reason: str, by: str) -> WorkItem:
         self._spec(stage)

@@ -15,7 +15,7 @@ from am_dev_agent.adapters.queue.global_queue import GlobalSpawnQueue
 from am_dev_agent.adapters.session_store.memory import MemorySessionStore
 from am_dev_agent.adapters.work_store.memory import MemoryWorkItemStore
 from am_dev_agent.adapters.workflow.engine import WorkflowEngine
-from am_dev_agent.adapters.workflow.model import Evidence, Launch
+from am_dev_agent.adapters.workflow.model import Evidence, Wait
 from am_dev_agent.adapters.workflow.stages import default_specs
 from am_dev_agent.adapters.workflow.validators import validate_deploy
 from am_dev_agent.app import create_app
@@ -43,7 +43,7 @@ class _StubAdapter(CodingBackendAdapter):
         )
 
 
-def test_autonomous_mode_bypasses_plan_gate(monkeypatch) -> None:
+def test_autonomous_mode_still_waits_for_design_approval(monkeypatch) -> None:
     monkeypatch.setenv("DEV_AGENT_CODING_DRY_RUN", "1")
     monkeypatch.setenv("DEV_AGENT_EXECUTION", "remote")
     work_store = MemoryWorkItemStore()
@@ -75,8 +75,7 @@ def test_autonomous_mode_bypasses_plan_gate(monkeypatch) -> None:
         pr_url=None,
     )
     action = reg.advance_session_work(s1, ev)
-    assert isinstance(action, Launch)
-    assert action.stage == "implement"
+    assert action == Wait("implement", "awaiting_approval")
 
 
 def test_deploy_stage_validator_and_auto_skip() -> None:

@@ -1,0 +1,7 @@
+id: portal-login-return
+repo: am-qa-agents
+base_sha: d61a98da6913de9f1623c77624927ea036cda36d
+stage: plan
+source: "fix 69040af80"
+task: |-
+  After signing in with AM Dev login, the user does not come back to the QA portal that was provisioned for them. Design the fix.

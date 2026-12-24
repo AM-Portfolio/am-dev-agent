@@ -176,7 +176,7 @@ async def webhook_n8n(
 
     req = WorkRequest(
         source="webhook",
-        backend=body.backend or "codex",
+        backend=body.backend or "claude-code",
         task=body.task,
         requester=body.requester or "n8n",
         repo=body.repo,
@@ -197,7 +197,7 @@ async def webhook_n8n(
         "webhook_n8n accepted session_id=%s reused=%s backend=%s",
         result.session_id,
         result.reused,
-        body.backend or "codex",
+        body.backend or "claude-code",
     )
     return JSONResponse(
         status_code=status.HTTP_202_ACCEPTED,
@@ -266,7 +266,11 @@ async def webhook_github_failure(
         import time as _time
         from am_dev_agent.adapters.coding.remote_session import new_remote_session
         from am_dev_agent.adapters.session_policy.policy import default_session_policy
-        from am_dev_agent.adapters.workflow.service import get_or_create_work_item
+        from am_dev_agent.adapters.git_worktree.naming import derive_slug, kind_for
+        from am_dev_agent.adapters.workflow.service import (
+            get_or_create_work_item,
+            stage_instruction,
+        )
 
         coding = _deps(request).coding
         existing_id = _deps(request).intake.idempotency.get(key)
@@ -288,16 +292,19 @@ async def webhook_github_failure(
                     },
                 )
         sid = coding.store.new_id()
+        # A CI fix also starts as a design: say so, or the session edits code and fails.
+        slug = derive_slug(task, data.get("slug"), kind=kind_for(task))
         sess = new_remote_session(
             session_id=sid,
             backend=str(data.get("backend") or "claude-code"),
-            task=task,
+            task=f"{task}\n\nStage requirements (plan): {stage_instruction('plan', slug)}",
             requester="github-ci",
             repo=repo,
-            slug=data.get("slug"),
+            slug=slug,
         )
         sess.status = "paused"
         sess.pause_reason = "awaiting_approval"
+        sess.docs_only = True  # it plans first; the fix runs after approval
         sess.priority = priority
         sess.session_policy = default_session_policy(autonomy="autonomous", phase="plan")
         sess.updated_at = _time.time()

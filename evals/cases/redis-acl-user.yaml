@@ -1,0 +1,7 @@
+id: redis-acl-user
+repo: am-dev-agent
+base_sha: d259b0fdf71cc3787d046caeb75c542dcb6c8937
+stage: plan
+source: "fix 27fb0638f"
+task: |-
+  The service cannot connect to a Redis that uses ACL users, only password-only auth works. Design the fix.

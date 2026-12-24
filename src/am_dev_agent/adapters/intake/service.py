@@ -78,6 +78,8 @@ class WorkIntake:
             skills=req.skills,
             priority=max(0, int(req.priority or 0)),
             slug=req.slug,
+            base_commit=req.base_commit,
+            no_push=req.no_push,
         )
 
         meta = req.to_meta()

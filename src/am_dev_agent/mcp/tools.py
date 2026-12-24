@@ -3,6 +3,7 @@
 Do NOT use `from __future__ import annotations` here.
 """
 
+import re
 from typing import Any, Optional
 
 from am_dev_agent.adapters.intake.models import WorkRequest
@@ -38,7 +39,13 @@ def dev_agent_start_session(
     priority: int = 0,
     idempotency_key: Optional[str] = None,
     external_ref: Optional[str] = None,
+    base_sha: Optional[str] = None,
+    no_push: bool = False,
+    slug: Optional[str] = None,
 ) -> dict[str, Any]:
+    """`base_sha`: full commit id the branch starts from. `no_push`: keep the branch in the worker."""
+    if base_sha and not re.fullmatch(r"[0-9a-f]{40}", base_sha):
+        return {"ok": False, "error": "base_sha must be a full commit id"}
     deps = get_deps()
     req = WorkRequest(
         source="mcp",
@@ -53,6 +60,9 @@ def dev_agent_start_session(
         priority=max(0, int(priority or 0)),
         idempotency_key=(idempotency_key or "").strip() or None,
         external_ref=external_ref,
+        base_commit=base_sha or None,
+        slug=(slug or "").strip() or None,
+        no_push=bool(no_push),
     )
     try:
         result = deps.intake.accept(req)
@@ -183,6 +193,12 @@ def dev_agent_approve_session(session_id: str) -> dict[str, Any]:
     """Approve a paused/awaiting_approval session (e.g. from CI failure) to run."""
     deps = get_deps()
     try:
+        current = deps.coding.get_session(session_id)
+        if current is not None and deps.coding.awaiting_design(current) is not None:
+            return {
+                "ok": False,
+                "error": "design approval needs a person: approve in the API or Cliq, not through MCP",
+            }
         session = deps.coding.resume_session(session_id)
     except (NotFoundError, BadRequestError) as exc:
         return {"ok": False, "error": str(exc)}

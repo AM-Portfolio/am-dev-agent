@@ -17,7 +17,7 @@ from am_dev_agent.adapters.workflow.validators import (
 
 GOOD = Evidence(
     commits_ahead=2,
-    changed_files=("a.py",),
+    changed_files=("docs/s/PLAN.md",),
     todo_open=(),
     plan_result={"plan": {"todo": [{"text": "do x", "done": False}]}},
     review_result={"review": {"verdict": "approve", "findings": [{"severity": "Minor"}]}},
@@ -106,3 +106,14 @@ def test_default_specs_order_and_defaults():
     specs = default_specs()
     assert tuple(s.name for s in specs) == STAGES == ("plan", "implement", "test", "review", "pr", "deploy")
     assert all(s.required and s.max_attempts == 2 for s in specs)
+
+
+def test_plan_that_touches_code_fails():
+    ev = replace(GOOD, changed_files=("docs/s/PLAN.md", "src/a.py"))
+    failures = validate_plan(ev)
+    assert [f.code for f in failures] == ["code_before_approval"]
+    assert "src/a.py" in failures[0].message and "docs/s/PLAN.md" not in failures[0].message
+
+
+def test_plan_that_only_writes_docs_passes():
+    assert validate_plan(replace(GOOD, changed_files=("docs/s/PLAN.md", "docs/s/TODO.md"))) == []

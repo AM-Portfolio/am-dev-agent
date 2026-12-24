@@ -1,0 +1,7 @@
+id: relaunch-task
+repo: am-dev-agent
+base_sha: 27fb0638ffe3e3210d9593aebb727c1632e479d7
+stage: plan
+source: "fix 36f868671"
+task: |-
+  When a stage is relaunched after a failure, the new agent does not know the original task or what the stage requires. Design the fix.

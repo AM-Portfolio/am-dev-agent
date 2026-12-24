@@ -83,6 +83,13 @@ def test_cliq_short_card_review_page_and_actions(monkeypatch: pytest.MonkeyPatch
     assert "Approved" in r_ok.text
     assert reg.store.get("code-cliq-1").status == "running"
 
+    # Second click on Approve is idempotent (200 Already Approved, never 500)
+    r_ok2 = client.post(
+        f"/api/v1/dev-agent/sessions/code-cliq-1/action?decision=approve&token={tok_app}"
+    )
+    assert r_ok2.status_code == 200
+    assert "Already Approved" in r_ok2.text
+
     # Reject via POST cancels session
     tok_rej = sign_action_token("code-cliq-1", "reject")
     r_rej = client.post(

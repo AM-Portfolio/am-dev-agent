@@ -51,6 +51,7 @@ def _pending_from_dict(data: dict[str, Any] | None) -> PendingPrompt | None:
             "recommended": data.get("recommended"),
             "phase": data.get("phase"),
             "skill": data.get("skill"),
+            "reason": data.get("reason"),
             "askedAt": data.get("asked_at", data.get("askedAt")),
             "timeoutSec": data.get("timeout_sec", data.get("timeoutSec")),
         }
@@ -90,6 +91,8 @@ def session_from_dict(data: dict[str, Any]) -> CodingSession:
         pending_prompt=_pending_from_dict(data.get("pending_prompt")),
         last_answer=data.get("last_answer"),
         slug=data.get("slug"),
+        start_commit=data.get("start_commit"),
+        no_push=bool(data.get("no_push")),
         result=data.get("result"),
         vendor_session_id=data.get("vendor_session_id"),
         pause_reason=data.get("pause_reason"),
@@ -103,6 +106,17 @@ def session_from_dict(data: dict[str, Any]) -> CodingSession:
         ),
         op_result=data.get("op_result"),
         work_id=data.get("work_id"),
+        docs_only=bool(data.get(
+            "docs_only",
+            (data.get("session_policy") or {}).get("phase") in {"plan", "analysis", "review"}
+        )),
+        used_skills=(
+            list(data["used_skills"]) if data.get("used_skills") is not None else None
+        ),
+        loaded_skills=list(data.get("loaded_skills") or []),
+        diff_stats=dict(data.get("diff_stats") or {}),
+        work_summary=str(data.get("work_summary") or ""),
+        decisions=list(data.get("decisions") or []),
         version=int(data.get("version") or 0),
     )
 
@@ -129,6 +143,8 @@ def session_to_dict(session: CodingSession) -> dict[str, Any]:
         "repo_root": session.repo_root,
         "branch": session.branch,
         "slug": session.slug,
+        "start_commit": session.start_commit,
+        "no_push": session.no_push,
         "result": session.result,
         "vendor_session_id": session.vendor_session_id,
         "pause_reason": session.pause_reason,
@@ -162,5 +178,11 @@ def session_to_dict(session: CodingSession) -> dict[str, Any]:
         "pending_prompt": pending,
         "last_answer": session.last_answer,
         "work_id": session.work_id,
+        "docs_only": session.docs_only,
+        "used_skills": None if session.used_skills is None else list(session.used_skills),
+        "loaded_skills": list(session.loaded_skills),
+        "diff_stats": dict(session.diff_stats),
+        "work_summary": session.work_summary,
+        "decisions": list(session.decisions),
         "version": session.version,
     }

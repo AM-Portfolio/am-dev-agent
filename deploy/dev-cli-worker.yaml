@@ -1,0 +1,60 @@
+# Dev CLI login pod: amctl setup plus the CLI logins. Sign Claude Code in once; session Jobs mount the same home volume
+# (DEV_AGENT_CLI_HOME_PVC). No secrets here. Sessions can read and change that login and its settings.
+# Apply:  kubectl --kubeconfig ~/.asrax/kubeconfig.dev apply -f deploy/dev-cli-worker.yaml
+# Sign in: kubectl --kubeconfig ~/.asrax/kubeconfig.dev exec -it -n am-apps-dev deploy/am-dev-agent-cli-worker -- claude
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: am-dev-agent-cli-home
+  namespace: am-apps-dev
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: am-dev-agent-cli-worker
+  namespace: am-apps-dev
+  labels: {app: am-dev-agent-cli-worker}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app: am-dev-agent-cli-worker}
+  template:
+    metadata:
+      labels: {app: am-dev-agent-cli-worker}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {runAsUser: 1000, runAsGroup: 1000, fsGroup: 1000}
+      containers:
+        - name: am-dev-agent-cli-worker
+          # deploy/cli-setup.Dockerfile: worker image plus amctl. Each start syncs skills, rules,
+          # agents and the dev MCP hub into the home volume that session Jobs mount.
+          image: ghcr.io/am-portfolio/am-dev-agent/am-dev-agent-cli:local-amctl-rules
+          env:
+            - {name: HOME, value: /home/node}
+            - {name: ENABLE_CLAUDEAI_MCP_SERVERS, value: "false"}
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              python -m am_cli.main ai sync --ide claude --ide codex --ide gemini --ide antigravity --all \
+                || { echo AMCTL-SYNC-FAILED; exit 1; }
+              # Then lay the published catalog over it: newer than the amctl baked into this image.
+              # Bump the version to take a new publish. MCP config stays as amctl wrote it.
+              npx -y @asrax/setup@0.1.6-snapshot.1798111186 sync --no-mcp || { echo ASRAX-SETUP-FAILED; exit 1; }
+              # Claude Code skips an entry that has a url but no type (amctl writes none). The oauth block is a
+              # client registered on dev identity, which needs an exact localhost redirect (not a secret).
+              python -c "import json,os; p=os.path.expanduser('~/.claude.json'); d=json.load(open(p)); [s.setdefault('type','http') for s in d.get('mcpServers',{}).values() if 'url' in s]; d.get('mcpServers',{}).get('am-mcp-hub-dev',{}).update(oauth={'clientId':'mcp_G3_9HZ8_Yl91DK5BqZMLvw','callbackPort':8765}); json.dump(d,open(p,'w'),indent=2)" || { echo MCP-PATCH-FAILED; exit 1; }
+              echo READY; exec sleep infinity
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {cpu: "1", memory: 1Gi}
+          volumeMounts:
+            - {name: home, mountPath: /home/node}
+      volumes:
+        - name: home
+          persistentVolumeClaim: {claimName: am-dev-agent-cli-home}

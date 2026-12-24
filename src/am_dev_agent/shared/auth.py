@@ -45,6 +45,17 @@ class UserContext:
     roles: tuple[str, ...]
 
 
+def caller_identity(user: UserContext) -> str:
+    """"human:<user>" for a person; agent, bot and service ids stay as they are."""
+    uid = (user.user_id or "").strip()
+    lower = uid.lower()
+    if lower == "system" or lower.startswith(("agent", "bot", "svc:", "service:", "service-account")):
+        return uid
+    if lower.startswith("human:"):
+        return uid
+    return f"human:{uid}"
+
+
 def _roles_from_claims(claims: dict) -> tuple[str, ...]:
     realm = claims.get("realm_access") or {}
     roles = realm.get("roles") if isinstance(realm, dict) else None

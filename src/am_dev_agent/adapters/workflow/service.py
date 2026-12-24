@@ -5,18 +5,19 @@ from __future__ import annotations
 import copy
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 
 from am_dev_agent.adapters.work_store.port import WorkItemStorePort
-from am_dev_agent.adapters.workflow.engine import WorkflowEngine
+from am_dev_agent.adapters.workflow.engine import WorkflowEngine, is_human
 from am_dev_agent.adapters.workflow.model import (
     FINISHED,
     Action,
     Evidence,
+    Failure,
     Launch,
     Stage,
     StageState,
-    Wait,
     WorkItem,
 )
 from am_dev_agent.adapters.workflow.stages import default_specs
@@ -36,11 +37,12 @@ def get_or_create_work_item(
     repo: str,
     slug: str,
     branch: str,
+    autopilot: bool = False,
 ) -> WorkItem:
     existing = store.get_by_key(repo, slug)
     if existing is not None:
         return existing
-    item = engine.new_item(repo=repo, slug=slug, branch=branch)
+    item = replace(engine.new_item(repo=repo, slug=slug, branch=branch), autopilot=autopilot)
     try:
         return store.put(item)
     except ConflictError:
@@ -54,7 +56,9 @@ def stage_instruction(stage: Stage, slug: str) -> str:
     if stage == "plan":
         return (
             f"Write docs/{slug}/PLAN.md and docs/{slug}/TODO.md with `- [ ]` task items, "
-            "and end with DEV_AGENT_RESULT: {...}."
+            "and end with DEV_AGENT_RESULT: {...}. Do not change code yet: "
+            "a person approves this design first. In TODO.md list only work the implementing "
+            "session can finish itself: no approval, review, deploy or report items."
         )
     if stage == "implement":
         return (
@@ -119,7 +123,6 @@ def advance_work_item(
     evidence: Evidence,
     work_store: WorkItemStorePort,
     engine: WorkflowEngine | None = None,
-    plan_requires_approval: bool = False,
     auto_launch: bool = True,
     launch_stage: Callable[[WorkItem, Launch], Any] | None = None,
 ) -> Action:
@@ -141,6 +144,9 @@ def advance_work_item(
         if cur_state is not None and finished_session_id in cur_state.session_ids:
             # Duplicate finish (e.g. webhook retry or double exit): do not re-launch.
             return eng.next_action(item)
+        if cur_state is not None and cur_state.status in FINISHED:
+            # A late session for a finished stage must not launch the next one again.
+            return eng.next_action(item)
         candidate = eng.record(
             item, typed_stage, evidence, session_id=finished_session_id
         )
@@ -154,15 +160,6 @@ def advance_work_item(
 
     action = eng.next_action(updated)
     if isinstance(action, Launch):
-        if (
-            typed_stage == "plan"
-            and action.stage == "implement"
-            and plan_requires_approval
-        ):
-            log.info(
-                "work_id=%s awaiting_approval before implement (plan gate)", work_id
-            )
-            return Wait(stage="implement")
         if auto_launch and launch_stage is not None:
             launch_stage(updated, action)
     return action
@@ -201,16 +198,12 @@ def retrigger_stage(
             session_ids=list(cur.session_ids),
             required=cur.required,
         )
-        candidate = WorkItem(
-            id=item.id,
-            repo=item.repo,
-            slug=item.slug,
-            branch=item.branch,
+        candidate = replace(
+            item,
             stages=stages,
-            pr_url=item.pr_url,
-            version=item.version,
-            created_at=item.created_at,
             updated_at=time.time(),
+            # A new plan is a new design: it needs a new approval.
+            plan_approved_by=None if typed_stage == "plan" else item.plan_approved_by,
         )
         try:
             saved = work_store.put(candidate)
@@ -223,6 +216,102 @@ def retrigger_stage(
     action = eng.next_action(saved)
     if isinstance(action, Launch) and action.stage == typed_stage and launch_stage is not None:
         launch_stage(saved, action)
+    return saved
+
+
+def _restore(
+    work_store: WorkItemStorePort, work_id: str, change: Callable[[WorkItem], WorkItem]
+) -> None:
+    for _ in range(_CAS_TRIES):
+        item = work_store.get(work_id)
+        if item is None:
+            return
+        try:
+            work_store.put(change(item))
+            return
+        except ConflictError:
+            continue
+    log.error("work_id=%s could not be restored after a failed launch", work_id)
+
+
+def approve_plan(
+    work_id: str,
+    *,
+    by: str,
+    work_store: WorkItemStorePort,
+    engine: WorkflowEngine | None = None,
+    launch_stage: Callable[[WorkItem, Launch], Any] | None = None,
+    plan_session: str | None = None,
+) -> WorkItem:
+    """Record a human's design approval and launch implement. Refuses a second approval."""
+    eng = engine or WorkflowEngine(default_specs())
+    saved: WorkItem | None = None
+    for _ in range(_CAS_TRIES):
+        item = work_store.get(work_id)
+        if item is None:
+            raise NotFoundError(f"work item not found: {work_id}")
+        plan = item.stages.get("plan")
+        if plan_session and plan and plan.session_ids and plan.session_ids[-1] != plan_session:
+            raise BadRequestError("the design was replaced since you read it: look at the new one")
+        candidate = eng.approve_plan(item, by=by)
+        try:
+            saved = work_store.put(candidate)
+            break
+        except ConflictError:
+            continue
+    if saved is None:
+        raise ConflictError(f"work item {work_id} kept changing during approval")
+    action = eng.next_action(saved)
+    if isinstance(action, Launch) and action.stage == "implement" and launch_stage is not None:
+        try:
+            launch_stage(saved, action)
+        except Exception:
+            # Nothing started: take the approval back so the person can approve again.
+            _restore(work_store, work_id, lambda it: replace(it, plan_approved_by=None))
+            raise
+    return saved
+
+
+def request_design_changes(
+    work_id: str,
+    *,
+    by: str,
+    feedback: str,
+    work_store: WorkItemStorePort,
+    engine: WorkflowEngine | None = None,
+    launch_stage: Callable[[WorkItem, Launch], Any] | None = None,
+) -> WorkItem:
+    """Send a waiting design back: the plan stage runs again with `feedback`."""
+    eng = engine or WorkflowEngine(default_specs())
+    if not is_human(by):
+        raise BadRequestError("only a human (by='human:<user>') may ask for design changes")
+    feedback = (feedback or "").strip()
+    if not feedback:
+        raise BadRequestError("say what should change")
+    saved: WorkItem | None = None
+    for _ in range(_CAS_TRIES):
+        item = work_store.get(work_id)
+        if item is None:
+            raise NotFoundError(f"work item not found: {work_id}")
+        if getattr(eng.next_action(item), "reason", "") != "awaiting_approval":
+            raise BadRequestError("no design is waiting for approval")
+        stages = copy.deepcopy(item.stages)
+        cur = stages["plan"]
+        stages["plan"] = StageState(session_ids=list(cur.session_ids), required=cur.required)
+        try:
+            saved = work_store.put(replace(item, stages=stages, updated_at=time.time()))
+            break
+        except ConflictError:
+            continue
+    if saved is None:
+        raise ConflictError(f"work item {work_id} kept changing during the change request")
+    if launch_stage is not None:
+        try:
+            launch_stage(saved, Launch("plan", (Failure("design_changes", feedback),)))
+        except Exception:
+            # No new plan session: keep the old design waiting instead of stranding it.
+            _restore(work_store, work_id, lambda it: replace(it, stages={**it.stages, "plan": cur}))
+            raise
     return saved
 
 

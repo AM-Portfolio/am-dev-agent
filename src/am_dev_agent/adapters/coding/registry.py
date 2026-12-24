@@ -3,9 +3,17 @@
 from __future__ import annotations
 
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from am_dev_agent.adapters.coding import tracing
+from am_dev_agent.adapters.session_policy.stops import ASK_INSTRUCTION, can_autopilot
+from am_dev_agent.adapters.session_policy.required_skills import (
+    gate_enabled,
+    missing_after,
+    required_for,
+)
 from am_dev_agent.adapters.change_tracker.tracker import ChangeTracker
 from am_dev_agent.adapters.coding.antigravity import AntigravityAdapter
 from am_dev_agent.adapters.coding.base import CodingBackendAdapter, CodingSession
@@ -14,6 +22,14 @@ from am_dev_agent.adapters.coding.codex import CodexAdapter
 from am_dev_agent.adapters.coding.hermes import HermesAdapter
 from am_dev_agent.adapters.coding.openhands import OpenHandsAdapter
 from am_dev_agent.adapters.coding.checkpoint import build_handoff, read_checkpoint, wip_commit
+from am_dev_agent.adapters.coding.write_scope import (
+    REFUSED,
+    docs_push_sha,
+    limited_to_docs,
+    local_git,
+    off_branch_note,
+    past_design,
+)
 from am_dev_agent.adapters.coding.op_marker import op_live, op_note
 from am_dev_agent.adapters.coding.remote_session import new_remote_session
 from am_dev_agent.adapters.coding.session_fields import delta, draft
@@ -46,6 +62,7 @@ from am_dev_agent.adapters.session_policy.policy import (
     resolve_ask,
 )
 from am_dev_agent.adapters.session_policy.catalog import list_available_skills
+from am_dev_agent.adapters.session_policy.profiles import load_profiles
 from am_dev_agent.adapters.session_policy.skill_router import suggest_skills
 from am_dev_agent.adapters.session_store.factory import build_session_store
 from am_dev_agent.adapters.session_store.memory import MemorySessionStore
@@ -57,14 +74,23 @@ from am_dev_agent.adapters.temporal.coordinator import (
 from am_dev_agent.adapters.work_store.factory import build_work_store
 from am_dev_agent.adapters.work_store.port import WorkItemStorePort
 from am_dev_agent.adapters.workflow.engine import WorkflowEngine
-from am_dev_agent.adapters.workflow.evidence import collect_evidence
-from am_dev_agent.adapters.workflow.model import Action, Evidence, Launch, Stage, WorkItem
+from am_dev_agent.adapters.workflow.evidence import collect_evidence, read_design
+from am_dev_agent.adapters.workflow.model import (
+    Action,
+    Done,
+    Evidence,
+    Launch,
+    Stage,
+    WorkItem,
+)
 from am_dev_agent.adapters.workflow.service import (
     VALID_STAGES,
     advance_work_item,
+    approve_plan,
     build_stage_task,
     format_failure_addendum,
     get_or_create_work_item,
+    stage_instruction,
 )
 from am_dev_agent.adapters.workflow.stages import default_specs
 from am_dev_agent.shared.config import (
@@ -78,6 +104,7 @@ from am_dev_agent.shared.config import (
     hub_sse_url,
     max_auto_resumes,
 )
+from am_dev_agent.adapters.session_store.codec import session_to_dict
 from am_dev_agent.shared.errors import BadRequestError, ConflictError, GuardrailBlockedError, NotFoundError
 from am_dev_agent.shared.logging_setup import get_logger
 
@@ -88,6 +115,18 @@ _LIVE_STATUSES = frozenset({"queued", "running", "waiting_for_user", "paused"})
 _WAITING = frozenset({"waiting_for_user"})
 _WORKER_ALIVE = frozenset({"running", "waiting_for_user"})  # remote: a worker pod owns these
 _CANCEL_TRIES = 3
+# Phases a caller may name without an approved design; every other one needs it.
+_NO_DESIGN_PHASES = frozenset({"plan", "analysis", "review"})
+_DESIGN_FIRST_NOTE = "no approved design: the {phase} request runs as plan first"
+
+
+def _decide(session: CodingSession, *, stage: str, question: str, options: list[str],
+            pick: str, reason: str, how: str) -> None:
+    """Add one record to the session's decision log."""
+    session.decisions = [*session.decisions, {
+        "at": time.time(), "stage": stage, "question": question, "options": list(options),
+        "pick": pick, "reason": reason, "suggestedBy": session.backend, "how": how,
+    }]
 
 
 class CodingBackendRegistry:
@@ -144,24 +183,61 @@ class CodingBackendRegistry:
             and session.status not in {"cancelled", "paused"}
         ):
             self._commit_and_push_phase(session)
+        self._attach_design(session)
+        self._hold_for_answer(session)
         stored = self._store.put(session)
         if stored.work_id and stored.status not in {"cancelled", "paused"}:
             self._advance_on_finish(stored)
+        tracing.send(stored, stage_passed=tracing.stage_result(stored, self.work_store))
+
+    def _hold_for_answer(self, session: CodingSession) -> None:
+        """A run that ended on a question is paused until a person answers."""
+        if session.status in {"cancelled", "paused", "failed"}:
+            return
+        stored = self._store.get(session.id)
+        if stored is not None and stored.pending_prompt is not None:
+            session.pending_prompt = stored.pending_prompt
+            session.status, session.pause_reason = "paused", "awaiting_answer"
+
+    def _attach_design(self, session: CodingSession) -> None:
+        """Keep the plan's text on the session: the worktree may not outlive it."""
+        if (session.session_policy.phase or "") != "plan" or not session.worktree_path:
+            return
+        text = read_design(Path(session.worktree_path), session.slug or "")
+        if text:
+            res = session.result if isinstance(session.result, dict) else {"kind": "plan"}
+            session.result = {**res, "design": text}
 
     def _commit_and_push_phase(self, session: CodingSession) -> None:
         import subprocess
 
         phase = (session.session_policy.phase or "phase").strip().lower()
         try:
-            wip_commit(session.worktree_path, f"wip({phase}): session {session.id}")
+            wip_commit(
+                session.worktree_path, f"wip({phase}): session {session.id}",
+                **({"docs_only": True} if session.docs_only else {}),
+            )
         except Exception as exc:  # noqa: BLE001 - best-effort phase commit
             log.warning("phase commit failed session_id=%s: %s", session.id, exc)
         branch = (session.branch or "").strip()
-        if not branch or branch in {"main", "master", "develop"}:
+        if session.no_push or not branch or branch in {"main", "master", "develop"}:
             return
+        source = branch
+        if session.docs_only:
+            run = local_git(str(session.worktree_path))
+            note = off_branch_note(run, branch)
+            if note:
+                session.logs.append(note)
+            sha = docs_push_sha(run, branch, session.base_sha)
+            if sha is None:
+                session.logs.append(REFUSED)
+                log.warning("%s session_id=%s", REFUSED, session.id)
+                return
+            source = f"{sha}:refs/heads/{branch}"
         try:
             subprocess.run(
-                ["git", "-C", str(session.worktree_path), "push", "-u", "origin", branch],
+                ["git", "-C", str(session.worktree_path), "push",
+                 *([] if session.docs_only else ["-u"]), "origin", source],
                 capture_output=True,
                 text=True,
                 timeout=30,
@@ -203,16 +279,13 @@ class CodingBackendRegistry:
     def advance_session_work(
         self, session: CodingSession, evidence: Evidence
     ) -> Action | None:
+        evidence = replace(evidence, missing_skills=missing_after(session))
         if not session.work_id:
             return None
         stage = (session.session_policy.phase or "").strip().lower()
         if stage not in VALID_STAGES:
             return None
         autonomy = (session.session_policy.autonomy or "").strip().lower()
-        plan_gate = (
-            autonomy != "autonomous"
-            and session.session_policy.gates.get("plan") == "require_approval"
-        )
         auto = autonomy != "manual"
 
         def _launch(item: WorkItem, action: Launch) -> None:
@@ -224,6 +297,10 @@ class CodingBackendRegistry:
                 addendum=format_failure_addendum(action.stage, action.failures),
             )
 
+        before = self.work_store.get(session.work_id)
+        prior = before.stages.get(stage) if before is not None else None
+        first_finish = prior is None or session.id not in prior.session_ids
+
         action = advance_work_item(
             session.work_id,
             session.id,
@@ -231,7 +308,6 @@ class CodingBackendRegistry:
             evidence=evidence,
             work_store=self.work_store,
             engine=self.workflow_engine,
-            plan_requires_approval=plan_gate,
             auto_launch=auto,
             launch_stage=_launch,
         )
@@ -251,29 +327,51 @@ class CodingBackendRegistry:
                     status="completed",
                     detail=f"work={item.id}",
                 )
-            elif (
-                type(action).__name__ == "Wait"
-                and getattr(action, "reason", "") == "awaiting_approval"
-            ):
-                from am_dev_agent.adapters.notifications import notify_approval_needed
+            elif first_finish and stage == "plan" and getattr(action, "reason", "") == "awaiting_approval":
+                from am_dev_agent.adapters import notifications
 
-                plan_summary = ""
-                if isinstance(evidence.plan_result, dict):
-                    plan_obj = evidence.plan_result.get("plan") or evidence.plan_result
-                    if isinstance(plan_obj, dict):
-                        plan_summary = str(plan_obj.get("summary") or "")
-                notify_approval_needed(
+                notifications.notify_design_waiting(
                     session_id=session.id,
                     work_id=item.id,
                     repo=item.repo,
                     branch=item.branch,
-                    sha="latest",
-                    run_url="",
-                    priority_label=f"P{0 if session.priority >= 100 else 1 if session.priority >= 50 else 2}",
-                    summary=plan_summary or f"Plan completed for {item.slug}; ready for review.",
-                    review_url=evidence.pr_url or "",
+                    slug=item.slug,
+                    priority=session.priority,
+                    plan_result=evidence.plan_result,
                 )
         return action
+
+    def awaiting_design(self, session: CodingSession) -> WorkItem | None:
+        """The session's work item, if its design is waiting for a person."""
+        item = self.work_store.get(session.work_id) if session.work_id else None
+        plan = item.stages.get("plan") if item is not None else None
+        # Only the session that wrote the plan stands for the design; a CI or other
+        # session sharing the work item keeps its own approve/resume.
+        if plan is None or plan.session_ids[-1:] != [session.id]:
+            return None
+        action = self.workflow_engine.next_action(item)
+        return item if getattr(action, "reason", "") == "awaiting_approval" else None
+
+    def approve_work_plan(self, session: CodingSession, *, by: str) -> WorkItem:
+        """Record a person's design approval and launch implement."""
+
+        def _launch(item: WorkItem, action: Launch) -> None:
+            self.launch_work_stage(
+                item, action.stage, requester=session.requester, backend=session.backend
+            )
+
+        item = approve_plan(
+            session.work_id or "",
+            by=by,
+            work_store=self.work_store,
+            engine=self.workflow_engine,
+            launch_stage=_launch,
+            plan_session=session.id,
+        )
+        self.temporal.record_stage(
+            item.id, stage="approval", status="approved", detail=f"by={by}"
+        )
+        return item
 
     def launch_work_stage(
         self,
@@ -287,11 +385,17 @@ class CodingBackendRegistry:
         chosen_backend = backend or next(iter(self._adapters), "claude_code")
         orig_task = ""
         prior_priority = 50
+        no_push, pin = False, None
         for st in item.stages.values():
             if st.session_ids:
                 prior = self._store.get(st.session_ids[0])
                 if prior is not None:
                     prior_priority = prior.priority
+                    if prior.no_push and stage != "plan" and execution_mode() == "remote":
+                        raise BadRequestError("a no-push run keeps no branch for a later stage")
+                    no_push = prior.no_push
+                    # Local runs reuse the branch; only a remote worker pins it again.
+                    pin = prior.start_commit if execution_mode() == "remote" else None
                     if prior.task:
                         orig_task = prior.task.split("\n\nStage requirements (", 1)[0]
                     break
@@ -308,9 +412,12 @@ class CodingBackendRegistry:
             repo=item.repo,
             phase=stage,
             priority=prior_priority,
+            autonomy="autonomous" if item.autopilot else None,
             slug=item.slug,
             work_id=item.id,
             branch=item.branch,
+            no_push=no_push,
+            base_commit=pin,
         )
 
     def _on_cli_ask(self, session_id: str, ask: dict[str, Any]) -> None:
@@ -321,6 +428,7 @@ class CodingBackendRegistry:
             recommended=ask.get("recommended"),
             phase=ask.get("phase"),
             skill=ask.get("skill"),
+            reason=str(ask.get("reason") or ""),
         )
 
     @property
@@ -355,6 +463,8 @@ class CodingBackendRegistry:
         slug: str | None = None,
         work_id: str | None = None,
         branch: str | None = None,
+        base_commit: str | None = None,
+        no_push: bool = False,
     ) -> CodingSession:
         if host_launchers:
             raise BadRequestError(
@@ -381,15 +491,24 @@ class CodingBackendRegistry:
 
         catalog = list_available_skills()
         available = catalog if catalog else None
+        profiles = load_profiles()
         suggestion = suggest_skills(
             task_clean,
             phase=phase,  # None → infer from query keywords
             available=available,
             extra_phase_skills=skills,
+            profiles=profiles,
+        )
+        requested_phase = (phase or suggestion.phase or "implement").strip().lower()
+        # Only a phase the caller named can skip the design check: task keywords are not a promise,
+        # and an unknown phase name would otherwise turn into implement.
+        explicit = (phase or "").strip().lower()
+        design_needed = explicit not in _NO_DESIGN_PHASES and self._needs_design(
+            task=task_clean, repo=(repo or "").strip(), slug=slug, work_id=work_id
         )
         interaction = default_session_policy(
             autonomy=autonomy or default_autonomy(),
-            phase=phase or suggestion.phase,
+            phase="plan" if design_needed else requested_phase,
             wait_timeout_sec=wait_timeout_sec
             if wait_timeout_sec is not None
             else ask_wait_timeout_sec(),
@@ -402,6 +521,7 @@ class CodingBackendRegistry:
             phase=interaction.phase,
             available=available,
             extra_phase_skills=interaction.skills,
+            profiles=profiles,
         )
         interaction.suggested_skills = list(suggestion.suggested_skills)
         interaction.unavailable_skills = list(suggestion.unavailable)
@@ -425,9 +545,8 @@ class CodingBackendRegistry:
                 repo=repo_name, task=task_clean, slug=slug, branch=branch
             )
 
-        effective_slug = slug or (
-            derive_slug(task_clean, slug, kind=kind_for(task_clean)) if repo_name else None
-        )
+        # Normalized here: the instructions, the worktree and the evidence readers must agree.
+        effective_slug = derive_slug(task_clean, slug, kind=kind_for(task_clean)) if (slug or repo_name) else None
         feature_key = resolve_feature_key(
             slug=effective_slug, work_id=work_id, session_id=session_id
         )
@@ -438,6 +557,14 @@ class CodingBackendRegistry:
             session_id=session_id,
             active_sessions=active_count,
         )
+
+        # Added after the duplicate-work check, which compares the caller's own task.
+        if design_needed:
+            slug = effective_slug
+            task_clean = (
+                f"{task_clean}\n\nStage requirements (plan): "
+                f"{stage_instruction('plan', effective_slug)}"
+            )
 
         if execution_mode() == "remote":
             session = new_remote_session(
@@ -450,6 +577,8 @@ class CodingBackendRegistry:
             )
             if branch:
                 session.branch = branch
+            session.start_commit = base_commit
+            session.no_push = no_push
             session.work_id = work_id or (
                 get_or_create_work_item(
                     self.work_store,
@@ -457,10 +586,14 @@ class CodingBackendRegistry:
                     repo=repo_name,
                     slug=session.slug or derive_slug(task_clean, slug, kind=kind_for(task_clean)),
                     branch=session.branch or "",
+                    autopilot=interaction.autonomy == "autonomous",
                 ).id
                 if repo_name
                 else None
             )
+            if design_needed:
+                session.logs.append(_DESIGN_FIRST_NOTE.format(phase=requested_phase))
+            self._limit_writes(session, interaction.phase)
             return self._queue_remote(session, task_clean, interaction, priority)
 
         # Phase F: admit into global FIFO first (fail closed on disk/queue max).
@@ -477,6 +610,7 @@ class CodingBackendRegistry:
                     task=task_clean,
                     slug=slug,
                     branch=branch,
+                    **({"base_commit": base_commit} if base_commit else {}),
                 )
             except Exception:
                 log.exception(
@@ -518,6 +652,8 @@ class CodingBackendRegistry:
             session.branch = wt.branch
             session.slug = wt.slug
             session.base_sha = wt.base_sha
+            session.start_commit = base_commit
+            session.no_push = no_push
             session.logs.append(
                 f"worktree {'reused' if wt.reused else 'isolated'}: "
                 f"{wt.worktree_path} branch={wt.branch}"
@@ -556,7 +692,11 @@ class CodingBackendRegistry:
                 repo=repo_name,
                 slug=item_slug,
                 branch=item_branch,
+                autopilot=interaction.autonomy == "autonomous",
             ).id
+        if design_needed:
+            session.logs.append(_DESIGN_FIRST_NOTE.format(phase=requested_phase))
+        self._limit_writes(session, interaction.phase)
         self._seed_and_start_workflow(session, task_clean, interaction)
         if (
             not coding_dry_run()
@@ -570,7 +710,7 @@ class CodingBackendRegistry:
                 session.id,
                 session.backend,
             )
-            self.runtime.spawn(session)
+            self._spawn_or_release(session)
         elif not coding_dry_run() and session.available and session.status == "queued":
             session.logs.append(
                 "queued — backend not spawnable locally (use Temporal worker / Phase F)"
@@ -605,6 +745,9 @@ class CodingBackendRegistry:
             worktree_path=session.worktree_path,
         )
         session.context_seed = seed.context_seed
+        policy = interaction
+        if can_autopilot(autonomy=policy.autonomy, gate=policy.gate_for(policy.phase), phase=policy.phase):
+            session.context_seed += ASK_INSTRUCTION
         session.cache_hits = list(seed.cache_hits)
         session.session_policy = interaction
         for note in seed.notes:
@@ -646,6 +789,51 @@ class CodingBackendRegistry:
                 "phase": interaction.phase,
             },
         )
+
+    def _require_design_to_resume(self, session: CodingSession) -> None:
+        """A code session paused before the gate existed must not slip past it."""
+        phase = (session.session_policy.phase or "").strip().lower()
+        if phase in _NO_DESIGN_PHASES or not session.repo or not session.work_id:
+            return
+        item = self.work_store.get(session.work_id)
+        if item is None:
+            return
+        if past_design(item):
+            return
+        raise BadRequestError(f"cannot resume: the design for work {item.id} is not approved")
+
+    def _limit_writes(self, session: CodingSession, phase: str) -> None:
+        item = self.work_store.get(session.work_id) if session.work_id else None
+        session.docs_only = limited_to_docs(phase, session.repo, item)
+
+    def _needs_design(
+        self, *, task: str, repo: str, slug: str | None, work_id: str | None
+    ) -> bool:
+        """True when a code-writing request must be turned into a plan first.
+
+        Raises while a design is waiting for approval: a second plan would be ignored.
+        """
+        if not repo:
+            return False
+        item = self.work_store.get(work_id) if work_id else None
+        if item is None:
+            key = derive_slug(task, slug, kind=kind_for(task))
+            item = self.work_store.get_by_key(repo, key)
+        if item is None:
+            return True
+        if isinstance(self.workflow_engine.next_action(item), Done):
+            raise BadRequestError(
+                f"work {item.id} is already finished; start new work with a new slug"
+            )
+        plan = item.stages.get("plan")
+        status = plan.status if plan is not None else "pending"
+        if past_design(item):
+            return False
+        if status == "passed":
+            raise BadRequestError(
+                f"the design for work {item.id} is waiting for approval; approve it first"
+            )
+        return True
 
     def _queue_remote(
         self,
@@ -765,13 +953,13 @@ class CodingBackendRegistry:
         recommended: str | None = None,
         phase: str | None = None,
         skill: str | None = None,
+        reason: str = "",
     ) -> CodingSession:
         session = self._store.get(session_id)
         if session is None:
             raise NotFoundError("not found")
         if session.status in {"cancelled", "completed", "unavailable"}:
             raise BadRequestError(f"session not active ({session.status})")
-        session = self._expire_if_needed(session)
         stored = session
 
         q = (question or "").strip()
@@ -784,6 +972,8 @@ class CodingBackendRegistry:
         if rec not in opts:
             opts = [rec, *opts]
         ph = (phase or session.session_policy.phase).strip().lower()
+        if session.session_policy.phase == "pr":
+            ph = "pr"  # the claim in the ask cannot lift the PR stop
         if ph == "merge":
             raise BadRequestError(
                 "merge asks are not supported here — use Merge Manager (human-only)"
@@ -793,7 +983,8 @@ class CodingBackendRegistry:
             session.session_policy,
             phase=ph,
             options=opts,
-            recommended=rec,
+            recommended=(recommended or "").strip(),
+            question=q,
         )
         # Edit a copy; the store applies only what changed since the snapshot, atomically.
         session, snap = draft(stored)
@@ -804,6 +995,7 @@ class CodingBackendRegistry:
                 recommended=rec,
                 phase=ph,
                 skill=(skill or None),
+                reason=reason,
                 timeout_sec=session.session_policy.wait_timeout_sec,
             )
             session.status = "waiting_for_user"
@@ -821,6 +1013,7 @@ class CodingBackendRegistry:
             choice = resolution.choice or rec
             session.last_answer = choice
             session.pending_prompt = None
+            _decide(session, stage=ph, question=q, options=opts, pick=choice, reason=reason, how="autopilot")
             if session.status == "waiting_for_user":
                 session.status = "running"
             log.info(
@@ -847,10 +1040,14 @@ class CodingBackendRegistry:
         stored = self._store.get(session_id)
         if stored is None:
             raise NotFoundError("not found")
-        stored = self._expire_if_needed(stored)
         session, snap = draft(stored)
-        if session.status != "waiting_for_user" or session.pending_prompt is None:
+        if session.status not in {"waiting_for_user", "paused"} or session.pending_prompt is None:
             raise BadRequestError("session is not waiting for a user answer")
+        asked = session_to_dict(session)["pending_prompt"]
+        ended = session.status == "paused"
+        if not ended and execution_mode() == "remote":
+            # The worker judges the run without reading a late answer: it would be lost.
+            raise BadRequestError("the run is still finishing; answer again shortly")
         pending = session.pending_prompt
         if use_recommended or not (choice or "").strip():
             selected = pending.recommended
@@ -861,8 +1058,11 @@ class CodingBackendRegistry:
                 f"choice must be one of: {pending.options}"
             )
         session.last_answer = selected
+        _decide(session, stage=pending.phase, question=pending.question, options=pending.options,
+                pick=selected, reason=pending.reason, how="human")
         session.pending_prompt = None
-        session.status = "running"
+        if not ended:
+            session.status = "running"
         log.info(
             "user_answered session_id=%s phase=%s",
             session_id,
@@ -872,38 +1072,15 @@ class CodingBackendRegistry:
             f"user_answered phase={pending.phase} choice={selected!r}"
         )
         session.updated_at = time.time()
-        return self._patch_delta(session_id, snap, session, _WAITING)
-
-    def _expire_if_needed(self, stored: CodingSession) -> CodingSession:
-        """Apply the recommended answer to an expired ask; returns the current session."""
-        pending = stored.pending_prompt
-        if (
-            stored.status != "waiting_for_user"
-            or pending is None
-            or not pending.expired
-        ):
-            return stored
-        # Timeout: apply recommended so analysis/code does not hang forever
-        session, snap = draft(stored)
-        session.last_answer = pending.recommended
-        session.pending_prompt = None
-        session.status = "running"
-        session.logs.append(
-            f"ask_timeout_auto_recommended phase={pending.phase} "
-            f"choice={pending.recommended!r}"
+        # Only the first answer to this question wins.
+        stored = self._patch_delta(
+            session_id, snap, session, frozenset({snap["status"]}), {"pending_prompt": asked}
         )
-        session.updated_at = time.time()
-        try:
-            return self._patch_delta(stored.id, snap, session, _WAITING)
-        except ConflictError:  # answered or expired by someone else meanwhile
-            return self._store.get(stored.id) or stored
+        return self.resume_session(session_id) if ended else stored
 
     def get_session(self, session_id: str) -> CodingSession | None:
         session = self._store.get(session_id)
-        if session is not None:
-            self._expire_if_needed(session)
-            return self._store.get(session_id)
-        return None
+        return session
 
     def list_sessions(self, *, limit: int = 50) -> list[CodingSession]:
         return self._store.list(limit=limit)
@@ -922,6 +1099,9 @@ class CodingBackendRegistry:
             raise NotFoundError("not found")
         if session.status != "paused":
             raise BadRequestError(f"only a paused session can resume (status={session.status})")
+        if session.pending_prompt is not None:
+            raise BadRequestError("answer the pending question first")
+        self._require_design_to_resume(session)
         if op_live(session):  # the op rewrites the branch the worker would push to
             raise BadRequestError(f"cannot resume: {op_note(session)}; resume after it finishes")
         target = (backend or session.backend).strip()
@@ -929,6 +1109,11 @@ class CodingBackendRegistry:
             raise NotFoundError(f"unknown backend: {target}")
         if not backend_enabled(target):
             raise BadRequestError(f"backend {target} is not enabled in this deployment")
+        # refuse before switching, or the paused session ends up failed for good
+        if target != "claude-code" and gate_enabled() and required_for(
+            session.session_policy.phase, session.task
+        ):
+            raise BadRequestError(f"backend {target} cannot be gated; resume on claude-code")
         if (
             execution_mode() != "remote"  # remote: a pod path; the worker re-prepares the branch
             and session.worktree_path
@@ -960,6 +1145,7 @@ class CodingBackendRegistry:
             "Continue where you stopped. Do not redo finished work.\n\n" + brief
             if not same_native
             else "Continue where you stopped. Do not redo finished work."
+            + "".join(f"\nThe user answered \"{d['question']}\": {d['pick']}" for d in session.decisions if d.get("how") == "human")
         )
         session.backend = target
         session.status = "running"
@@ -992,12 +1178,22 @@ class CodingBackendRegistry:
         if not coding_dry_run() and self.runtime.can_spawn(target):
             self.spawn_queue.admit(session.id, repo=session.repo, priority=session.priority)
             self.spawn_queue.mark_running(session.id)
-            self.runtime.spawn(
+            self._spawn_or_release(
                 session,
                 prompt=prompt,
                 resume_id=session.vendor_session_id if same_native else None,
             )
         return self._store.put(session)
+
+    def _spawn_or_release(self, session: CodingSession, **kw: Any) -> Any:
+        """A refused start never exits, so its slot and lease are freed here."""
+        handle = self.runtime.spawn(session, **kw)
+        if handle is None and session.status == "failed":
+            self.spawn_queue.mark_done(session.id)
+            if session.repo:
+                self.lease.release(session.repo, session.id)
+            tracing.send(session, stage_passed=None)
+        return handle
 
     def _requeue_remote_resume(self, session: CodingSession) -> CodingSession:
         """Remote resume: back to `queued`; the worker builds its own handoff from the checkpoint."""
@@ -1129,10 +1325,12 @@ class CodingBackendRegistry:
         snap: dict[str, Any],
         edited: CodingSession,
         expect_status: frozenset[str],
+        expect_fields: dict[str, Any] | None = None,
     ) -> CodingSession:
         fields, lines = delta(snap, edited)
         return self._store.patch(
-            session_id, fields, expect_status=expect_status, append_logs=lines
+            session_id, fields, expect_status=expect_status, append_logs=lines,
+            expect_fields=expect_fields,
         )
 
     def _mark_cancelled(self, session_id: str) -> tuple[CodingSession | None, bool]:

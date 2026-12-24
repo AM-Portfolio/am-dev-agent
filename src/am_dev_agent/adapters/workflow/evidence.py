@@ -21,6 +21,8 @@ def _git_lines(worktree: Path, *args: str) -> tuple[int, list[str]]:
             ["git", "-C", str(worktree), *args],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=30,
             check=False,
         )
@@ -47,7 +49,10 @@ def count_commits_ahead(worktree: Path, base_sha: str) -> int:
 def list_changed_files(worktree: Path, base_sha: str) -> tuple[str, ...]:
     if not (base_sha or "").strip():
         return ()
-    rc, lines = _git_lines(worktree, "diff", "--name-only", f"{base_sha}..HEAD")
+    # Unquoted, or a non-ASCII docs path does not start with "docs/".
+    rc, lines = _git_lines(
+        worktree, "-c", "core.quotepath=off", "diff", "--name-only", "--no-renames", f"{base_sha}..HEAD"
+    )
     return tuple(lines) if rc == 0 else ()
 
 
@@ -63,6 +68,51 @@ def parse_open_todos(worktree: Path, slug: str) -> tuple[str, ...]:
         if m:
             open_items.append(m.group(1))
     return tuple(open_items)
+
+
+_TODO_ITEM_RE = re.compile(r"^\s*[-*]\s*\[([ xX])\]\s*(.+?)\s*$")
+
+
+def parse_todos(worktree: Path, slug: str) -> tuple[tuple[str, bool], ...]:
+    """(text, done) for each task in docs/<slug>/TODO.md."""
+    text = _pack_text(worktree, slug, "TODO.md", 65536)
+    # Capped: the agent writes this file and the list goes into an event.
+    items: list[tuple[str, bool]] = []
+    size = 0
+    for line in text.splitlines():
+        if not (m := _TODO_ITEM_RE.match(line)):
+            continue
+        task = m.group(2)[:300]
+        size += len(task.encode("utf-8")) + 32
+        if len(items) == 200 or size > 48_000:  # an event holds 64 KiB
+            break
+        items.append((task, m.group(1) != " "))
+    return tuple(items)
+
+
+def read_design(worktree: Path, slug: str, *, limit: int = 65536) -> str:
+    """Text of docs/<slug>/PLAN.md, or ""."""
+    return _pack_text(worktree, slug, "PLAN.md", limit)
+
+
+def _pack_text(worktree: Path, slug: str, name: str, limit: int) -> str:
+    """The agent controls the worktree, and this text is served by the API, so a path
+    that leads outside it is refused."""
+    if not (slug or "").strip():
+        return ""
+    try:
+        root = worktree.resolve()
+        docs = (root / "docs").resolve()
+        if not docs.is_relative_to(root):
+            return ""
+        path = (docs / slug / name).resolve()
+        if not path.is_relative_to(docs) or not path.is_file():
+            return ""
+        with path.open(encoding="utf-8", errors="replace") as handle:
+            return handle.read(limit)
+    except (OSError, RuntimeError) as exc:  # RuntimeError: a symlink loop, before 3.13
+        log.warning("cannot read %s for %s: %s", name, slug, exc)
+        return ""
 
 
 def run_check_command(

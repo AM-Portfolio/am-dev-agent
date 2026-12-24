@@ -6,7 +6,11 @@ import logging
 
 import pytest
 
-from am_dev_agent.adapters.dispatch.job_manifest import session_job_manifest
+from am_dev_agent.adapters.dispatch.job_manifest import (
+    mirror_job_manifest,
+    op_job_manifest,
+    session_job_manifest,
+)
 from am_dev_agent.adapters.dispatch.k8s_job import JobLaunchError, K8sJobDispatcher
 from am_dev_agent.adapters.dispatch.remote_config import RemoteConfigError, check_remote_config
 from am_dev_agent.adapters.queue.global_queue import GlobalSpawnQueue
@@ -70,6 +74,40 @@ def test_redis_url_is_an_optional_secret_ref(monkeypatch) -> None:
     assert refs["DEV_AGENT_REDIS_URL"]["optional"] is True
     assert refs["DEV_AGENT_REDIS_URL"]["key"] == "DEV_AGENT_REDIS_URL"
 
+
+def test_cli_jobs_run_as_non_root_and_the_mirror_job_keeps_the_image_user(monkeypatch) -> None:
+    _worker_env(monkeypatch)
+    for m in (session_job_manifest(_session("code-abc123")), op_job_manifest("push", "code-abc123")):
+        ctx = m["spec"]["template"]["spec"]["securityContext"]
+        assert ctx["runAsUser"] == 1000 and ctx["runAsNonRoot"] is True
+    # the mirror job writes the shared volume, which is root-owned
+    assert "securityContext" not in mirror_job_manifest("am-repo")["spec"]["template"]["spec"]
+
+
+def test_cli_login_volume_is_mounted_only_into_session_jobs(monkeypatch) -> None:
+    _worker_env(monkeypatch)
+    monkeypatch.setenv("DEV_AGENT_CLI_HOME_PVC", "cli-home")
+
+    def claims(m):
+        volumes = m["spec"]["template"]["spec"]["volumes"]
+        return [v["persistentVolumeClaim"]["claimName"] for v in volumes if "persistentVolumeClaim" in v]
+
+    session = session_job_manifest(_session("code-abc123"))
+    assert "cli-home" in claims(session)
+    mounts = session["spec"]["template"]["spec"]["containers"][0]["volumeMounts"]
+    assert {"name": "cli-home", "mountPath": "/home/node"} in mounts
+    assert _literal_env(session)["HOME"] == "/home/node"
+    # a subscription login would otherwise bring the owner's claude.ai connectors with it
+    assert _literal_env(session)["ENABLE_CLAUDEAI_MCP_SERVERS"] == "false"
+    assert "cli-home" not in claims(op_job_manifest("push", "code-abc123"))
+    assert "cli-home" not in claims(mirror_job_manifest("am-repo"))
+
+
+def test_no_cli_login_volume_unless_configured(monkeypatch) -> None:
+    _worker_env(monkeypatch)
+    monkeypatch.delenv("DEV_AGENT_CLI_HOME_PVC", raising=False)
+    session = session_job_manifest(_session("code-abc123"))
+    assert "cli-home" not in repr(session)
 
 # --- I3: remote mode fails fast on local-only state -----------------------------------
 

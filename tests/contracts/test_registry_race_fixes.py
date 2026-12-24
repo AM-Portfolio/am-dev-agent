@@ -96,16 +96,6 @@ def test_cancel_keeps_concurrent_worker_write_and_pump_lines(reg, monkeypatch):
     assert "cancelled by operator" in reg.store.get("code-q3").logs
 
 
-def test_expiry_keeps_concurrent_worker_write(reg, monkeypatch):
-    s = make_session("code-q4", status="waiting_for_user")
-    s.pending_prompt = PendingPrompt(question="q?", options=["a", "b"], recommended="b",
-                                     phase="plan", asked_at=time.time() - 10_000, timeout_sec=60)
-    reg.store.put(s)
-    shared = _inject_after_draft(monkeypatch, reg, "code-q4")
-    assert reg.get_session("code-q4").last_answer == "b"
-    _check(reg, "code-q4", shared)
-
-
 def test_submit_ask_retries_once_on_conflict(reg, monkeypatch):
     s = make_session("code-q5", status="running")
     s.session_policy.autonomy = "ask_always"

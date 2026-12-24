@@ -16,7 +16,7 @@ from am_dev_agent.adapters.session_store.memory import MemorySessionStore
 from am_dev_agent.adapters.work_store.memory import MemoryWorkItemStore
 from am_dev_agent.adapters.workflow.engine import WorkflowEngine
 from am_dev_agent.adapters.workflow.model import Evidence, Launch, Wait
-from am_dev_agent.adapters.workflow.service import advance_work_item
+from am_dev_agent.adapters.workflow.service import advance_work_item, approve_plan
 from am_dev_agent.adapters.workflow.stages import default_specs
 from am_dev_agent.shared.errors import BadRequestError
 
@@ -106,6 +106,7 @@ def test_finished_session_with_no_commits_relaunches_implement(monkeypatch) -> N
     # Pass plan first (mark s1 completed as a finished session would be)
     reg.store.patch(s1.id, {"status": "completed"})
     reg.advance_session_work(s1, _good_plan_ev())
+    approve_plan(s1.work_id, by="human:alice", work_store=work_store)
     # Launch implement session
     s_impl = reg.start_session(
         backend="claude_code",
@@ -163,7 +164,9 @@ def test_plan_to_implement_waits_for_approval(monkeypatch) -> None:
 def test_duplicate_finish_launches_once() -> None:
     work_store = MemoryWorkItemStore()
     eng = WorkflowEngine(default_specs())
-    item = work_store.put(eng.new_item(repo="am-x", slug="dup", branch="feat/dup"))
+    new = eng.new_item(repo="am-x", slug="dup", branch="feat/dup")
+    new.plan_approved_by = "human:alice"
+    item = work_store.put(new)
     launched: list[str] = []
 
     a1 = advance_work_item(

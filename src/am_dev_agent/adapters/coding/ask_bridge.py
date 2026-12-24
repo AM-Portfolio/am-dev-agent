@@ -13,7 +13,7 @@ def parse_ask_payload(line: str) -> dict[str, Any] | None:
     """Extract ask JSON from a stdout line.
 
     Expected shape:
-      DEV_AGENT_ASK: {"question":"...","options":["a","b"],"recommended":"a","phase":"plan"}
+      DEV_AGENT_ASK: {"question":"...","options":["a","b"],"recommended":"a","phase":"plan","reason":"..."}
     """
     text = (line or "").strip()
     if not text:
@@ -42,4 +42,5 @@ def parse_ask_payload(line: str) -> dict[str, Any] | None:
         "recommended": (str(data.get("recommended") or "").strip() or None),
         "phase": (str(data.get("phase") or "").strip() or None),
         "skill": (str(data.get("skill") or "").strip() or None),
+        "reason": str(data.get("reason") or "").strip(),
     }
