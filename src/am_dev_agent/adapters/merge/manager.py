@@ -140,7 +140,11 @@ class GhPrOpener:
         if view.returncode != 0:
             return None
         current = json.loads(view.stdout)
-        edited = _gh("edit", branch, "--body", with_summary(current.get("body") or "", block))
+        try:
+            edited = _gh("edit", branch, "--body", with_summary(current.get("body") or "", block))
+        except subprocess.TimeoutExpired:
+            log.warning("pr summary not updated %s %s: timed out", repo, branch)
+            return current.get("url")
         if edited.returncode != 0:
             log.warning("pr summary not updated %s %s: %s", repo, branch, edited.stderr.strip()[:200])
         return current.get("url")

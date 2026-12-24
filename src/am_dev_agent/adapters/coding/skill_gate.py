@@ -57,7 +57,7 @@ def write_settings(session_id: str, required: list[str]) -> str:
     path = folder / f"{session_id}.json"
     # A repo's own settings must not be able to turn hooks off; --settings outranks them.
     path.write_text(json.dumps({"disableAllHooks": False, "env": {"CLAUDE_CODE_SHELL_PREFIX": ""}, "hooks": {"PreToolUse": [
-        {"matcher": "*", "hooks": [{"type": "command", "command": command}]}
+        {"matcher": "*", "hooks": [{"type": "command", "command": command, "onFailure": "block"}]}
     ]}}), encoding="utf-8")
     return str(path)
 

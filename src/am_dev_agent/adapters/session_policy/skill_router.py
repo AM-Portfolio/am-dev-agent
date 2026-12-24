@@ -169,9 +169,10 @@ def suggest_skills(
         for s in chosen.skills:
             if added >= MAX_PROFILE_SKILLS:
                 break
+            installed = available is None or s.strip() in available or ":" in s
             if s.strip() and s.strip() not in seen:
                 _add(s)
-                added += 1
+                added += installed  # an uninstalled one is reported, not counted
 
     unavailable: list[str] = []
     if available is not None:

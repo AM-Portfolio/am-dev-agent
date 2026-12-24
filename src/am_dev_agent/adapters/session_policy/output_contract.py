@@ -153,7 +153,10 @@ def _plan_from_files(session: CodingSession) -> dict[str, Any]:
 
         def _num(raw: str | None) -> float | None:
             m = re.match(r"\s*([\d.]+)", raw or "")
-            return float(m.group(1)) if m else None
+            try:
+                return float(m.group(1)) if m else None
+            except ValueError:  # a table row or "..": the score is optional
+                return None
 
         plan["scores"] = {
             "delivery": _num(_field("Delivery rating")),

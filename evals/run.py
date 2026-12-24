@@ -41,7 +41,7 @@ def _trace(lf, session: dict, *, poll_sec: float) -> dict | None:
 
 def run_cases(cases, run_name, api, lf, *, state_dir: Path = STATE_DIR, cap_usd: float = 20.0,
               poll_sec: float = 10.0, timeout_sec: float = 1800.0) -> str:
-    """Returns "done", "cap" or "daily-limit"."""
+    """Returns "done", "pending" (run again to collect), "cap" or "daily-limit"."""
     mode = api.health().get("prMode")
     if mode != "stub":
         raise RuntimeError(f"the server's PR mode must be stub, not {mode!r}")
@@ -59,33 +59,42 @@ def run_cases(cases, run_name, api, lf, *, state_dir: Path = STATE_DIR, cap_usd:
         if sum(e.get("costUsd", 0) for e in state.values()) >= cap_usd:
             return "cap"
         if not entry.get("sessionId") or entry.get("status") == "error":
+            attempt = entry.get("attempt", 0) + 1
             try:
                 sid = api.start({
                     "backend": "claude-code", "repo": case.repo, "task": case.task,
                     "phase": case.stage, "baseSha": case.base_sha, "noPush": True,
                     "slug": f"eval-{run_name}-{case.id}", "priority": 50,
+                    "autonomy": "manual",  # no follow-up sessions the cap cannot see
+                    "idempotency_key": f"eval-{run_name}-{case.id}-{attempt}",
                 })
             except DailyLimit:
                 return "daily-limit"
-            # An errored attempt still cost money: keep it counted.
-            entry = {"sessionId": sid, "status": "running", "costUsd": entry.get("costUsd", 0)}
+            # Reserved until the trace says what it really cost.
+            entry = {"sessionId": sid, "status": "running", "attempt": attempt, "reserved": True,
+                     "costUsd": entry.get("costUsd", 0) + UNKNOWN_COST}
             state[case.id] = entry
             save()
         session = _wait(api, entry["sessionId"], poll_sec=poll_sec, timeout_sec=timeout_sec)
-        trace = _trace(lf, session, poll_sec=poll_sec) if session["status"] in FINISHED else None
+        if session["status"] not in FINISHED:
+            entry["status"] = "pending"  # still alive: the next run attaches to it again
+            save()
+            continue
+        trace = _trace(lf, session, poll_sec=poll_sec)
         if trace is None:
             entry["status"] = "error"  # not judged: a limit, an outage, or no trace
             save()
             continue
         cost = (trace.get("metadata") or {}).get("costUsd")
-        entry["costUsd"] += UNKNOWN_COST if cost is None else cost
+        if cost is not None:
+            entry["costUsd"] += cost - (UNKNOWN_COST if entry.pop("reserved", False) else 0)
         lf.link(run_name, f"dev-agent-{case.id}", trace["id"])
         for name, value in check(case, session, trace).items():
             lf.score(trace["id"], name, value)
         entry.update(status="done", traceId=trace["id"],
                      design=(session.get("result") or {}).get("design", ""))
         save()
-    return "done"
+    return "pending" if any(e["status"] == "pending" for e in state.values()) else "done"
 
 
 def main() -> None:

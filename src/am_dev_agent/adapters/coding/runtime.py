@@ -329,6 +329,7 @@ class CodingRuntime:
             },
         )
         group = popen_group_kwargs() if self.new_process_group else {}
+        start_sha = head_sha(cwd, env)  # before the CLI runs: it may commit at once
         try:
             proc = subprocess.Popen(
                 cmd,
@@ -380,7 +381,6 @@ class CodingRuntime:
         if stream_json and session.used_skills is None:
             session.used_skills = []
         git_env = env  # `env` is reused below for the result envelope
-        start_sha = head_sha(cwd, env)
         earlier_stats = dict(session.diff_stats)
         sent_todos: list[dict[str, Any]] = []
 

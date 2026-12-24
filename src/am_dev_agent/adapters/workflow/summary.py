@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from am_dev_agent.adapters.coding.stream_detail import merge_stats
+from am_dev_agent.adapters.coding.stream_detail import mask, merge_stats
 
 _START = "<!-- dev-agent-summary -->"
 _END = "<!-- /dev-agent-summary -->"
@@ -55,6 +55,15 @@ def _cell(text: str) -> str:
     return text.replace("<", "&lt;").replace("@", "&#64;")
 
 
+def _said(text: str) -> str:
+    return _cell(mask(str(text)))
+
+
+def _path(path: str) -> str:
+    """A file name inside a code span: it must not end the span or look like our marker."""
+    return " ".join(path.split()).replace("`", "'").replace("<!--", "<\\!--")
+
+
 def _size(files: int, added: int, removed: int) -> str:
     return f"{files} file{'' if files == 1 else 's'}, +{added} -{removed}"
 
@@ -84,7 +93,7 @@ def render_markdown(summary: dict[str, Any]) -> str:
     if summary["changedFiles"]:
         out.append("")
         out += [
-            f"- `{f['path']}` +{f['added']} -{f['removed']}"
+            f"- `{_path(f['path'])}` +{f['added']} -{f['removed']}"
             for f in summary["changedFiles"][:_MAX_FILES]
         ]
         if len(summary["changedFiles"]) > _MAX_FILES:
@@ -92,8 +101,8 @@ def render_markdown(summary: dict[str, Any]) -> str:
     if summary.get("decisions"):
         out += ["", "Decisions:"]
         out += [
-            f"- {d['stage']}: {_cell(d['question'])} -> **{_cell(d['pick'])}** ({d['how']})"
-            + (f": {_cell(d['reason'])}" if d.get("reason") else "")
+            f"- {_cell(d['stage'])}: {_said(d['question'])} -> **{_said(d['pick'])}** ({d['how']})"
+            + (f": {_said(d['reason'])}" if d.get("reason") else "")
             for d in summary["decisions"][:_MAX_FILES]
         ]
     return "\n".join(out)

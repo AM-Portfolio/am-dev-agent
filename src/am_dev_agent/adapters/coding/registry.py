@@ -104,6 +104,7 @@ from am_dev_agent.shared.config import (
     hub_sse_url,
     max_auto_resumes,
 )
+from am_dev_agent.adapters.session_store.codec import session_to_dict
 from am_dev_agent.shared.errors import BadRequestError, ConflictError, GuardrailBlockedError, NotFoundError
 from am_dev_agent.shared.logging_setup import get_logger
 
@@ -365,6 +366,7 @@ class CodingBackendRegistry:
             work_store=self.work_store,
             engine=self.workflow_engine,
             launch_stage=_launch,
+            plan_session=session.id,
         )
         self.temporal.record_stage(
             item.id, stage="approval", status="approved", detail=f"by={by}"
@@ -389,6 +391,8 @@ class CodingBackendRegistry:
                 prior = self._store.get(st.session_ids[0])
                 if prior is not None:
                     prior_priority = prior.priority
+                    if prior.no_push and stage != "plan" and execution_mode() == "remote":
+                        raise BadRequestError("a no-push run keeps no branch for a later stage")
                     no_push = prior.no_push
                     # Local runs reuse the branch; only a remote worker pins it again.
                     pin = prior.start_commit if execution_mode() == "remote" else None
@@ -541,9 +545,8 @@ class CodingBackendRegistry:
                 repo=repo_name, task=task_clean, slug=slug, branch=branch
             )
 
-        effective_slug = slug or (
-            derive_slug(task_clean, slug, kind=kind_for(task_clean)) if repo_name else None
-        )
+        # Normalized here: the instructions, the worktree and the evidence readers must agree.
+        effective_slug = derive_slug(task_clean, slug, kind=kind_for(task_clean)) if (slug or repo_name) else None
         feature_key = resolve_feature_key(
             slug=effective_slug, work_id=work_id, session_id=session_id
         )
@@ -1040,6 +1043,7 @@ class CodingBackendRegistry:
         session, snap = draft(stored)
         if session.status not in {"waiting_for_user", "paused"} or session.pending_prompt is None:
             raise BadRequestError("session is not waiting for a user answer")
+        asked = session_to_dict(session)["pending_prompt"]
         ended = session.status == "paused"
         if not ended and execution_mode() == "remote":
             # The worker judges the run without reading a late answer: it would be lost.
@@ -1068,7 +1072,10 @@ class CodingBackendRegistry:
             f"user_answered phase={pending.phase} choice={selected!r}"
         )
         session.updated_at = time.time()
-        stored = self._patch_delta(session_id, snap, session, frozenset({snap["status"]}))
+        # Only the first answer to this question wins.
+        stored = self._patch_delta(
+            session_id, snap, session, frozenset({snap["status"]}), {"pending_prompt": asked}
+        )
         return self.resume_session(session_id) if ended else stored
 
     def get_session(self, session_id: str) -> CodingSession | None:
@@ -1318,10 +1325,12 @@ class CodingBackendRegistry:
         snap: dict[str, Any],
         edited: CodingSession,
         expect_status: frozenset[str],
+        expect_fields: dict[str, Any] | None = None,
     ) -> CodingSession:
         fields, lines = delta(snap, edited)
         return self._store.patch(
-            session_id, fields, expect_status=expect_status, append_logs=lines
+            session_id, fields, expect_status=expect_status, append_logs=lines,
+            expect_fields=expect_fields,
         )
 
     def _mark_cancelled(self, session_id: str) -> tuple[CodingSession | None, bool]:

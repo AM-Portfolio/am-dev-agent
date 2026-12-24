@@ -147,11 +147,11 @@ class WorkflowEngine:
         if not seen:
             state.session_ids.append(session_id)
 
-        if stage == "test" and not evidence.check_configured:
+        if stage == "test" and not evidence.check_configured and not evidence.missing_skills:
             state.status, state.failures = "skipped", []
             state.skip_reason, state.skipped_by = NO_CHECK_REASON, SYSTEM
             return self._with_stage(item, stage, state)
-        if stage == "deploy" and not evidence.deploy_configured:
+        if stage == "deploy" and not evidence.deploy_configured and not evidence.missing_skills:
             state.status, state.failures = "skipped", []
             state.skip_reason, state.skipped_by = "no deploy command configured", SYSTEM
             return self._with_stage(item, stage, state)

@@ -4,6 +4,7 @@
 set -euo pipefail
 SRC="${ASRAX_HOME:-$HOME/.asrax}"
 DST="$(cd "$(dirname "$0")/.." && pwd)/catalog"
+[ -d "$SRC/skills" ] || [ -d "$SRC/profiles" ] || { echo "no catalog in $SRC" >&2; exit 1; }
 find "$DST" -mindepth 1 ! -name .gitkeep -delete
 for d in skills profiles agents rules commands agent-bindings; do
   [ -d "$SRC/$d" ] || continue

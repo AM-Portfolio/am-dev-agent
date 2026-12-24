@@ -42,13 +42,13 @@ spec:
           args:
             - |
               python -m am_cli.main ai sync --ide claude --ide codex --ide gemini --ide antigravity --all \
-                || echo AMCTL-SYNC-FAILED
+                || { echo AMCTL-SYNC-FAILED; exit 1; }
               # Then lay the published catalog over it: newer than the amctl baked into this image.
               # Bump the version to take a new publish. MCP config stays as amctl wrote it.
-              npx -y @asrax/setup@0.1.6-snapshot.1798111186 sync --no-mcp || echo ASRAX-SETUP-FAILED
+              npx -y @asrax/setup@0.1.6-snapshot.1798111186 sync --no-mcp || { echo ASRAX-SETUP-FAILED; exit 1; }
               # Claude Code skips an entry that has a url but no type (amctl writes none). The oauth block is a
               # client registered on dev identity, which needs an exact localhost redirect (not a secret).
-              python -c "import json,os; p=os.path.expanduser('~/.claude.json'); d=json.load(open(p)); [s.setdefault('type','http') for s in d.get('mcpServers',{}).values() if 'url' in s]; d.get('mcpServers',{}).get('am-mcp-hub-dev',{}).update(oauth={'clientId':'mcp_G3_9HZ8_Yl91DK5BqZMLvw','callbackPort':8765}); json.dump(d,open(p,'w'),indent=2)"
+              python -c "import json,os; p=os.path.expanduser('~/.claude.json'); d=json.load(open(p)); [s.setdefault('type','http') for s in d.get('mcpServers',{}).values() if 'url' in s]; d.get('mcpServers',{}).get('am-mcp-hub-dev',{}).update(oauth={'clientId':'mcp_G3_9HZ8_Yl91DK5BqZMLvw','callbackPort':8765}); json.dump(d,open(p,'w'),indent=2)" || { echo MCP-PATCH-FAILED; exit 1; }
               echo READY; exec sleep infinity
           resources:
             requests: {cpu: 50m, memory: 128Mi}

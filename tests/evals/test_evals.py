@@ -118,7 +118,7 @@ def test_a_run_that_could_not_be_judged_is_an_error_not_a_fail(tmp_path):
     api = FakeApi(lf)
     api.get = lambda sid: {"id": sid, "status": "paused"}
     _run(tmp_path, api, lf, cases=[_case()])
-    assert not lf.scores and json.loads((tmp_path / "r1.json").read_text())["c1"]["status"] == "error"
+    assert not lf.scores and json.loads((tmp_path / "r1.json").read_text())["c1"]["status"] == "pending"
 
 
 def test_a_plan_that_edits_code_fails():
@@ -155,3 +155,33 @@ def test_the_client_reads_tool_replies():
         clients.DevAgent._parse(True, "Error: daily feature limit reached (10/10)")
     with pytest.raises(RuntimeError):
         clients.DevAgent._parse(True, "boom")
+
+
+def test_a_started_session_whose_reply_quotes_the_limit_is_not_a_limit():
+    from evals import clients
+
+    assert clients.DevAgent._parse(False, '{"ok": true, "task": "raise the daily feature limit"}')["ok"]
+
+
+def test_an_unfinished_session_is_attached_to_again_not_replaced(tmp_path):
+    lf = FakeLangfuse()
+    api = FakeApi(lf)
+    done = api.get
+    api.get = lambda sid: {"id": sid, "status": "paused"}
+    assert _run(tmp_path, api, lf, cases=[_case()]) == "pending"
+    api.get = done
+    assert _run(tmp_path, api, lf, cases=[_case()]) == "done" and len(api.started) == 1
+
+
+def test_an_attempt_without_a_trace_still_counts_toward_the_cap(tmp_path):
+    lf = FakeLangfuse()
+    api = FakeApi(lf)
+    lf.trace_for = lambda session: None
+    assert _run(tmp_path, api, lf, cap_usd=2) == "cap" and len(api.started) == 2
+    assert api.started[0]["autonomy"] == "manual"
+    assert api.started[0]["idempotency_key"] != api.started[1]["idempotency_key"]
+
+
+def test_a_refused_write_is_not_a_code_change():
+    trace = {"observations": [{"name": "Write", "level": "ERROR", "input": {"file_path": "/w/src/a.py"}}]}
+    assert checks.check(_case(), {}, trace)["no_code_changed"] == 1

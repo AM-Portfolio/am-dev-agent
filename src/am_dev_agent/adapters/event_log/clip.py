@@ -38,6 +38,9 @@ def clip_event(event: dict[str, Any], limit: int = MAX_EVENT_BYTES) -> dict[str,
         if not keys:
             break
         key = max(keys, key=lambda k: _size({k: out[k]}))
+        if isinstance(out[key], list) and len(out[key]) > 1:
+            out[key] = out[key][: len(out[key]) * 3 // 4]  # readers need a list to stay a list
+            continue
         value = out[key] if isinstance(out[key], str) else json.dumps(out[key], ensure_ascii=False)
         out[key] = value[: max(0, len(value) - excess)]  # always shorter, so this ends
     return out

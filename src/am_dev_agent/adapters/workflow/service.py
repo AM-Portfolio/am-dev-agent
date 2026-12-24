@@ -241,6 +241,7 @@ def approve_plan(
     work_store: WorkItemStorePort,
     engine: WorkflowEngine | None = None,
     launch_stage: Callable[[WorkItem, Launch], Any] | None = None,
+    plan_session: str | None = None,
 ) -> WorkItem:
     """Record a human's design approval and launch implement. Refuses a second approval."""
     eng = engine or WorkflowEngine(default_specs())
@@ -249,6 +250,9 @@ def approve_plan(
         item = work_store.get(work_id)
         if item is None:
             raise NotFoundError(f"work item not found: {work_id}")
+        plan = item.stages.get("plan")
+        if plan_session and plan and plan.session_ids and plan.session_ids[-1] != plan_session:
+            raise BadRequestError("the design was replaced since you read it: look at the new one")
         candidate = eng.approve_plan(item, by=by)
         try:
             saved = work_store.put(candidate)

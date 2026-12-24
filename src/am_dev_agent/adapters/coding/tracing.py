@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 import uuid
 from datetime import datetime, timezone
@@ -62,6 +63,9 @@ def _command(text: Any) -> str:
     """First line only: what follows it is often a file's content (heredoc, multi-line echo)."""
     first, _, rest = str(text).partition("\n")
     first, here, _ = first.partition("<<<")
+    writer = re.search(r"\b(echo|printf)\b", first)
+    if writer and re.search(r"(?<!-)>(?!&)|\|\s*tee\b", first):
+        return f"{writer.group(1)} … (content not sent)"
     return _clean(first) + (" (rest not sent)" if rest or here else "")
 
 

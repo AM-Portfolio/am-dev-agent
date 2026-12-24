@@ -35,11 +35,12 @@ class DevAgent:
 
     @staticmethod
     def _parse(failed: bool, text: str) -> dict[str, Any]:
-        if "daily feature limit" in text:
-            raise DailyLimit(text)
         if failed:
-            raise RuntimeError(text)
-        return json.loads(text)
+            raise (DailyLimit if "daily feature limit" in text else RuntimeError)(text)
+        out = json.loads(text)
+        if not out.get("ok", True) and "daily feature limit" in str(out.get("error")):
+            raise DailyLimit(text)
+        return out
 
     def start(self, body: dict[str, Any]) -> str:
         names = {"baseSha": "base_sha", "noPush": "no_push"}

@@ -21,6 +21,8 @@ def _git_lines(worktree: Path, *args: str) -> tuple[int, list[str]]:
             ["git", "-C", str(worktree), *args],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=30,
             check=False,
         )
@@ -47,7 +49,10 @@ def count_commits_ahead(worktree: Path, base_sha: str) -> int:
 def list_changed_files(worktree: Path, base_sha: str) -> tuple[str, ...]:
     if not (base_sha or "").strip():
         return ()
-    rc, lines = _git_lines(worktree, "diff", "--name-only", "--no-renames", f"{base_sha}..HEAD")
+    # Unquoted, or a non-ASCII docs path does not start with "docs/".
+    rc, lines = _git_lines(
+        worktree, "-c", "core.quotepath=off", "diff", "--name-only", "--no-renames", f"{base_sha}..HEAD"
+    )
     return tuple(lines) if rc == 0 else ()
 
 
@@ -103,8 +108,9 @@ def _pack_text(worktree: Path, slug: str, name: str, limit: int) -> str:
         path = (docs / slug / name).resolve()
         if not path.is_relative_to(docs) or not path.is_file():
             return ""
-        return path.read_text(encoding="utf-8", errors="replace")[:limit]
-    except OSError as exc:
+        with path.open(encoding="utf-8", errors="replace") as handle:
+            return handle.read(limit)
+    except (OSError, RuntimeError) as exc:  # RuntimeError: a symlink loop, before 3.13
         log.warning("cannot read %s for %s: %s", name, slug, exc)
         return ""
 

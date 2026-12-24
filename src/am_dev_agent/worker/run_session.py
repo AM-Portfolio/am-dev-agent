@@ -470,9 +470,11 @@ class _SessionRun:
             return self._lost()
         if persisted and self.d.work_store is not None and work.work_id and work.status not in {"cancelled", "paused"}:
             self._advance_work()
+        # Read while the lease is ours: a retry cannot run, so the stage status is this run's.
+        passed = tracing.stage_result(work, self.d.work_store)
         self._free_slot()
         self._release_lease()
-        self._trace()  # last: a slow Langfuse must not hold the slot
+        self._trace(passed)  # last: a slow Langfuse must not hold the slot
         log.info("worker done session_id=%s status=%s persisted=%s", self.sid, work.status, persisted)
         return EXIT_DONE if persisted else EXIT_STORE_UNAVAILABLE
 
@@ -482,20 +484,22 @@ class _SessionRun:
             return
         try:
             stored = self.d.store.get(self.sid)
-        except Exception:  # noqa: BLE001 - the write below fails too and is reported there
+        except Exception:  # noqa: BLE001 - a question may be pending: do not call the run done
+            log.warning("pending question not read session_id=%s", self.sid, exc_info=True)
+            self.work.status, self.work.pause_reason = "paused", "awaiting_answer"
             return
         if stored is not None and stored.pending_prompt is not None:
             self.work.pending_prompt = stored.pending_prompt
             self.work.status, self.work.pause_reason = "paused", "awaiting_answer"
 
-    def _trace(self) -> None:
+    def _trace(self, passed: bool | None = None) -> None:
         # Asks are written straight to the store by the registry, not to `work`.
         try:
             stored = self.d.store.get(self.sid)
             self.work.decisions = list(stored.decisions) if stored else self.work.decisions
         except Exception:  # noqa: BLE001
             log.warning("decision log not read for the trace session_id=%s", self.sid)
-        tracing.send(self.work, stage_passed=tracing.stage_result(self.work, self.d.work_store))
+        tracing.send(self.work, stage_passed=passed)
 
     def _advance_work(self) -> None:
         work = self.work

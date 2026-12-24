@@ -57,6 +57,7 @@ def prepare_workspace(
         if not branch or "not on the remote" not in str(exc):
             raise
         log.info("branch %s not pushed yet session_id=%s; starting from prod", branch, session.id)
+        branch = None
         prepared = repo_source.prepare(repo, dest=dest, branch=None)
     # A pushed branch already holds the work; without one, start again from the pinned commit.
     pin = None if branch else session.start_commit
@@ -188,7 +189,8 @@ class WorkspaceSaver:
     def finish(self, session: CodingSession) -> None:
         """Last commit and push of a run."""
         self.commit(session, "finished")
-        if self.unpushed:
+        # A docs-only CLI may have committed the files itself, leaving nothing for the WIP.
+        if self.unpushed or session.docs_only:
             self.push(session)
         if session.docs_only and session.branch:
             # Also when there is nothing to push: the CLI may have committed elsewhere.

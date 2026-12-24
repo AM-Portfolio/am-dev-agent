@@ -293,7 +293,7 @@ async def webhook_github_failure(
                 )
         sid = coding.store.new_id()
         # A CI fix also starts as a design: say so, or the session edits code and fails.
-        slug = data.get("slug") or derive_slug(task, None, kind=kind_for(task))
+        slug = derive_slug(task, data.get("slug"), kind=kind_for(task))
         sess = new_remote_session(
             session_id=sid,
             backend=str(data.get("backend") or "claude-code"),

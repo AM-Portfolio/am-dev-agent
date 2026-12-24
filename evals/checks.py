@@ -16,7 +16,8 @@ def check(case: Any, session: dict[str, Any], trace: dict[str, Any]) -> dict[str
     meta = trace.get("metadata") or {}
     result = session.get("result") or {}
     edited = [str((o.get("input") or {}).get("file_path") or "")
-              for o in trace.get("observations") or [] if o.get("name") in _EDITS]
+              for o in trace.get("observations") or []
+              if o.get("name") in _EDITS and o.get("level") != "ERROR"]  # refused: no change
     edited += list(session.get("changedFiles") or [])
     out = {
         "stage_ok": int((trace.get("scores") or {}).get("stage_passed") == 1),

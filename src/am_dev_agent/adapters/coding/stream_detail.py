@@ -59,6 +59,8 @@ def parse_skill_uses(line: str) -> list[str]:
     return names
 
 
+# One shell argument: quoted parts may hold spaces.
+_ARG = r"""(?:"(?:\\.|[^"\\])*"?|'[^']*'?|[^\s;|&"']+)+"""
 _SECRET_RE = re.compile(
     # tokens known by their prefix
     r"(\bgh[pousr]_[A-Za-z0-9]{16,}|\bgithub_pat_\w{16,}|\bsk-[\w-]{16,}|\bAKIA[0-9A-Z]{12,}"
@@ -68,13 +70,16 @@ _SECRET_RE = re.compile(
     # named values: password=x, "password": "x y", LANGFUSE_SECRET_KEY=x
     r"|(?i:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)[\w.-]{0,60}"
     r"(?:\\?[\"'])?\s*(?:=|:(?!:))\s*"
-    r"(?:(?P<quote>\\?[\"'])(?:(?!(?P=quote)).)+(?:(?P=quote)|$)|[^\s\"']{6,})"
+    r"(?:(?P<escaped>\\[\"'])(?:(?!(?P=escaped)).)+(?:(?P=escaped)|$)"
+    r"|(?P<quote>[\"'])(?:\\.|(?!(?P=quote))[^\\])+(?:(?P=quote)|$)|[^\s\"']{6,})"
     # headers, command flags, signed URLs, credentials inside a URL
     r"|(?i:\bbearer\s+|\bauthorization[\"']?\s*[:=]\s*[\"']?(?:basic|token)\s+)[\w.+/=~-]{8,}"
-    r"|(?i:--(?:password|passwd|token|secret|client-secret|api-?key))(?:\s+|=)[^\s;|&]+"
-    r"|(?<!\S)(?:-u\s*|--user(?:\s+|=))[\"']?[A-Za-z_$][^\s:\"'=]*:[^\s\"']+"
-    r"|(?<!\S)-(?i:password)\s+[^\s;|&]+"
-    r"|(?i:\bsshpass\s+-p)\s*[^\s;|&]+"
+    r"|(?i:--(?:password|passwd|token|secret|client-secret|api-?key|cookie))(?:\s+|=)" + _ARG +
+    r"|(?i:\b(?:set-)?cookie:\s*)[^\"'\r\n]*=[^\"'\r\n]*"
+    r"|(?<!\S)(?:-u\s*|--user(?:\s+|=))(?:\"[A-Za-z_$][^\"\s:=]*:[^\"]*\"?|'[A-Za-z_$][^'\s:=]*:[^']*'?"
+    r"|[A-Za-z_$][^\s:\"'=]*:" + _ARG + r")"
+    r"|(?<!\S)-(?i:password)\s+" + _ARG +
+    r"|(?i:\bsshpass\s+-p)\s*" + _ARG +
     r"|(?i:[?&](?:sig|signature|x-amz-signature|x-amz-credential|key)=)[^&\s\"']+"
     r"|(?<=://)[^/\s@?#\"']+(?=@))"
 )
@@ -147,19 +152,20 @@ def _diff(worktree: Path | str, base: str | None, env: dict[str, str] | None) ->
     if not base:
         return {}
     tracked = _git(
-        worktree, env, "diff", "--numstat", "--no-renames", "--no-ext-diff", "--no-textconv", base
+        worktree, env, "diff", "--numstat", "-z", "--no-renames", "--no-ext-diff", "--no-textconv",
+        base,
     )
     if tracked is None:
         return {}
     files = []
-    for row in tracked.splitlines():
+    for row in filter(None, tracked.split("\0")):
         added, removed, path = row.split("\t", 2)
         files.append({"path": path,
                       "added": int(added) if added.isdigit() else 0,
                       "removed": int(removed) if removed.isdigit() else 0})
-    new = _git(worktree, env, "ls-files", "--others", "--exclude-standard") or ""
+    new = _git(worktree, env, "ls-files", "-z", "--others", "--exclude-standard") or ""
     files += [{"path": p, "added": _new_file_lines(Path(worktree) / p), "removed": 0}
-              for p in new.splitlines() if p]
+              for p in new.split("\0") if p]
     return _totals(files)
 
 

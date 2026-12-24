@@ -52,6 +52,11 @@ def docs_push_sha(run: GitRun, branch: str, base_sha: str | None) -> str | None:
     ref = f"refs/heads/{branch}"
     plain = ["--no-replace-objects", "-c", "core.quotepath=off"]
     try:
+        # The CLI can edit the repo config: what is checked must be what receives the push.
+        fetch = run(["remote", "get-url", "--all", "origin"]).split()
+        if len(fetch) != 1 or run(["remote", "get-url", "--push", "--all", "origin"]).split() != fetch:
+            log.warning("origin fetch and push destinations differ for %s", branch)
+            return None
         sha = run(["rev-parse", "--verify", ref]).strip()
         remote = run(["ls-remote", "origin", ref], network=True).split()
         anchor = remote[0] if remote else (base_sha or "")

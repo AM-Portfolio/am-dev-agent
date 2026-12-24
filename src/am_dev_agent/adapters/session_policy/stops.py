@@ -20,8 +20,8 @@ ASK_INSTRUCTION = (
     "\n## Choices (autopilot is on)\n"
     "When you pick between real options, print one line, then carry on with your pick:\n"
     'DEV_AGENT_ASK: {"question":"...","options":["a","b"],"recommended":"a","reason":"..."}\n'
-    "If any option deletes or forces something, or touches preprod or prod, do not do it: "
-    "print the line and end your turn.\n"
+    "If the question or any option deletes, drops, resets, forces, overwrites, merges or deploys, "
+    "or touches preprod or prod, do not do it: print the line and end your turn.\n"
 )
 
 
