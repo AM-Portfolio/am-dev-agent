@@ -6,6 +6,11 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from am_dev_agent.adapters.session_policy.profiles import (
+    MAX_PROFILE_SKILLS,
+    Profile,
+    pick_profile,
+)
 from am_dev_agent.adapters.session_policy.prompt_files import load_prompt
 from am_dev_agent.shared.logging_setup import get_logger
 
@@ -19,14 +24,14 @@ SKILL_ROUTING_INSTRUCTION = load_prompt("skill_routing")
 _PHASE_SKILLS: dict[str, list[str]] = {
     "plan": [
         "am-requirement",
-        "superpowers-brainstorming",
-        "superpowers-writing-plans",
-        "superpowers-using-git-worktrees",
+        "superpowers:brainstorming",
+        "superpowers:writing-plans",
+        "superpowers:using-git-worktrees",
     ],
     "analysis": [
         "am-code-intelligence",
         "am-repo-catalog",
-        "superpowers-systematic-debugging",
+        "superpowers:systematic-debugging",
     ],
     "implement": [
         "am-service-api",
@@ -43,23 +48,23 @@ _PHASE_SKILLS: dict[str, list[str]] = {
         "am-repo-structure",
     ],
     "test": [
-        "superpowers-test-driven-development",
+        "superpowers:test-driven-development",
         "am-qa-playwright",
-        "superpowers-verification-before-completion",
+        "superpowers:verification-before-completion",
     ],
     "review": [
         "am-code-review",
-        "superpowers-requesting-code-review",
-        "superpowers-verification-before-completion",
+        "superpowers:requesting-code-review",
+        "superpowers:verification-before-completion",
     ],
     "merge": [],
 }
 
 # Keyword → skills (additive). First matching phase hint can also shift phase.
 _QUERY_RULES: list[tuple[re.Pattern[str], list[str], str | None]] = [
-    (re.compile(r"\b(plan|spec|requirement|brainstorm|design doc)\b", re.I), ["am-requirement", "superpowers-writing-plans"], "plan"),
-    (re.compile(r"\b(review|pr review|code review|critique)\b", re.I), ["am-code-review", "superpowers-requesting-code-review"], "review"),
-    (re.compile(r"\b(test|pytest|playwright|e2e|tdd|coverage)\b", re.I), ["superpowers-test-driven-development", "am-qa-playwright"], "test"),
+    (re.compile(r"\b(plan|spec|requirement|brainstorm|design doc)\b", re.I), ["am-requirement", "superpowers:writing-plans"], "plan"),
+    (re.compile(r"\b(review|pr review|code review|critique)\b", re.I), ["am-code-review", "superpowers:requesting-code-review"], "review"),
+    (re.compile(r"\b(test|pytest|playwright|e2e|tdd|coverage)\b", re.I), ["superpowers:test-driven-development", "am-qa-playwright"], "test"),
     (re.compile(r"\b(openapi|api|dto|endpoint|contract|sdk)\b", re.I), ["am-service-api", "am-specs-contract-quality"], "implement"),
     (re.compile(r"\b(gitops|argocd|helm|deploy|kind|fleet)\b", re.I), ["am-gitops", "am-deploy", "am-kind-fleet"], "implement"),
     (re.compile(r"\b(vault|secret|credential)\b", re.I), ["am-vault-mappings"], None),
@@ -68,7 +73,7 @@ _QUERY_RULES: list[tuple[re.Pattern[str], list[str], str | None]] = [
     (re.compile(r"\b(db|schema|postgres|migration)\b", re.I), ["am-db-design"], None),
     (re.compile(r"\b(mcp|hub|tool)\b", re.I), ["am-mcp"], None),
     (re.compile(r"\b(ui|frontend|flutter|jarvis|stitch)\b", re.I), ["am-flutter-ui", "am-modern-ui-preview", "am-stitch"], "implement"),
-    (re.compile(r"\b(debug|bug|fix|root.?cause|incident)\b", re.I), ["superpowers-systematic-debugging"], "analysis"),
+    (re.compile(r"\b(debug|bug|fix|root.?cause|incident)\b", re.I), ["superpowers:systematic-debugging"], "analysis"),
     (re.compile(r"\b(write|docs|readme|adr|document)\b", re.I), ["am-requirement"], "write"),
     (re.compile(r"\b(build|compile|package|bake)\b", re.I), ["am-run-in-terminal"], "build"),
     (re.compile(r"\b(postman|collection)\b", re.I), ["am-postman"], None),
@@ -83,6 +88,7 @@ _KNOWN_PHASES = frozenset(_PHASE_SKILLS.keys())
 class SkillSuggestion:
     phase: str
     suggested_skills: list[str]
+    profile: str | None = None
     matched_rules: list[str] = field(default_factory=list)
     unavailable: list[str] = field(default_factory=list)
     instruction: str = SKILL_ROUTING_INSTRUCTION
@@ -90,6 +96,7 @@ class SkillSuggestion:
     def to_dict(self) -> dict[str, Any]:
         return {
             "phase": self.phase,
+            "profile": self.profile,
             "suggestedSkills": list(self.suggested_skills),
             "matchedRules": list(self.matched_rules),
             "unavailable": list(self.unavailable),
@@ -113,8 +120,11 @@ def suggest_skills(
     phase: str | None = None,
     available: set[str] | None = None,
     extra_phase_skills: dict[str, list[str]] | None = None,
+    profiles: dict[str, Profile] | None = None,
 ) -> SkillSuggestion:
     """Combine phase pack + query keyword hits; optionally filter to available catalog."""
+    # Route on what was asked, not on the stage instructions we appended to it.
+    query = (query or "").split("\n\nStage requirements (", 1)[0]
     ph = infer_phase(query, explicit_phase=phase)
     packs = dict(_PHASE_SKILLS)
     if extra_phase_skills:
@@ -143,11 +153,23 @@ def suggest_skills(
             for s in skills:
                 _add(s)
 
+    chosen = pick_profile(q, profiles) if profiles else None
+    if chosen is not None:
+        added = 0
+        for s in chosen.skills:
+            if added >= MAX_PROFILE_SKILLS:
+                break
+            installed = available is None or s.strip() in available or ":" in s
+            if s.strip() and s.strip() not in seen:
+                _add(s)
+                added += installed  # an uninstalled one is reported, not counted
+
     unavailable: list[str] = []
     if available is not None:
         filtered: list[str] = []
         for s in ordered:
-            if s in available:
+            # "plugin:skill" lives in the CLI's home, which this listing cannot see.
+            if s in available or ":" in s:
                 filtered.append(s)
             else:
                 unavailable.append(s)
@@ -163,6 +185,7 @@ def suggest_skills(
     return SkillSuggestion(
         phase=ph,
         suggested_skills=ordered,
+        profile=chosen.id if chosen else None,
         matched_rules=matched,
         unavailable=unavailable,
     )

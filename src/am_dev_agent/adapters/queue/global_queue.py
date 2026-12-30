@@ -114,6 +114,16 @@ class GlobalSpawnQueue:
                 return item
             return None
 
+    def renew_running(self, session_id: str) -> bool:
+        with self._lock:
+            return session_id in self._running
+
+    def contains(self, session_id: str) -> bool:
+        with self._lock:
+            return session_id in self._running or any(
+                item.session_id == session_id for item in self._q
+            )
+
     def stats(self) -> dict[str, Any]:
         with self._lock:
             depth = len(self._q)
@@ -132,12 +142,3 @@ class GlobalSpawnQueue:
                 "diskOk": self.disk_ok(),
             }
 
-
-_QUEUE: GlobalSpawnQueue | None = None
-
-
-def get_spawn_queue() -> GlobalSpawnQueue:
-    global _QUEUE
-    if _QUEUE is None:
-        _QUEUE = GlobalSpawnQueue()
-    return _QUEUE

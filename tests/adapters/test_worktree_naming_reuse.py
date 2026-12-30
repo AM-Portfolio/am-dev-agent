@@ -55,11 +55,13 @@ def test_manager_reuses_instead_of_duplicating(tmp_path: Path, clone: Path) -> N
     mgr = GitWorktreeManager(root=tmp_path, enabled=True, base_branch="develop")
     first = mgr.create(repo="demo", session_id="code-aaa", task="add login")
     assert first.branch == "feature/add-login" and not first.reused
-    assert Path(first.worktree_path).name == "wt-add-login"
+    wt_name = Path(first.worktree_path).name
+    assert wt_name.startswith("demo-") and wt_name.endswith("-add-login")
+    assert Path(first.worktree_path).parent == tmp_path / ".worktrees"
 
     second = mgr.create(repo="demo", session_id="code-bbb", task="add login")
     assert second.reused and second.worktree_path == first.worktree_path
-    assert _git(clone, "worktree", "list").count("wt-add-login") == 1
+    assert _git(clone, "worktree", "list").count(wt_name) == 1
 
     other = mgr.create(repo="demo", session_id="code-ccc", task="add logout")
     assert other.worktree_path != first.worktree_path
@@ -79,7 +81,9 @@ def test_manager_attaches_existing_branch_without_worktree(
 
 
 def test_manager_rejects_unregistered_dir(tmp_path: Path, clone: Path) -> None:
-    (tmp_path / "demo" / "wt-add-login").mkdir()
+    from am_dev_agent.adapters.git_worktree.naming import worktree_dir_for
+
+    (tmp_path / ".worktrees" / worktree_dir_for("add-login", repo="demo")).mkdir(parents=True)
     mgr = GitWorktreeManager(root=tmp_path, enabled=True, base_branch="develop")
     with pytest.raises(BadRequestError):
         mgr.create(repo="demo", session_id="code-aaa", task="add login")

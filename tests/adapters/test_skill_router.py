@@ -28,12 +28,20 @@ def test_openapi_query_adds_service_api() -> None:
 def test_available_filter_reports_unavailable() -> None:
     s = suggest_skills(
         "debug the kafka consumer",
-        available={"superpowers-systematic-debugging", "am-code-intelligence"},
+        available={"superpowers:systematic-debugging", "am-code-intelligence"},
     )
-    assert "superpowers-systematic-debugging" in s.suggested_skills
+    assert "superpowers:systematic-debugging" in s.suggested_skills
     assert "am-kafka" in s.unavailable
     assert "am-kafka" not in s.suggested_skills
 
 
 def test_explicit_phase_wins() -> None:
     assert infer_phase("add tests", explicit_phase="plan") == "plan"
+
+
+def test_plugin_skills_use_plugin_names_and_are_not_reported_unavailable() -> None:
+    # The catalog lists AM skills only; the CLI's plugins are not visible from the API.
+    s = suggest_skills("write a plan", phase="plan", available={"am-requirement"})
+    assert "superpowers:writing-plans" in s.suggested_skills
+    assert not [n for n in s.suggested_skills + s.unavailable if n.startswith("superpowers-")]
+    assert not [n for n in s.unavailable if n.startswith("superpowers")]

@@ -1,0 +1,7 @@
+id: ci-pipelines-checkout
+repo: am-gateways
+base_sha: 2d214ab179248ce0099f5d0f2d88f139c87ccee2
+stage: plan
+source: "fix a8035c45b"
+task: |-
+  Manual Deploy fails while checking out the public am-pipelines repository. Design the fix.

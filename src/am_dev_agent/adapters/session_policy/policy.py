@@ -7,19 +7,21 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from am_dev_agent.adapters.session_policy.skill_router import phase_skill_defaults
+from am_dev_agent.adapters.session_policy.stops import is_stop
 from am_dev_agent.shared.logging_setup import get_logger
 
 log = get_logger("session_policy")
 
 Autonomy = Literal["ask_always", "recommend", "autonomous"]
 Phase = Literal[
-    "plan", "analysis", "implement", "write", "build", "test", "review", "merge"
+    "plan", "analysis", "implement", "write", "build", "test", "review", "pr", "deploy",
+    "merge",
 ]
 Gate = Literal["require_approval", "auto_with_recommended", "human_only"]
 
 _VALID_AUTONOMY = frozenset({"ask_always", "recommend", "autonomous"})
 _VALID_PHASE = frozenset(
-    {"plan", "analysis", "implement", "write", "build", "test", "review", "merge"}
+    {"plan", "analysis", "implement", "write", "build", "test", "review", "pr", "deploy", "merge"}
 )
 _VALID_GATE = frozenset(
     {"require_approval", "auto_with_recommended", "human_only"}
@@ -35,6 +37,8 @@ _DEFAULT_GATES: dict[str, Gate] = {
     "build": "auto_with_recommended",
     "test": "auto_with_recommended",
     "review": "require_approval",
+    "pr": "auto_with_recommended",
+    "deploy": "auto_with_recommended",
     "merge": "human_only",
 }
 
@@ -46,6 +50,7 @@ class PendingPrompt:
     recommended: str
     phase: str
     skill: str | None = None
+    reason: str = ""
     asked_at: float = field(default_factory=time.time)
     timeout_sec: int = 1800
 
@@ -56,6 +61,7 @@ class PendingPrompt:
             "recommended": self.recommended,
             "phase": self.phase,
             "skill": self.skill,
+            "reason": self.reason,
             "askedAt": self.asked_at,
             "timeoutSec": self.timeout_sec,
             "expiresAt": self.asked_at + self.timeout_sec,
@@ -71,6 +77,7 @@ class PendingPrompt:
             recommended=recommended,
             phase=str(data.get("phase") or "implement"),
             skill=(str(data["skill"]).strip() if data.get("skill") else None),
+            reason=str(data.get("reason") or ""),
             asked_at=float(data.get("askedAt") or time.time()),
             timeout_sec=int(data.get("timeoutSec") or 1800),
         )
@@ -112,17 +119,6 @@ class SessionPolicy:
         if self.suggested_skills:
             return list(self.suggested_skills)
         return list(self.skills.get(phase) or [])
-
-    def should_wait(self, phase: str) -> bool:
-        """Whether an ask in this phase pauses the session for a human."""
-        gate = self.gate_for(phase)
-        if gate == "human_only":
-            return False
-        if self.autonomy == "ask_always":
-            return True
-        if self.autonomy == "autonomous":
-            return gate == "require_approval"
-        return gate == "require_approval"
 
 
 def default_session_policy(
@@ -179,28 +175,22 @@ def resolve_ask(
     phase: str,
     options: list[str],
     recommended: str,
+    question: str = "",
 ) -> AskResolution:
+    """Autopilot (autonomy="autonomous") takes the recommendation; everything else waits."""
     opts = [o.strip() for o in options if o and str(o).strip()]
     rec = (recommended or "").strip()
-    if rec and opts and rec not in opts:
-        opts = [rec, *opts]
-    if not rec and opts:
-        rec = opts[0]
     if not opts:
         log.debug("resolve_ask phase=%s reason=no_options", phase)
         return AskResolution(wait=False, choice=None, reason="no_options")
-    if policy.should_wait(phase):
-        log.info(
-            "resolve_ask phase=%s autonomy=%s reason=gate_requires_approval",
-            phase,
-            policy.autonomy,
-        )
-        return AskResolution(wait=True, choice=None, reason="gate_requires_approval")
-    log.info(
-        "resolve_ask phase=%s autonomy=%s reason=auto_recommended",
-        phase,
-        policy.autonomy,
-    )
-    return AskResolution(
-        wait=False, choice=rec, reason="auto_recommended"
-    )
+    if policy.autonomy != "autonomous":
+        reason = "no_autopilot"
+    elif is_stop(gate=policy.gate_for(phase), phase=phase, question=question, options=opts):
+        reason = "always_stop"
+    elif not rec:
+        reason = "no_recommendation"
+    else:
+        log.info("resolve_ask phase=%s reason=auto_recommended", phase)
+        return AskResolution(wait=False, choice=rec, reason="auto_recommended")
+    log.info("resolve_ask phase=%s autonomy=%s reason=%s", phase, policy.autonomy, reason)
+    return AskResolution(wait=True, choice=None, reason=reason)

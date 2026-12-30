@@ -10,11 +10,11 @@ from typing import Any
 DEFAULT_WORKFLOW: dict[str, Any] = {
     "name": "default",
     "phases": [
-        {"id": "plan", "skills": ["am-requirement", "superpowers-writing-plans"]},
+        {"id": "plan", "skills": ["am-requirement", "superpowers:writing-plans"]},
         {"id": "implement", "skills": ["am-service-api", "am-repo-structure"]},
         {
             "id": "test",
-            "skills": ["superpowers-test-driven-development"],
+            "skills": ["superpowers:test-driven-development"],
             "command": "python -m pytest -q",
         },
         {

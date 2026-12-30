@@ -154,7 +154,10 @@ def _plan_from_files(session: CodingSession) -> dict[str, Any]:
 
         def _num(raw: str | None) -> float | None:
             m = re.match(r"\s*([\d.]+)", raw or "")
-            return float(m.group(1)) if m else None
+            try:
+                return float(m.group(1)) if m else None
+            except ValueError:  # a table row or "..": the score is optional
+                return None
 
         plan["scores"] = {
             "delivery": _num(_field("Delivery rating")),
@@ -192,6 +195,11 @@ def finalize(session: CodingSession) -> dict[str, Any] | None:
     if session.result is not None:
         # Re-stamp live fields (final status), keep the CLI's content.
         session.result["status"] = session.status
+        if kind == "plan" and not (session.result.get("plan") or {}).get("todo"):
+            # The CLI used its own result shape: TODO.md is what it actually planned.
+            todo = _plan_from_files(session).get("todo")
+            if todo:
+                session.result["plan"] = {**(session.result.get("plan") or {}), "todo": todo}
         return session.result
     log.warning(
         "no DEV_AGENT_RESULT from session_id=%s phase=%s; rebuilding from %s",

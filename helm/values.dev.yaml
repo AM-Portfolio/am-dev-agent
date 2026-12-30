@@ -1,17 +1,74 @@
 environment: dev
 replicaCount: 1
 
-# dev: Temporal host/namespace/queue come from Vault (apps/data/dev/services/am-dev-agent).
+# dev: shared Postgres/Redis + detached worker Jobs.
 vault:
   enabled: true
+  role: "am-backend-role-dev"
+  authPath: "auth/jwt-nonprod"
+  audience: "vault"
   secretPaths:
     temporal:
       path: "apps/data/dev/services/am-dev-agent"
+    postgres:
+      path: "apps/data/dev/infra/postgres"
+    redis:
+      path: "apps/data/dev/infra/redis"
+    # Runtime settings live in Vault. Dev only: keep the block here, so other envs get no
+    # path-less entry. Every name below must exist at the path.
+    runtime:
+      path: "apps/data/dev/services/am-dev-agent"
+      mappings:
+        DEV_AGENT_PUBLIC_URL: "DEV_AGENT_PUBLIC_URL"
+        DEV_AGENT_MCP_HUB_SSE: "DEV_AGENT_MCP_HUB_SSE"
+        DEV_AGENT_TEMPORAL_ENABLED: "DEV_AGENT_TEMPORAL_ENABLED"
+        DEV_AGENT_EXECUTION: "DEV_AGENT_EXECUTION"
+        DEV_AGENT_SESSION_STORE: "DEV_AGENT_SESSION_STORE"
+        DEV_AGENT_EVENT_LOG: "DEV_AGENT_EVENT_LOG"
+        DEV_AGENT_QUEUE: "DEV_AGENT_QUEUE"
+        DEV_AGENT_LEASE: "DEV_AGENT_LEASE"
+        DEV_AGENT_REDIS_KEY_PREFIX: "DEV_AGENT_REDIS_KEY_PREFIX"
+        DEV_AGENT_REPO_SOURCE: "DEV_AGENT_REPO_SOURCE"
+        DEV_AGENT_MIRROR_ROOT: "DEV_AGENT_MIRROR_ROOT"
+        DEV_AGENT_MIRROR_PVC: "DEV_AGENT_MIRROR_PVC"
+        DEV_AGENT_GIT_BASE_URL: "DEV_AGENT_GIT_BASE_URL"
+        DEV_AGENT_WORKER_IMAGE: "DEV_AGENT_WORKER_IMAGE"
+        DEV_AGENT_WORKER_NAMESPACE: "DEV_AGENT_WORKER_NAMESPACE"
+        DEV_AGENT_CLI_HOME_PVC: "DEV_AGENT_CLI_HOME_PVC"
+        DEV_AGENT_WORKER_SECRET: "DEV_AGENT_WORKER_SECRET"
+        DEV_AGENT_CODING_DRY_RUN: "DEV_AGENT_CODING_DRY_RUN"
+        DEV_AGENT_SKILL_GATE: "DEV_AGENT_SKILL_GATE"
+    langfuse:
+      path: "apps/data/dev/infra/langfuse"
+      mappings:
+        LANGFUSE_HOST: "LANGFUSE_HOST"
+        LANGFUSE_PUBLIC_KEY: "DEV_AGENT_PUBLIC_KEY"
+        LANGFUSE_SECRET_KEY: "DEV_AGENT_SECRET_KEY"
+
+# Keycloak keys for verifying sign-in tokens (public addresses, no secrets).
 env:
-  DEV_AGENT_BYPASS_AUTH: "0"
-  DEV_AGENT_MCP_HUB_SSE: "https://am-dev.asrax.in/hub/sse"
-  DEV_AGENT_CODING_DRY_RUN: "1"
-  DEV_AGENT_TEMPORAL_ENABLED: "1"
+  DEV_AGENT_JWKS_URL: "https://auth.asrax.in/realms/am-dev-realm/protocol/openid-connect/certs"
+  DEV_AGENT_JWT_ISSUER: "https://auth.asrax.in/realms/am-dev-realm"
+
+# The base file's limits are too small for dev, and its images also need ghcr-creds.
+resources:
+  requests: { cpu: 200m, memory: 256Mi }
+  limits: { cpu: "2", memory: 2Gi }
+global:
+  image:
+    imagePullSecrets:
+      - name: ghcr-creds
+      - name: regcred
+
+# The API reads the mirror to decide whether a repo is ready to dispatch.
+extraVolumes:
+  - name: mirror
+    persistentVolumeClaim:
+      claimName: am-dev-agent-mirror
+extraVolumeMounts:
+  - name: mirror
+    mountPath: /mirror
+    readOnly: true
 
 # API stays under /api/v1/dev-agent (no prefix strip needed).
 ingress:

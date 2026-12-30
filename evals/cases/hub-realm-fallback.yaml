@@ -1,0 +1,7 @@
+id: hub-realm-fallback
+repo: am-platform
+base_sha: 92804ab51c90696367f22c9470ddca53d8f5d714
+stage: plan
+source: "fix 2b2c3d78d"
+task: |-
+  In dev, the MCP hub talks to the wrong Keycloak realm even though KEYCLOAK_REALM is set to am-dev-realm. Design the fix.

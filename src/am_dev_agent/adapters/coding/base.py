@@ -47,10 +47,41 @@ class CodingSession:
     pending_prompt: PendingPrompt | None = None
     last_answer: str | None = None
     slug: str | None = None
+    start_commit: str | None = None  # pinned by the caller; the branch starts here
+    no_push: bool = False  # eval runs: the branch never leaves the worker
     result: dict[str, Any] | None = None
     vendor_session_id: str | None = None  # CLI's own session id (native resume)
     pause_reason: str | None = None  # limit_hit | worker_lost while status == paused
     resume_count: int = 0
+    priority: int = 0  # queue priority given at start; every re-admit reuses it
+    worker_id: str | None = None  # lease owner of the current run (its Job name, remote)
+    # One-shot op (remote rebase): the running op's name, its attempt number (also in
+    # the op Job name), when it was launched, and the last op's outcome.
+    op_running: str | None = None
+    op_seq: int = 0
+    op_started_at: float | None = None
+    op_result: dict[str, Any] | None = None
+    work_id: str | None = None
+    docs_only: bool = False  # no approved design: commit and push only docs/
+    used_skills: list[str] | None = None  # None: not recorded (no stream to read)
+    loaded_skills: list[str] = field(default_factory=list)  # proven by a result
+    diff_stats: dict[str, Any] = field(default_factory=dict)
+    work_summary: str = ""
+    decisions: list[dict[str, Any]] = field(default_factory=list)  # one per answered question
+    stage: str | None = None
+    started_at: float | None = None  # first CLI start
+    finished_at: float | None = None  # stamped once by the store (patching.stamp_finished)
+    verdict: str = "not_judged"
+    failure_codes: list[str] = field(default_factory=list)
+    cost_usd: float | None = None
+    turns: int | None = None
+    duration_ms: int | None = None
+    cost_partial: bool = False
+    source: str | None = None  # None: a row written before run metrics
+    follow_up: bool = False
+    rerun_asked: bool = False
+    pr_opened_at: float | None = None
+    version: int = 0  # bumped by the store on every write (optimistic concurrency)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -76,6 +107,12 @@ class CodingSession:
             "result": self.result,
             "pauseReason": self.pause_reason,
             "resumeCount": self.resume_count,
+            "priority": self.priority,
+            "workerId": self.worker_id,
+            "opRunning": self.op_running,
+            "opSeq": self.op_seq,
+            "opStartedAt": self.op_started_at,
+            "opResult": self.op_result,
             "vendorSessionId": self.vendor_session_id,
             "baseSha": self.base_sha,
             "changedFiles": list(self.changed_files),
@@ -93,6 +130,20 @@ class CodingSession:
             "lastAnswer": self.last_answer,
             "phase": self.session_policy.phase,
             "suggestedSkills": list(self.session_policy.suggested_skills),
+            "workId": self.work_id,
+            "usedSkills": self.used_skills,
+            "diffStats": self.diff_stats,
+            "workSummary": self.work_summary,
+            "decisions": list(self.decisions),
+            "stage": self.stage,
+            "startedAt": self.started_at,
+            "finishedAt": self.finished_at,
+            "verdict": self.verdict,
+            "failureCodes": list(self.failure_codes),
+            "costUsd": self.cost_usd,
+            "costPartial": self.cost_partial,
+            "turns": self.turns,
+            "durationMs": self.duration_ms,
         }
 
 
@@ -111,6 +162,7 @@ class CodingBackendAdapter(Protocol):
         repo: str | None = None,
         store: MemorySessionStore,
         session_id: str | None = None,
+        **facts: Any,  # stage, source, follow_up, rerun_asked: see start_local_session
     ) -> CodingSession: ...
 
 
@@ -132,6 +184,10 @@ def start_local_session(
     available: bool,
     probe_note: str,
     session_id: str | None = None,
+    stage: str | None = None,
+    source: str | None = None,
+    follow_up: bool = False,
+    rerun_asked: bool = False,
 ) -> CodingSession:
     now = time.time()
     if not available:
@@ -169,5 +225,9 @@ def start_local_session(
         logs=logs,
         available=available,
         error=None if available else "backend_unavailable",
+        stage=stage,
+        source=source,
+        follow_up=follow_up,
+        rerun_asked=rerun_asked,
     )
     return store.put(session)

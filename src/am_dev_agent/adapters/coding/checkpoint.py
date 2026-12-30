@@ -1,21 +1,24 @@
 """Vendor-neutral checkpoint so a stopped session can resume on any coding CLI.
 
 Source of truth is git (the worktree and a WIP commit), `docs/<slug>/TODO.md`, and the
-event ledger. `resume.json` only adds what git cannot hold: the vendor session id, the
-last event index and why the session stopped.
+event ledger. The checkpoint (resume.json, or a row in dev_agent.checkpoints) only adds
+what git cannot hold: the vendor session id, the last event index and why it stopped.
 """
 
 from __future__ import annotations
 
-import json
 import re
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Any
 
+from am_dev_agent.adapters.checkpoint_store.factory import build_checkpoint_store
+from am_dev_agent.adapters.checkpoint_store.port import CheckpointStorePort
 from am_dev_agent.adapters.coding.base import CodingSession
 from am_dev_agent.adapters.coding.runtime import event_count, session_events_path
+from am_dev_agent.adapters.coding.write_scope import DOCS
 from am_dev_agent.adapters.session_policy.prompt_files import load_prompt
 from am_dev_agent.shared.logging_setup import get_logger
 
@@ -25,8 +28,23 @@ _TODO_RE = re.compile(r"^\s*[-*]\s+\[(?P<mark>[ xX])\]\s+(?P<text>.+?)\s*$")
 _GIT_ID = ["-c", "user.name=am-dev-agent", "-c", "user.email=am-dev-agent@localhost"]
 
 
-def checkpoint_path(session_id: str) -> Path:
-    return session_events_path(session_id).parent / "resume.json"
+_store: CheckpointStorePort | None = None
+_store_lock = threading.Lock()
+
+
+def configure_checkpoint_store(store: CheckpointStorePort | None) -> None:
+    """Install the checkpoint store (tests, worker); None resets to the lazy default."""
+    global _store
+    with _store_lock:
+        _store = store
+
+
+def _checkpoint_store() -> CheckpointStorePort:
+    global _store
+    with _store_lock:
+        if _store is None:
+            _store = build_checkpoint_store()
+        return _store
 
 
 def parse_todo(worktree: str | None, slug: str | None) -> tuple[list[str], list[str]]:
@@ -57,15 +75,16 @@ def _git(worktree: str, *args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-def wip_commit(worktree: str | None, message: str) -> str | None:
-    """Commit everything in the worktree locally (never pushed). Returns the sha or None."""
+def wip_commit(worktree: str | None, message: str, *, docs_only: bool = False) -> str | None:
+    """Commit everything (or only docs/) locally, never pushed. Returns the sha or None."""
     if not worktree or not Path(worktree).is_dir():
         return None
     try:
-        if not _git(worktree, "status", "--porcelain").stdout.strip():
+        only = ("--", DOCS) if docs_only else ()
+        if not _git(worktree, "status", "--porcelain", *only).stdout.strip():
             return None
-        _git(worktree, "add", "-A")
-        done = _git(worktree, "commit", "-m", message)
+        _git(worktree, "add", "-A", *only)
+        done = _git(worktree, "commit", "-m", message, *only)
         if done.returncode != 0:
             log.warning("wip commit failed worktree=%s err=%s", worktree, done.stderr[-200:])
             return None
@@ -103,21 +122,27 @@ def write_checkpoint(
         "todoOpen": todo,
         "at": time.time(),
     }
-    path = checkpoint_path(session.id)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    _checkpoint_store().write(session.id, data)
     return data
 
 
 def read_checkpoint(session_id: str) -> dict[str, Any] | None:
-    path = checkpoint_path(session_id)
-    if not path.is_file():
-        return None
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    return data if isinstance(data, dict) else None
+    return _checkpoint_store().read(session_id)
+
+
+def restamp_checkpoint(session: CodingSession, *, reason: str, detail: str | None) -> dict[str, Any]:
+    """Set why the run stopped on the last checkpoint, keeping its WIP commit and TODO.
+
+    For a stop recorded by someone other than the worker (the reaper): the worker's last
+    checkpoint says "autosave", which the handoff would report as the stop reason.
+    Without a checkpoint a fresh one is written (no WIP commit).
+    """
+    cp = read_checkpoint(session.id)
+    if cp is None:
+        return write_checkpoint(session, reason=reason, detail=detail, wip_sha=None)
+    data = {**cp, "reason": reason, "detail": detail, "at": time.time()}
+    _checkpoint_store().write(session.id, data)
+    return data
 
 
 def build_handoff(session: CodingSession, cp: dict[str, Any] | None) -> str:
@@ -149,5 +174,9 @@ def build_handoff(session: CodingSession, cp: dict[str, Any] | None) -> str:
     tail = [ln for ln in session.logs[-40:] if ln.strip()][-8:]
     if tail:
         lines += ["", "Last output of the previous run:"] + [f"> {ln[:200]}" for ln in tail]
+    answered = [d for d in session.decisions if d.get("how") == "human"]
+    if answered:
+        lines += ["", "Questions already answered by the user, follow these:"]
+        lines += [f"- {d.get('question')} -> {d.get('pick')}" for d in answered]
     lines += ["", "Original task:", session.task]
     return "\n".join(lines)

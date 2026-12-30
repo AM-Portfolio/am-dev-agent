@@ -41,6 +41,7 @@ class HermesAdapter:
         repo: str | None = None,
         store: MemorySessionStore,
         session_id: str | None = None,
+        **facts: Any,
     ) -> CodingSession:
         info = self.probe()
         return start_local_session(
@@ -55,4 +56,5 @@ class HermesAdapter:
                 f"available={info['available']}"
             ),
             session_id=session_id,
+            **facts,
         )

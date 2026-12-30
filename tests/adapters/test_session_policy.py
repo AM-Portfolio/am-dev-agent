@@ -9,8 +9,8 @@ from am_dev_agent.adapters.session_policy.policy import (
 )
 
 
-def test_recommend_auto_on_implement() -> None:
-    policy = default_session_policy(autonomy="recommend", phase="implement")
+def test_autopilot_auto_on_implement() -> None:
+    policy = default_session_policy(autonomy="autonomous", phase="implement")
     r = resolve_ask(
         policy,
         phase="implement",

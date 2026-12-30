@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import time
 
 _MAX_SLUG = 40
 _FIX_RE = re.compile(r"\b(debug|bug|fix|root.?cause|incident)\b", re.I)
@@ -45,5 +46,10 @@ def branch_for(kind: str, slug: str) -> str:
     return f"{'fix' if kind == 'fix' else 'feature'}/{slug}"
 
 
-def worktree_dir_for(slug: str) -> str:
+def worktree_dir_for(
+    slug: str, *, repo: str | None = None, date_str: str | None = None
+) -> str:
+    if repo:
+        day = date_str or time.strftime("%Y%m%d")
+        return f"{repo}-{day}-{slug}"
     return f"wt-{slug}"

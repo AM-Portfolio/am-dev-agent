@@ -3,7 +3,7 @@ name: AM Dev Agent Publish
 
 on:
   push:
-    branches: ["main", "develop", "fix/**", "hotfix/**", "feature/**", "feat/**"]
+    branches: ["main", "master", "develop", "fix/**", "hotfix/**", "feature/**", "feat/**"]
     paths:
       - "src/**"
       - "pyproject.toml"
@@ -11,7 +11,7 @@ on:
       - "helm/**"
       - ".github/workflows/am-dev-agent.yml"
   pull_request:
-    branches: ["main", "develop"]
+    branches: ["main", "master", "develop"]
     paths:
       - "src/**"
       - "pyproject.toml"
@@ -29,7 +29,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install -e ".[dev,temporal,mcp]"
+      - run: pip install -e ".[dev,temporal,mcp,pg,redis,k8s]"
       - run: python -m pytest tests -q
 
   publish:

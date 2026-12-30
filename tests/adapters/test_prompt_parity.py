@@ -66,7 +66,7 @@ def test_seed_work_and_observability_lines(tmp_path: Path) -> None:
     ).context_seed
     assert (
         "Work only on this branch in this worktree. If you are already in a linked "
-        "worktree, do not create another (superpowers-using-git-worktrees step 0)."
+        "worktree, do not create another (superpowers:using-git-worktrees step 0)."
     ) in seed
     assert (
         "## Observability\nLangfuse traces: Jarvis LangfusePort (session start/cache hit "

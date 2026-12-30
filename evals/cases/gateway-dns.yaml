@@ -1,0 +1,7 @@
+id: gateway-dns
+repo: am-gateways
+base_sha: 2fa532f46dddd7dee226472a9656c7fcadb593a2
+stage: plan
+source: "fix af3d54c08"
+task: |-
+  In prod the MCP gateway cannot reach internal services by their Kubernetes DNS names. Design the fix.

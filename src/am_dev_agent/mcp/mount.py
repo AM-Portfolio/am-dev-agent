@@ -47,6 +47,7 @@ def mount_mcp(app: Any) -> None:
 
     try:
         mcp_app = mcp.streamable_http_app()
+        app.state.mcp_session_manager = mcp.session_manager
         _attach(mcp_app, "dev_agent_mcp")
         log.info(
             "Dev-agent MCP at /mcp (path=%s, stateless=%s)",

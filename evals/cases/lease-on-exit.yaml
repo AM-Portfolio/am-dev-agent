@@ -1,0 +1,7 @@
+id: lease-on-exit
+repo: am-dev-agent
+base_sha: 36f86867126bff782602f05c0d9f599b0b1d60c1
+stage: plan
+source: "fix cd2e76ee6"
+task: |-
+  A repository stays leased after the coding CLI exits, so the next session for it is refused. Design the fix.

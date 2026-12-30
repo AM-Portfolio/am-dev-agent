@@ -26,7 +26,7 @@ class N8nWorkBody(BaseModel):
 
     task: str = Field(..., min_length=1)
     repo: str | None = None
-    backend: str = "codex"
+    backend: str = "claude-code"
     priority: int = 0
     requester: str | None = None
     phase: str | None = None

@@ -8,6 +8,11 @@ from typing import Any, Literal
 WorkSource = Literal["api", "webhook", "temporal", "mcp"]
 
 
+def derive_source(source: str, requester: str, no_push: bool) -> str:
+    """The source stored on a run; eval runs are kept apart from real work."""
+    return "eval" if requester == "service:evals" or no_push else source
+
+
 @dataclass(slots=True)
 class WorkRequest:
     source: WorkSource
@@ -26,6 +31,9 @@ class WorkRequest:
     callback_url: str | None = None
     external_ref: str | None = None
     slug: str | None = None
+    base_commit: str | None = None
+    no_push: bool = False
+    approver: bool = False  # only an ingress that read a person's token may set it
 
     def to_meta(self) -> dict[str, Any]:
         return {

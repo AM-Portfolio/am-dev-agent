@@ -11,7 +11,7 @@ github:
   repo: AM-Portfolio/am-dev-agent
   deploy_workflow: direct-deploy.yml
   service: am-dev-agent
-  ref: main
+  ref: master
 deploy:
   via: helm
   rebuild: on-change

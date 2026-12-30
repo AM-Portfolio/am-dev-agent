@@ -2,20 +2,34 @@
 
 from __future__ import annotations
 
+import os
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Protocol
 
+from am_dev_agent.worker.cli_env import scrub_cli_env
+from am_dev_agent.adapters.coding.stream_detail import diff_stats
+from am_dev_agent.adapters.workflow.engine import WorkflowEngine
+from am_dev_agent.adapters.workflow.progress import build_progress, work_sessions
+from am_dev_agent.adapters.workflow.summary import build_summary, render_markdown, summary_block, with_summary
+from am_dev_agent.adapters.workflow.stages import default_specs
 from am_dev_agent.adapters.change_tracker.overlap import OverlapClass, classify_overlap
 from am_dev_agent.adapters.change_tracker.tracker import ChangeSet, ChangeTracker
 from am_dev_agent.adapters.coding.base import CodingSession
+from am_dev_agent.adapters.coding.op_marker import op_live, op_note, protected_branches
 from am_dev_agent.adapters.git_worktree.manager import GitWorktreeManager
 from am_dev_agent.adapters.repo_lease.memory import RepoLeasePort
 from am_dev_agent.adapters.session_store.memory import MemorySessionStore
-from am_dev_agent.shared.errors import BadRequestError, NotFoundError
+from am_dev_agent.adapters.work_store.port import WorkItemStorePort
+from am_dev_agent.adapters.workflow.service import merge_gate_satisfied, notify_event
+from am_dev_agent.shared.config import env, execution_mode, prod_branches
+from am_dev_agent.shared.errors import BadRequestError, ConflictError, NotFoundError
 from am_dev_agent.shared.logging_setup import get_logger
 
 log = get_logger("merge")
+
+# A worker may push the session branch in these statuses: no rebase then.
+_WORKER_STATUSES = frozenset({"queued", "running", "waiting_for_user"})
 
 
 class PrOpener(Protocol):
@@ -68,6 +82,80 @@ class StubPrOpener:
         return url
 
 
+class GhPrOpener:
+    """Real PR opener via `gh pr create` (never merges)."""
+
+    def open_pr(
+        self,
+        *,
+        repo: str,
+        branch: str,
+        title: str,
+        body: str,
+        base: str = "develop",
+    ) -> str:
+        import subprocess
+
+        full_repo = repo if "/" in repo else f"AM-Portfolio/{repo}"
+        proc = subprocess.run(
+            [
+                "gh", "pr", "create",
+                "--repo", full_repo,
+                "--head", branch,
+                "--base", base,
+                "--title", title,
+                "--body", body,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        if proc.returncode != 0 and "already exists" in (proc.stderr or ""):
+            url = self._update_summary(full_repo, branch, body)
+            if url:
+                return url
+        if proc.returncode != 0:
+            raise BadRequestError(
+                f"gh pr create failed ({full_repo} {branch}->{base}): {(proc.stderr or proc.stdout).strip()[:200]}"
+            )
+        return proc.stdout.strip().splitlines()[-1].strip()
+
+    def _update_summary(self, repo: str, branch: str, body: str) -> str | None:
+        """Replace only our block in an open PR; what people wrote stays."""
+        import json
+        import subprocess
+
+        block = summary_block(body)
+        if block is None:
+            return None
+
+        def _gh(*args: str) -> Any:
+            return subprocess.run(
+                ["gh", "pr", *args, "--repo", repo],
+                capture_output=True, text=True, encoding="utf-8", timeout=30, check=False,
+            )
+
+        view = _gh("view", branch, "--json", "body,url")
+        if view.returncode != 0:
+            return None
+        current = json.loads(view.stdout)
+        try:
+            edited = _gh("edit", branch, "--body", with_summary(current.get("body") or "", block))
+        except subprocess.TimeoutExpired:
+            log.warning("pr summary not updated %s %s: timed out", repo, branch)
+            return current.get("url")
+        if edited.returncode != 0:
+            log.warning("pr summary not updated %s %s: %s", repo, branch, edited.stderr.strip()[:200])
+        return current.get("url")
+
+
+def build_pr_opener() -> PrOpener:
+    if (env("DEV_AGENT_PR_MODE", "stub") or "").strip().lower() == "github":
+        return GhPrOpener()
+    return StubPrOpener()
+
+
 @dataclass
 class MergeManager:
     store: MemorySessionStore
@@ -76,8 +164,14 @@ class MergeManager:
     pr_opener: PrOpener
     lease: RepoLeasePort | None = None
     on_peer_rebase_required: Callable[[CodingSession, CodingSession], None] | None = None
+    dispatcher: Any = None  # DispatcherPort for remote ops; built on first use when None
+    work_store: WorkItemStorePort | None = None
+    clock: Callable[[], float] = time.time
 
     def refresh_changes(self, session: CodingSession) -> CodingSession:
+        if execution_mode() == "remote":
+            # The API has no checkout: the worker (or the rebase op) patches these sets.
+            return session
         cs = self.tracker.scan(
             worktree_path=session.worktree_path, base_sha=session.base_sha
         )
@@ -146,6 +240,24 @@ class MergeManager:
             )
         return rows
 
+    def _add_summary(self, session: CodingSession, body: str) -> str:
+        """The stage table for the PR. A summary that cannot be built never blocks it."""
+        if self.work_store is None or not session.work_id:
+            return body
+        try:
+            item = self.work_store.get(session.work_id)
+            sessions = work_sessions(item, self.store, self.store.get)
+            sessions[session.id] = session
+            progress = build_progress(item, sessions, WorkflowEngine(default_specs()))
+            against = (
+                diff_stats(session.worktree_path, session.base_sha, scrub_cli_env(dict(os.environ)))
+                if session.worktree_path else {}
+            )
+            return with_summary(body, render_markdown(build_summary(progress, against_target=against)))
+        except Exception:  # noqa: BLE001
+            log.exception("pr summary failed session_id=%s", session.id)
+            return body
+
     def enqueue(self, session_id: str) -> CodingSession:
         session = self.store.get(session_id)
         if session is None:
@@ -154,6 +266,7 @@ class MergeManager:
             raise BadRequestError("repo required to enter merge queue")
         if session.status == "cancelled":
             raise BadRequestError("cancelled session cannot enter merge queue")
+        stored_updated_at = session.updated_at  # before anything below moves it
         log.info(
             "merge enqueue start session_id=%s repo=%s branch=%s worktree=%s "
             "phase=%s flags=%s",
@@ -172,12 +285,22 @@ class MergeManager:
             raise BadRequestError(
                 "requiredChecks failed — fix and clear checks_failed before merge queue"
             )
-        if "review_complete" not in session.flags and session.session_policy.phase not in {
+        if self.work_store is not None and session.work_id:
+            item = self.work_store.get(session.work_id)
+            if item is None:
+                raise BadRequestError(f"work item not found for session: {session.work_id}")
+            ok, reason = merge_gate_satisfied(item)
+            if not ok:
+                session.status = "review"
+                session.logs.append(f"work_gate: {reason}")
+                session.updated_at = time.time()
+                log.warning("merge enqueue blocked work_gate session_id=%s: %s", session_id, reason)
+                raise BadRequestError(reason or "work item gate not satisfied")
+        elif "review_complete" not in session.flags and session.session_policy.phase not in {
             "review",
             "merge",
         }:
-            # Soft gate: allow if operator already marked review_complete; else require
-            # explicit review phase or review_complete flag.
+            # Legacy sessions without a work_id: soft gate unless review_complete/phase=review.
             if "skip_review_gate" not in session.flags:
                 session.status = "review"
                 session.logs.append(
@@ -266,6 +389,7 @@ class MergeManager:
             f"Soft: {len(soft)} Hard: {len(hard)}\n"
             f"\nHuman merge only — agent must not merge.\n"
         )
+        body = self._add_summary(session, body)
         if not session.branch:
             raise BadRequestError("session has no branch (worktree missing)")
         url = self.pr_opener.open_pr(
@@ -275,6 +399,8 @@ class MergeManager:
             body=body,
             base="develop",
         )
+        if not session.pr_url:  # one it already had is not new, even with no date
+            session.pr_opened_at = session.pr_opened_at or time.time()
         session.pr_url = url
         session.merge_state = "awaiting_human_merge"
         log.info(
@@ -287,10 +413,31 @@ class MergeManager:
         )
         session.logs.append(f"PR opened (human merge): {url}")
         session.updated_at = time.time()
+        # Not merge_state: mark_human_merged does not store "merged", so peers would stay blocked.
+        fields = {"pr_url": session.pr_url, "pr_opened_at": session.pr_opened_at}
+        if session.source is None:  # an old row is dated by updated_at: do not move it to today
+            fields["updated_at"] = stored_updated_at
+        self.store.patch(session.id, fields)
+        notify_event(
+            "pr_raised",
+            {
+                "sessionId": session.id,
+                "workId": session.work_id,
+                "repo": session.repo,
+                "branch": session.branch,
+                "prUrl": url,
+            },
+        )
         return session
 
     def _cleanup_worktree_after_merge(self, session: CodingSession) -> None:
         """Delete session wt-* and release lease — never the main clone."""
+        if execution_mode() == "remote":
+            # worktree_path is a worker pod path, gone with the pod: nothing local to delete.
+            session.worktree_path = None
+            if self.lease is not None and session.repo:
+                self.lease.release(session.repo, session.id)
+            return
         shared = any(
             o.id != session.id
             and o.worktree_path
@@ -321,7 +468,12 @@ class MergeManager:
         if session is None:
             raise NotFoundError("not found")
 
-        needs_verify = (
+        if execution_mode() == "remote" and not confirmed:
+            raise BadRequestError(
+                "remote mode has no local checkout to verify the merge — "
+                "merge first, then pass confirmed=true"
+            )
+        needs_verify = execution_mode() != "remote" and (
             self.worktrees.enabled
             and bool(session.branch)
             and bool(session.repo_root)
@@ -391,6 +543,8 @@ class MergeManager:
         session = self.store.get(session_id)
         if session is None:
             raise NotFoundError("not found")
+        if execution_mode() == "remote":
+            return self._rebase_remote(session)
         if not session.worktree_path or not session.repo_root:
             raise BadRequestError("no worktree to rebase")
         log.info(
@@ -409,3 +563,80 @@ class MergeManager:
         session.logs.append(f"rebased onto base; baseSha={new_sha}")
         self.refresh_changes(session)
         return session
+
+    def _rebase_remote(self, session: CodingSession) -> CodingSession:
+        """Launch the rebase op Job once; while it runs, a repeat request launches nothing.
+
+        The op marker (op_running / op_seq) is taken with a compare-and-set patch, so of
+        several concurrent requests (any replica) exactly one launches. run_op clears it.
+        A marker older than OP_STALE_SEC (Job died before clearing it) is taken over; a
+        request while the marker is live appends "<op> already running since <ts>".
+        """
+        if not session.repo or not session.branch:
+            raise BadRequestError("session has no pushed branch to rebase")
+        if session.branch.casefold() in protected_branches(prod_branches()):
+            raise BadRequestError(f"refusing to rebase production branch {session.branch}")
+        if session.status in _WORKER_STATUSES:
+            raise BadRequestError(
+                f"session is {session.status}: a worker owns the branch; rebase after it stops"
+            )
+        if self._worker_holds_lease(session):
+            raise BadRequestError(
+                f"session is {session.status} but its worker still holds the repo lease "
+                "(it may still be pushing); rebase after the worker has exited"
+            )
+        now = self.clock()
+        if op_live(session, now):
+            note = op_note(session)
+            log.info("rebase op not launched session_id=%s: %s", session.id, note)
+            try:  # visible to the operator (session logs) instead of a silent no-op
+                return self.store.patch(session.id, {}, append_logs=[note])
+            except Exception:  # noqa: BLE001 - the note is best effort
+                return session
+        seq = session.op_seq + 1
+        try:
+            marked = self.store.patch(
+                session.id,
+                {"op_running": "rebase", "op_seq": seq, "op_started_at": now},
+                expect_status=frozenset({session.status}),
+                expect_fields={"op_running": session.op_running, "op_seq": session.op_seq},
+                append_logs=[f"rebase op #{seq} launched (remote)"],
+            )
+        except ConflictError:  # another request took the marker (or the status moved)
+            current = self.store.get(session.id) or session
+            log.info("rebase op not launched (marker taken) session_id=%s", session.id)
+            return current
+        try:
+            self._dispatcher().launch_op("rebase", session.id, attempt=seq)
+        except Exception as exc:
+            log.error("rebase op launch failed session_id=%s: %s", session.id, exc)
+            try:
+                self.store.patch(
+                    session.id,
+                    {"op_running": None, "op_started_at": None,
+                     "op_result": {"op": "rebase", "seq": seq, "status": "launch_failed"}},
+                    expect_fields={"op_running": "rebase", "op_seq": seq},
+                    append_logs=[f"rebase op #{seq} not launched: {type(exc).__name__}"],
+                )
+            except ConflictError:
+                pass
+            raise
+        log.info("rebase op launched session_id=%s seq=%s", session.id, seq)
+        return marked
+
+    def _worker_holds_lease(self, session: CodingSession) -> bool:
+        """The repo lease is held by the worker until it has exited (after its last push).
+
+        The spawn queue's running slot is not consulted: its port has no read-only
+        check (renew_running would extend it), and the worker frees it before the lease.
+        """
+        if self.lease is None or not session.repo:
+            return False
+        return any(o.session_id == session.id for o in self.lease.occupants(session.repo))
+
+    def _dispatcher(self) -> Any:
+        if self.dispatcher is None:
+            from am_dev_agent.adapters.dispatch.factory import build_dispatcher
+
+            self.dispatcher = build_dispatcher()
+        return self.dispatcher
