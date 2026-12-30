@@ -121,5 +121,5 @@ The older `local-pool-12251800` exists only on the laptop (no Cursor adapter) an
 - API image: unchanged, through the shared pipeline. Worker and gateway images: small build-and-push jobs, tag `ci-<sha7>` only, never `:latest`. Pull requests build but do not push.
 - The gateway builds on the **worker** image (it has the four CLIs). The laptop-built `…-cli:local-amctl-rules` is not in ghcr, so CI cannot use it.
 - Login-pod image: manual run only (`build_login_image`), amctl checked out with the secret `AM_GITHUB_PAT`; if the secret is missing the job stops with a clear message and the laptop build stays the fallback.
-- `direct-deploy.yml` offers `am-dev-agent` and `am-dev-agent-llm-gateway`. The gateway is refused for any environment except dev, and an unknown service fails. The worker is not offered: it is a Job image, switched by the Vault value `DEV_AGENT_WORKER_IMAGE`.
+- Dev deploys are always `am deploy --env dev --via helm --skip-build --tag <tag>` from amctl; `direct-deploy.yml` is not extended. A CI-built image reaches dev only when someone deploys its tag this way. The worker is a Job image, switched by the Vault value `DEV_AGENT_WORKER_IMAGE`.
 - Not verified until run: pushing to the existing ghcr packages with the workflow token (a package made by a laptop push may need the repo added under the package's access settings).

@@ -316,11 +316,9 @@ the API changes every CI path for no gain.
 **GitHub workflows (extend the two that exist; no new per-service files)**
 1. `am-dev-agent.yml`: keep the test job; add a publish job for the worker image, then one for the gateway image
    (it builds on the worker image, so `needs`). Add `deploy/**` to the path filters.
-2. `direct-deploy.yml`: add the gateway and worker services to the `service` list and pick `working_directory` from the
-   service (`.` or `deploy/<piece>`). Inputs stay `service`, `environment`, `image_tag`. Gateway and workers stay
-   dev/preprod only until prod is approved separately.
-3. Per the repo rules: do not merge to `main` until the workflow run has finished and the Helm log shows
-   `values.yaml`, `vault-mappings.yaml` and `values.<env>.yaml` applied.
+2. `direct-deploy.yml`: **not extended** (owner decision 2026-12-31, section 14.13). Dev deploys are always amctl with Helm from the laptop
+   (`am deploy --env dev --via helm`). CI only builds and pushes images; it never deploys the gateway or the worker.
+3. Per the repo rules: do not merge to `main` until the CI run has finished.
 
 **Decisions (owner, 2026-12-30) and what CI cannot do**
 
@@ -385,18 +383,18 @@ Targeted tests only (no full suite each round). Nothing is "done" until the row 
 | A11 | Vault restore point (only after the owner approves it) | owner copies one CLI's login to Vault; mount an **empty scratch volume**; run the restore step | CLI reports signed in; real volume untouched. If the CLI keeps its token in a keychain: record "not restorable" |
 | A12 | Dev agent uses both | dev agent calls the gateway for a plain question, and a worker for a coding task | both answer; gateway traffic does not appear as a session |
 
-**Phase B: GitHub workflows from `am-pipelines`** (feature branch first; per repo rules do not merge to `main` until the run has finished)
+**Phase B: GitHub workflows, build and push only** (feature branch first; per repo rules do not merge to `main` until the run has finished). No GitHub deploy: dev is always amctl + Helm (owner decision 2026-12-31, section 14.13)
 
 | # | Check | How | Pass when |
 |---|---|---|---|
 | B1 | CI builds all three images | extended `am-dev-agent.yml` on the feature branch | tests pass; API, worker and gateway images in ghcr with the run's tag |
-| B2 | Manual deploy of the gateway | `direct-deploy.yml`, service gateway, environment dev | Helm log shows `values.yaml`, `vault-mappings.yaml` and `values.dev.yaml` applied; pod Ready; A5 repeated and passes |
-| B3 | Manual deploy of the worker image | same, service worker | A4 and one A9 run pass |
+| B2 | Gateway deploys from the CI-built image | `am deploy --env dev --via helm --skip-build --tag ci-<sha7>` from `deploy/gateway/` (amctl, laptop) | Helm applies `values.yaml`, `vault-mappings.yaml` and `values.dev.yaml`; pod Ready; A5 repeated and passes |
+| B3 | Worker image from CI | owner sets Vault `DEV_AGENT_WORKER_IMAGE` to the CI tag, restarts the API (rollback: old value) | A4 and one A9 run pass |
 | B4 | Login-pod image job | on-demand job with `amctl` checked out at `amctl_ref` | image built; if the token cannot read `amctl`, job fails clearly and the laptop build stays the fallback |
-| B5 | Guard rails | pick a wrong service; look for prod for gateway and worker; scan the log for secrets | wrong service refused; prod not offered; no secret printed |
-| B6 | After merge to `main` | owner merges once B1 to B5 are green; run again from `main` | same results from `main`; `central-*` checkout (`ref: main`) is not stale |
+| B5 | Guard rails | scan the CI log for secrets; confirm `direct-deploy.yml` is unchanged and offers only the API | no secret printed; no gateway or worker deploy exists in GitHub |
+| B6 | After merge to `main` | owner merges once B1 to B5 are green; run again from `main` | same CI results from `main` |
 
-**Not verified until run:** the central workflows with a subfolder service and a Dockerfile outside it (B1, B2);
+**Not verified until run:** pushing to the existing ghcr packages with the workflow token (B1; needs the repo added to each package's Actions access);
 whether `AM_GITHUB_PAT` can read `amctl` (B4); the keychain question (A11); whether several Jobs can mount the CLI
 home at once (A9, A10). A `REPORT.md` is written only after the rows above have been run and pass.
 
@@ -498,7 +496,7 @@ those images instead. The gateway Dockerfile has `ARG BASE` with no default and 
 finds it through the Vault value `DEV_AGENT_WORKER_IMAGE`. A worker "deploy" is: build and push, the owner changes that Vault value, restart
 the API. Rollback: set the old value back. `deploy/worker/` therefore holds the Dockerfile and notes, not a Helm service.
 
-**C5. `direct-deploy.yml` guards.** A workflow choice list cannot differ per service, so add a step that refuses `prod` for the gateway
+**C5. `direct-deploy.yml` guards. SUPERSEDED 2026-12-31 (14.13): `direct-deploy.yml` is not extended, so there is nothing to guard.** A workflow choice list cannot differ per service, so add a step that refuses `prod` for the gateway
 and worker and fails on an unknown service (no fallback to `.`). The gateway has only `values.dev.yaml`, and a missing env file is only a
 warning in `central-deploy.yml`, so a preprod run would deploy it with no ingress and no Vault mapping. New services also need their own
 GitHub Environments (not checked).
@@ -530,7 +528,7 @@ onto the `master`-based branch.
 4. Cluster pieces: **no change** (C1). Terraform adoption only if the owner asks later, by the safe rules in C1.
 5. Phase A (14.8) plus three rows: login file names and times unchanged before and after; a gateway chat and a Claude session before and
    after any infra step; the Cursor, Codex and Antigravity volume question from C2 answered. Rollback: `helm rollback` on dev (amctl allows it).
-6. Phase B with the corrections C3, C5, C6. Rollback: revert the workflow commit on the feature branch.
+6. Phase B with the corrections C3 and C6 (build and push only; no GitHub deploy, see 14.13). Rollback: revert the workflow commit on the feature branch.
 7. Only after a stated period of working, the owner decides about removing any old copy.
 
 **Never deleted or recreated by any step:** volume `am-dev-agent-cli-home` and the logins on it; volumes `am-dev-agent-mirror` and
@@ -619,3 +617,11 @@ the owner has confirmed the gate before it.** A gate is a stop: I report, then w
 **What the gates mean for the earlier sections:** the folder moves, workflow changes, Terraform questions, Vault restore point, test
 Phase A and Phase B all belong to step 4, so none of it starts before GATE 2. The pack text in 14.11 is written before the build, so it
 shows planned parts dashed and is re-pinned afterwards.
+
+### 14.13 Owner decision 2026-12-31: dev deploys are always amctl + Helm (DECIDED)
+
+- The deploy path to dev is **always** `am deploy --env dev --via helm` (amctl, from the laptop, `--skip-build --tag <tag>`). No gitops, no GitHub deploy.
+- So `direct-deploy.yml` is **not extended**: no gateway, no worker, no working-directory switch, no guard step (C5 is superseded). The PR that added them was reverted.
+- GitHub Actions only **builds and pushes** images (`ci-<sha7>` tags, never `:latest`) and runs the tests. A CI image reaches dev only when someone runs amctl with its tag (B2) or the owner sets the Vault worker value (B3).
+- The worker is still not a Helm service (C4): its "deploy" is the Vault value `DEV_AGENT_WORKER_IMAGE`.
+- Phase B rows B2, B3, B5 and the Phase B step list were rewritten to match. Still open for B1: the owner gives this repo Write access on the two ghcr packages.

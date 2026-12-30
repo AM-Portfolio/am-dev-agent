@@ -79,7 +79,7 @@ Nothing below is started. Code stays untouched until the user sends `design appr
 - [ ] Volume model: keep one shared `am-dev-agent-cli-home`; check why `job_manifest.py` mounts `<volume>-<cli>` for non-Claude CLIs
 - [ ] No `central-build-publish-contabo.yml` for worker, gateway, login-pod images: a build-and-push-only job; give gateway `ARG BASE` a default
 - [ ] Worker deploy = build, push, owner changes Vault `DEV_AGENT_WORKER_IMAGE`, restart API (rollback: old value)
-- [ ] `direct-deploy.yml`: refuse prod for gateway and worker, fail on unknown service, require `values.<env>.yaml` to exist
+- [x] ~~`direct-deploy.yml` guards~~ dropped 2026-12-31: dev deploys are always amctl + Helm; `direct-deploy.yml` is not extended (PLAN 14.13)
 - [ ] Per-image CI path filters, not `deploy/**` on the API; check the empty skills catalog in CI images
 - [ ] Owner backs up the logins volume before any infra step; login file names and times unchanged before and after
 - [ ] Preprod YAML files stay untouched; amctl tests keep their live names
@@ -92,12 +92,12 @@ Nothing below is started. Code stays untouched until the user sends `design appr
 - [ ] Join the two branches, then create `deploy/worker/` and `deploy/cli-login/` (git moves, no code change)
 - [ ] `am-infra-automation` (own branch): RBAC, CLI-home and mirror volumes, mirror refresher, login pods at 0 replicas; owner reviews plan, applies with `-target`
 - [ ] Keep the old worker/mirror/RBAC YAML in `am-dev-agent/deploy/`; nothing is deleted without the owner's explicit yes
-- [ ] `am-dev-agent.yml`: on-demand job for the login-pod image (checkout amctl at `amctl_ref`)
+- [x] `am-dev-agent.yml`: on-demand job for the login-pod image (checkout amctl at `amctl_ref`) (PR #17, not run yet)
 - [ ] Decide the deploy/CI branch name: the repo default is `master`; `.am.yaml` and workflows say `main` (do not change the gateway's `ref: master`)
-- [ ] `am-dev-agent.yml`: publish jobs for worker image then gateway image; add `deploy/**` paths
-- [ ] `direct-deploy.yml`: add gateway and worker services, `working_directory` per service, dev/preprod only
-- [ ] Run the workflow for the gateway in dev, read the Helm log (values, vault-mappings, values.dev)
-- [ ] Do not merge to `main` before that run has finished
+- [x] `am-dev-agent.yml`: build-and-push jobs for worker and gateway, per-image path rules (PR #17; push to ghcr waits for package Write access)
+- [x] ~~`direct-deploy.yml` gateway/worker services~~ dropped 2026-12-31 (PLAN 14.13)
+- [ ] Deploy the gateway from the CI-built image with amctl (`--skip-build --tag ci-<sha7>`), read the Helm log (values, vault-mappings, values.dev)
+- [ ] Do not merge to `main` before the CI run has finished
 
 ## Test plan 14.8 (Phase A first, Phase B only after every Phase A row passes)
 Phase A: amctl, dev
@@ -111,10 +111,12 @@ Phase A: amctl, dev
 - [ ] A9 worker session end to end on each CLI; A10 resume and lease
 - [ ] A11 Vault restore on an empty scratch volume (owner approves first)
 - [ ] A12 dev agent uses gateway and worker together
-Phase B: GitHub workflows
+Phase B: GitHub workflows, build and push only (no GitHub deploy)
+- [ ] Owner: give `am-dev-agent` Write under Manage Actions access on the ghcr packages `am-dev-agent-worker` and `am-dev-agent-llm-gateway`
 - [ ] B1 CI builds API, worker, gateway images (feature branch)
-- [ ] B2 `direct-deploy.yml` gateway to dev; Helm log shows all three values files
-- [ ] B3 `direct-deploy.yml` worker image; B4 login-pod job with amctl checkout (or laptop fallback)
-- [ ] B5 guard rails: wrong service refused, no prod, no secrets in logs
+- [ ] B2 gateway to dev with amctl from the CI image (`--skip-build --tag ci-<sha7>`); Helm log shows all three values files
+- [ ] B3 worker CI image: owner sets Vault `DEV_AGENT_WORKER_IMAGE`; one A9 run
+- [ ] B4 login-pod job with amctl checkout (or laptop fallback)
+- [ ] B5 no secrets in CI logs; `direct-deploy.yml` unchanged
 - [ ] B6 owner merges after B1-B5; rerun from `main`
 - [ ] REPORT.md only after the rows above are run
