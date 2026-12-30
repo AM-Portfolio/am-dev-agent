@@ -11,7 +11,7 @@ from am_dev_agent.adapters.change_tracker.overlap import classify_overlap
 from am_dev_agent.adapters.change_tracker.tracker import ChangeSet
 from am_dev_agent.adapters.git_worktree.retention import reclaim_idle_worktrees
 from am_dev_agent.adapters.workflows.runner import run_check_command
-from am_dev_agent.shared.auth import UserContext, require_mutate, require_read
+from am_dev_agent.shared.auth import UserContext, require_admin, require_mutate, require_read
 from am_dev_agent.shared.deps import AppDeps
 from am_dev_agent.shared.errors import NotFoundError
 
@@ -113,11 +113,13 @@ def mark_review_complete(
     body: ReviewCompleteBody | None = None,
     _user: UserContext = Depends(require_mutate),
 ) -> dict[str, Any]:
+    cmd = (body.required_check_command if body else None) or None
+    if cmd:
+        require_admin(_user)  # it runs in a shell in this pod
     coding = _deps(request).coding
     session = coding.get_session(session_id)
     if session is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="not found")
-    cmd = (body.required_check_command if body else None) or None
     if cmd:
         result = run_check_command(cmd, cwd=session.worktree_path)
         if not result.ok:

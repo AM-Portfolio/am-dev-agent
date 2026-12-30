@@ -423,7 +423,7 @@ def test_dispatch_loop_takes_the_lease_with_a_worker_owner(tmp_path) -> None:
     disp = _Dispatcher()
     assert dispatch_loop.run_once(queue, lease, store, disp, _Source()) == 1
     got = store.get("s1")
-    assert got.worker_id == "dev-agent-s1-r1"  # the Job name: one owner per run
+    assert got.worker_id == "dev-agent-codex-s1-r1"  # the Job name (starts with the CLI): one owner per run
     assert disp.launched[0].worker_id == got.worker_id
     (rec,) = lease.occupants("am-x")
     assert rec.session_id == "s1" and rec.owner == got.worker_id
@@ -464,3 +464,23 @@ def test_dispatch_thread_runs_the_reaper_and_survives_its_errors() -> None:
     assert thread.is_alive() and ticks.is_set()
     thread.stop()
     assert not thread.is_alive()
+
+
+# ---------------------------------------------------------------- lost segments
+
+
+def test_a_reaped_run_has_a_partial_cost(tmp_path) -> None:
+    store, queue, lease, reg = _world(tmp_path)
+    _put(store, _session("s1", cost_usd=1.0, resume_count=2))  # at the cap: no resume
+    reaper.reap_once(store, lease, reg, max_resumes=2)
+    got = store.get("s1")
+    assert got.status == "paused" and got.cost_usd == 1.0 and got.cost_partial is True
+
+
+def test_a_recovered_orphan_has_a_partial_cost(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("DEV_AGENT_EXECUTION", "inprocess")
+    store, queue, lease, reg = _world(tmp_path)
+    _put(store, _session("s1", cost_usd=1.0))
+    assert reg.recover_orphans() == ["s1"]
+    got = store.get("s1")
+    assert got.cost_usd == 1.0 and got.cost_partial is True

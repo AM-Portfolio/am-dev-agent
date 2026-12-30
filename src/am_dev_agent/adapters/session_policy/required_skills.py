@@ -30,6 +30,15 @@ def gate_enabled() -> bool:
     return flag not in {"0", "false", "no", "off"}
 
 
+def unproven_allowed(phase: str | None) -> bool:
+    """Stages a CLI without the Skill-tool gate may run: it is told the skills, with no proof.
+
+    Comma list in DEV_AGENT_SKILL_UNPROVEN_PHASES, default "plan"; empty allows none.
+    """
+    raw = os.environ.get("DEV_AGENT_SKILL_UNPROVEN_PHASES", "plan")
+    return (phase or "").strip().lower() in {p.strip().lower() for p in raw.split(",") if p.strip()}
+
+
 def required_for(phase: str | None, task: str) -> list[str]:
     """Empty for a phase that is not gated. Our own stage wording adds nothing."""
     base = _BY_PHASE.get((phase or "").strip().lower())

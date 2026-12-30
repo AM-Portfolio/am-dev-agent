@@ -64,9 +64,10 @@ WORKER_ENV_ALLOWLIST: frozenset[str] = frozenset({
     # coding backends
     "DEV_AGENT_CODING_DRY_RUN", "DEV_AGENT_ENABLED_BACKENDS",
     "DEV_AGENT_CLAUDE_BIN", "DEV_AGENT_CLAUDE_SKIP_PERMISSIONS", "DEV_AGENT_CLAUDE_STREAM_JSON",
-    "DEV_AGENT_SKILL_GATE",
+    "DEV_AGENT_SKILL_GATE", "DEV_AGENT_SKILL_UNPROVEN_PHASES",
     "LANGFUSE_HOST",
     "DEV_AGENT_CODEX_BIN", "DEV_AGENT_ANTIGRAVITY_BIN", "DEV_AGENT_ANTIGRAVITY_SKIP_PERMISSIONS",
+    "DEV_AGENT_CODEX_SKIP_PERMISSIONS", "DEV_AGENT_CURSOR_BIN", "DEV_AGENT_CURSOR_SKIP_PERMISSIONS",
     "DEV_AGENT_OPENHANDS_LOCAL", "DEV_AGENT_OPENHANDS_URL",
     "DEV_AGENT_HERMES_LOCAL", "DEV_AGENT_HERMES_URL",
     # session policy, context and catalog
@@ -172,11 +173,17 @@ def _run_as_cli_user(manifest: dict[str, Any]) -> None:
     }
 
 
-def _mount_cli_home(manifest: dict[str, Any]) -> None:
-    """The volume holding the CLI's own login (deploy/dev-cli-worker.yaml), when configured."""
+def _mount_cli_home(manifest: dict[str, Any], backend: str) -> None:
+    """The volume holding this CLI's own login (deploy/dev-cli-worker.yaml), when configured.
+
+    One volume per CLI, so a run cannot read another CLI's login. Claude keeps the
+    configured name, where its login already is.
+    """
     claim = env("DEV_AGENT_CLI_HOME_PVC")
     if not claim:
         return
+    if backend != "claude-code":
+        claim = f"{claim}-{backend}"
     spec = manifest["spec"]["template"]["spec"]
     spec["volumes"].append({"name": "cli-home", "persistentVolumeClaim": {"claimName": claim}})
     container = spec["containers"][0]
@@ -189,12 +196,14 @@ def _mount_cli_home(manifest: dict[str, Any]) -> None:
 def session_job_name(session: Any) -> str:
     """One name per run: a resume gets its own, so a finished Job cannot block it.
 
+    Starts with the CLI that runs it (dev-agent-claude-code-...), so pods are told apart.
+
     Also the run's lease owner (DEV_AGENT_WORKER_ID): a worker of an earlier run of the
     same session cannot renew or release the lease of this one.
     """
     sid = session.id
     parts = [sid] if not session.resume_count else [sid, f"r{session.resume_count}"]
-    return job_name("dev-agent", *parts)
+    return job_name("dev-agent", session.backend, *parts)
 
 
 def session_job_manifest(session: Any) -> dict[str, Any]:
@@ -202,13 +211,13 @@ def session_job_manifest(session: Any) -> dict[str, Any]:
     name = session_job_name(session)
     manifest = _job(
         name,
-        {"app": WORKER_APP, "session": sid},
+        {"app": WORKER_APP, "session": sid, "backend": session.backend},
         ["python", "-m", "am_dev_agent.worker.run_session", sid],
         mirror_rw=False,
     )
     container = manifest["spec"]["template"]["spec"]["containers"][0]
     _run_as_cli_user(manifest)
-    _mount_cli_home(manifest)
+    _mount_cli_home(manifest, session.backend)
     owner = getattr(session, "worker_id", None) or name
     container["env"] = [e for e in container["env"] if e["name"] != "DEV_AGENT_WORKER_ID"]
     container["env"].append({"name": "DEV_AGENT_WORKER_ID", "value": owner})

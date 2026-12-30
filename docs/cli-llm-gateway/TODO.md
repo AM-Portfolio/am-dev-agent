@@ -1,0 +1,120 @@
+# TODO: CLI LLM gateway (waiting for "design approved")
+
+Nothing below is started. Code stays untouched until the user sends `design approved`.
+
+## Design (docs only)
+- [x] PLAN.md draft with cost comparison
+- [x] User answers PLAN.md section 11 (defaults accepted: Cursor, Antigravity, Claude off, 50/day, inside am-dev-agent)
+- [x] Replaced by the `am-architecture` pack update (PLAN 14.11): no draw.io in this pack
+- [ ] Measure real token use of mkt `finalize` (Langfuse) to firm up the cost table
+- [ ] Confirm vendor terms in writing for subscription use (Claude, Codex, Cursor, Antigravity)
+- [x] User review of PLAN.md and TODO.md
+- [x] User sends `design approved` (2026-12-30)
+
+- [x] Owner decision recorded: subscriptions first, LiteLLM fallback
+
+## Unblock first (needed: it is also the fallback; needs a yes)
+- [ ] Switch `MKT_LLM_MODEL` to a LiteLLM route with credit, run the one-flow dev test
+- [ ] OR top up Together AI / add OpenRouter provider in LiteLLM
+
+## Prereqs in dev
+- [ ] Fix `am-dev-agent-dev`: image `local-pool-12251800` not in ghcr (build and push, then `--skip-build`)
+- [ ] Fix Vault 403 on `temporal_TEMPORAL_HOST` for the dev-agent role (needs Vault access)
+- [ ] Decide how workers are scaled (they are plain Deployments, not Helm)
+
+## Build (after approval)
+- [x] `features/llm_gateway/` routes, auth, queue and limits (mounted at /v1/llm, not in the ingress)
+- [x] One adapter per approved backend (cursor, antigravity, claude off by default), fake-CLI unit tests: 24 passed
+- [x] Gateway key: owner saved a random 48-char key as Vault `LLM_GATEWAY_KEY`; works on am-dev and llm-dev (2026-12-30)
+- [x] Helm service `deploy/gateway/` + `deploy/llm-gateway.Dockerfile` + `standalone.py` (replaced the raw manifest); live in dev, image gw-7
+- [x] Tests: 30 passed (`tests/features/test_llm_gateway.py`)
+- [x] Level 1 fallback: backend order, cool-down and daily cap per backend, `/metrics`
+- [ ] LiteLLM route for the gateway plus `fallbacks` to the paid route (config owner to confirm)
+- [ ] Test: force a cap on the fake CLI, confirm the call lands on the paid route
+- [x] Dev: Cursor and Antigravity signed in, `/health` ok, real chat answered through both public hosts
+- [ ] Dev: 5-call mkt test through LiteLLM
+- [ ] REPORT.md only after the above pass
+
+## Section 14 proposal (waiting for a new `design approved`; docs only until then)
+- [ ] Check which login volumes are live in dev (one shared vs one per CLI); list login file names only
+- [ ] Back up each CLI login folder before any move
+- [ ] Join `feature/session-resume` and `feature/worker-cli-names`; one worker image, CLI by env
+- [ ] Gateway mounts only cursor + antigravity logins, no skills/MCP files
+- [ ] Vault restore point per CLI (owner runs the copy) + periodic copy-back + restore-into-empty-home step
+- [ ] One status check: login state and quota per CLI
+- [ ] Remove or switch off the start-up self-test in dev once not needed
+- [ ] Offer `am-code-review` checklist; nothing is committed yet
+
+## ORDER AND GATES (14.12): each gate is a stop; the owner confirms by hand before the next step
+- [ ] Step 0: owner sends `design approved`
+- [ ] Step 1: Stage 0 below (snapshot, commit, `develop`, merge one by one, targeted tests; push `develop` only with approval)
+- [ ] **GATE 1: owner confirms the merge by hand**
+- [ ] Step 2: list the worktrees to remove; owner confirms the list; `git worktree remove` without `--force`; only fully merged, clean, snapshotted ones; keep branches and the snapshot
+- [ ] Step 3: `am-architecture` check and update (section "Architecture in `am-architecture`" below); commit, no push
+- [ ] **GATE 2: owner reviews the `am-architecture` change**
+- [ ] Step 4: dev-agent work (everything under 14.7, 14.8, the review corrections and the open gateway items) starts only now
+
+## Stage 0 (14.9): commit everything and bring it together on `develop`, before any new development
+- [ ] Owner answers: branch name for deploy/CI (`master` vs `main`); keep `feature/skill-profiles-router`?; confirm the 71 files in `daily-metrics`
+- [ ] Snapshot every dirty worktree (diff + status + new-file list) outside the repos
+- [ ] Commit by path in each worktree (gateway separate from the other 26-file work); secret scan each diff; no `git add -A`
+- [ ] Create `develop` from `origin/master` (no `develop` exists; the default branch is `master`)
+- [ ] Merge into `develop` one at a time: worker-cli-names, then daily-metrics, agent-usage, mirror-missing, merge-persist, then session-resume (gateway); targeted tests after each; stop on conflicts
+- [ ] Read what `am-dev-agent.yml` does on a push to `develop` (publish? preprod sync?) before pushing
+- [ ] Push `develop` (owner approves, no force)
+- [ ] New branch and worktree from `develop` for the monorepo work
+- [ ] Commit (not push) the other repos' changes on their own feature branches: amctl, am-infra-automation (owner decides about `main.tf`), asrax-studio, am-mkt-agents
+
+## Architecture in `am-architecture` (14.11): step 3, after GATE 1 and before any dev-agent work; wait for GATE 2
+- [ ] Branch `feature/dev-agent-llm-gateway-pack` in `am-architecture` (from `main`); run `pwsh tools/install-dev-tools.ps1` first
+- [ ] Check in code before drawing: CLI-home mount and `am ai sync` feed, dry-run flag in dev, `DEV_AGENT_MIRROR_CLAIM` vs `DEV_AGENT_MIRROR_PVC`, Cursor adapter
+- [ ] Edit natives JSON for layers 02, 04, 05, 08, 12 (Cursor, CLI-home volume, mirror CronJob note, evidence note); never hand-edit the HTML
+- [ ] New layer 13 LLM gateway (and optional layer 14 login and skills feed); unbuilt parts dashed or under "Honest gaps"
+- [ ] `meta.json`: layers, cta, notes, `sourceCommit` pinned to the `develop` head, `sourceBranch`
+- [ ] `archify finalize`, `render_pack.py --id am-dev-agent`, `render_hub.py`; check all `cta` and `native` paths exist; other packs unchanged
+- [ ] Secret scan, one commit, no push (the hub's GitHub tools are read-only; owner pushes or opens the PR)
+
+## Review corrections (14.10): these override the 14.7 items below where they differ
+- [ ] Existing live cluster objects stay as they are; NO Terraform adoption now (the `dev/apps` stack can replace the cluster)
+- [ ] Volume model: keep one shared `am-dev-agent-cli-home`; check why `job_manifest.py` mounts `<volume>-<cli>` for non-Claude CLIs
+- [ ] No `central-build-publish-contabo.yml` for worker, gateway, login-pod images: a build-and-push-only job; give gateway `ARG BASE` a default
+- [ ] Worker deploy = build, push, owner changes Vault `DEV_AGENT_WORKER_IMAGE`, restart API (rollback: old value)
+- [ ] `direct-deploy.yml`: refuse prod for gateway and worker, fail on unknown service, require `values.<env>.yaml` to exist
+- [ ] Per-image CI path filters, not `deploy/**` on the API; check the empty skills catalog in CI images
+- [ ] Owner backs up the logins volume before any infra step; login file names and times unchanged before and after
+- [ ] Preprod YAML files stay untouched; amctl tests keep their live names
+- [ ] Gateway "only cursor and antigravity logins" = code change (home per backend), own task, needs approval
+
+## Section 14.7: one repo, folder per piece, GitHub deploy (waiting for `design approved`)
+- [x] Decision: RBAC, volumes, mirror refresher and login pods live in `am-infra-automation` (dev `apps` stack). `am-infra` is not used.
+- [x] Decision: CI may check out `amctl` (pinned `amctl_ref`, `AM_GITHUB_PAT`) to build the login-pod image, on demand only
+- [ ] Check `AM_GITHUB_PAT` exists for this repo and can read `amctl`; else keep building that image on the laptop
+- [ ] Join the two branches, then create `deploy/worker/` and `deploy/cli-login/` (git moves, no code change)
+- [ ] `am-infra-automation` (own branch): RBAC, CLI-home and mirror volumes, mirror refresher, login pods at 0 replicas; owner reviews plan, applies with `-target`
+- [ ] Keep the old worker/mirror/RBAC YAML in `am-dev-agent/deploy/`; nothing is deleted without the owner's explicit yes
+- [ ] `am-dev-agent.yml`: on-demand job for the login-pod image (checkout amctl at `amctl_ref`)
+- [ ] Decide the deploy/CI branch name: the repo default is `master`; `.am.yaml` and workflows say `main` (do not change the gateway's `ref: master`)
+- [ ] `am-dev-agent.yml`: publish jobs for worker image then gateway image; add `deploy/**` paths
+- [ ] `direct-deploy.yml`: add gateway and worker services, `working_directory` per service, dev/preprod only
+- [ ] Run the workflow for the gateway in dev, read the Helm log (values, vault-mappings, values.dev)
+- [ ] Do not merge to `main` before that run has finished
+
+## Test plan 14.8 (Phase A first, Phase B only after every Phase A row passes)
+Phase A: amctl, dev
+- [ ] A1 doctor + dry-run + values-only check for gateway and worker
+- [ ] A2 targeted unit tests (gateway, moved worker code, amctl)
+- [ ] A3 infra stack applied by owner (-target): volumes, RBAC, mirror refresher, login pods at 0
+- [ ] A4 worker image deploys; A5 gateway from its new folder (health, chat on both hosts, 401 without key)
+- [ ] A6 gateway sees only cursor + antigravity logins, no skills/MCP
+- [ ] A7 login pod: `am ai sync` + `check-mcp-skills.sh` per CLI
+- [ ] A8 logins survive restarts
+- [ ] A9 worker session end to end on each CLI; A10 resume and lease
+- [ ] A11 Vault restore on an empty scratch volume (owner approves first)
+- [ ] A12 dev agent uses gateway and worker together
+Phase B: GitHub workflows
+- [ ] B1 CI builds API, worker, gateway images (feature branch)
+- [ ] B2 `direct-deploy.yml` gateway to dev; Helm log shows all three values files
+- [ ] B3 `direct-deploy.yml` worker image; B4 login-pod job with amctl checkout (or laptop fallback)
+- [ ] B5 guard rails: wrong service refused, no prod, no secrets in logs
+- [ ] B6 owner merges after B1-B5; rerun from `main`
+- [ ] REPORT.md only after the rows above are run

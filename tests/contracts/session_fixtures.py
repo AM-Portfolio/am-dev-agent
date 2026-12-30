@@ -47,6 +47,12 @@ def rich_session(sid: str) -> CodingSession:
     s.flags = ["f1"]
     s.vendor_session_id = "v-1"
     s.resume_count = 2
+    s.stage = "implement"
+    s.started_at, s.finished_at, s.pr_opened_at = 1_700_000_000.5, 1_700_000_009.5, 1_700_000_010.5
+    s.verdict, s.failure_codes = "failed", ["no_tests"]
+    s.cost_usd, s.turns, s.duration_ms = 0.25, 4, 9000
+    s.cost_partial = s.follow_up = s.rerun_asked = True
+    s.source = "api"
     s.op_running = "rebase"
     s.op_seq = 3
     s.op_started_at = 1_700_000_001.25

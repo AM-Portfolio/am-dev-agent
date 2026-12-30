@@ -1,0 +1,229 @@
+# One login pod per CLI, as they can be applied now: all four share the existing login volume.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: am-dev-agent-cli-worker-claude
+  namespace: am-apps-dev
+  labels:
+    app: am-dev-agent-cli-worker-claude
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: am-dev-agent-cli-worker-claude
+  template:
+    metadata:
+      labels:
+        app: am-dev-agent-cli-worker-claude
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+      containers:
+      - name: cli-claude
+        image: ghcr.io/am-portfolio/am-dev-agent/am-dev-agent-cli:local-amctl-rules
+        env:
+        - name: HOME
+          value: /home/node
+        - name: ENABLE_CLAUDEAI_MCP_SERVERS
+          value: 'false'
+        command:
+        - /bin/sh
+        - -c
+        args:
+        - |
+          # One pod at a time: on a shared volume they would write the same files together.
+          exec 9>/home/node/.sync.lock; flock 9
+          python -m am_cli.main ai sync --ide claude --all || echo AMCTL-SYNC-FAILED
+          npx -y @asrax/setup@0.1.6-snapshot.1798111186 sync --no-mcp || echo ASRAX-SETUP-FAILED
+          python -c "import json,os; p=os.path.expanduser('~/.claude.json'); d=json.load(open(p)); [s.setdefault('type','http') for s in d.get('mcpServers',{}).values() if 'url' in s]; d.get('mcpServers',{}).get('am-mcp-hub-dev',{}).update(oauth={'clientId':'mcp_G3_9HZ8_Yl91DK5BqZMLvw','callbackPort':8765}); json.dump(d,open(p,'w'),indent=2)" || echo MCP-PATCH-FAILED
+          flock -u 9; echo READY; exec sleep infinity
+        resources:
+          requests:
+            cpu: 50m
+            memory: 128Mi
+          limits:
+            cpu: '1'
+            memory: 1Gi
+        volumeMounts:
+        - name: home
+          mountPath: /home/node
+      volumes:
+      - name: home
+        persistentVolumeClaim:
+          claimName: am-dev-agent-cli-home
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: am-dev-agent-cli-worker-codex
+  namespace: am-apps-dev
+  labels:
+    app: am-dev-agent-cli-worker-codex
+spec:
+  replicas: 0  # turned off by the owner 2026-12-26
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: am-dev-agent-cli-worker-codex
+  template:
+    metadata:
+      labels:
+        app: am-dev-agent-cli-worker-codex
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+      containers:
+      - name: cli-codex
+        image: ghcr.io/am-portfolio/am-dev-agent/am-dev-agent-cli:local-amctl-rules
+        env:
+        - name: HOME
+          value: /home/node
+        - name: ENABLE_CLAUDEAI_MCP_SERVERS
+          value: 'false'
+        command:
+        - /bin/sh
+        - -c
+        args:
+        - |
+          # One pod at a time: on a shared volume they would write the same files together.
+          exec 9>/home/node/.sync.lock; flock 9
+          python -m am_cli.main ai sync --ide codex --all || echo AMCTL-SYNC-FAILED
+          npx -y @asrax/setup@0.1.6-snapshot.1798111186 sync --no-mcp || echo ASRAX-SETUP-FAILED
+          flock -u 9; echo READY; exec sleep infinity
+        resources:
+          requests:
+            cpu: 50m
+            memory: 128Mi
+          limits:
+            cpu: '1'
+            memory: 1Gi
+        volumeMounts:
+        - name: home
+          mountPath: /home/node
+      volumes:
+      - name: home
+        persistentVolumeClaim:
+          claimName: am-dev-agent-cli-home
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: am-dev-agent-cli-worker-antigravity
+  namespace: am-apps-dev
+  labels:
+    app: am-dev-agent-cli-worker-antigravity
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: am-dev-agent-cli-worker-antigravity
+  template:
+    metadata:
+      labels:
+        app: am-dev-agent-cli-worker-antigravity
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+      containers:
+      - name: cli-antigravity
+        image: ghcr.io/am-portfolio/am-dev-agent/am-dev-agent-cli:local-amctl-rules
+        env:
+        - name: HOME
+          value: /home/node
+        - name: ENABLE_CLAUDEAI_MCP_SERVERS
+          value: 'false'
+        command:
+        - /bin/sh
+        - -c
+        args:
+        - |
+          # One pod at a time: on a shared volume they would write the same files together.
+          exec 9>/home/node/.sync.lock; flock 9
+          python -m am_cli.main ai sync --ide gemini --ide antigravity --all || echo AMCTL-SYNC-FAILED
+          npx -y @asrax/setup@0.1.6-snapshot.1798111186 sync --no-mcp || echo ASRAX-SETUP-FAILED
+          flock -u 9; echo READY; exec sleep infinity
+        resources:
+          requests:
+            cpu: 50m
+            memory: 128Mi
+          limits:
+            cpu: '1'
+            memory: 1Gi
+        volumeMounts:
+        - name: home
+          mountPath: /home/node
+      volumes:
+      - name: home
+        persistentVolumeClaim:
+          claimName: am-dev-agent-cli-home
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: am-dev-agent-cli-worker-cursor
+  namespace: am-apps-dev
+  labels:
+    app: am-dev-agent-cli-worker-cursor
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: am-dev-agent-cli-worker-cursor
+  template:
+    metadata:
+      labels:
+        app: am-dev-agent-cli-worker-cursor
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+      containers:
+      - name: cli-cursor
+        image: ghcr.io/am-portfolio/am-dev-agent/am-dev-agent-cli:local-amctl-rules
+        env:
+        - name: HOME
+          value: /home/node
+        - name: ENABLE_CLAUDEAI_MCP_SERVERS
+          value: 'false'
+        command:
+        - /bin/sh
+        - -c
+        args:
+        - |
+          # One pod at a time: on a shared volume they would write the same files together.
+          exec 9>/home/node/.sync.lock; flock 9
+          python -m am_cli.main ai sync --ide cursor --all || echo AMCTL-SYNC-FAILED
+          npx -y @asrax/setup@0.1.6-snapshot.1798111186 sync --no-mcp || echo ASRAX-SETUP-FAILED
+          flock -u 9; echo READY; exec sleep infinity
+        resources:
+          requests:
+            cpu: 50m
+            memory: 128Mi
+          limits:
+            cpu: '1'
+            memory: 1Gi
+        volumeMounts:
+        - name: home
+          mountPath: /home/node
+      volumes:
+      - name: home
+        persistentVolumeClaim:
+          claimName: am-dev-agent-cli-home

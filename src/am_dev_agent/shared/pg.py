@@ -2,19 +2,35 @@
 
 from __future__ import annotations
 
+import threading
+
 from am_dev_agent.shared.config import pg_connect_timeout_sec, pg_statement_timeout_ms, pg_url
 
 SCHEMA = "dev_agent"
 
+_pools: dict = {}
+_pools_lock = threading.Lock()
+
 
 def pg_pool():
-    """Open a pool whose connections resolve unqualified names in schema dev_agent."""
+    """The process's one pool per database URL; unqualified names resolve in schema dev_agent.
+
+    Every store shares it, so a process needs one free connection to start, not one per store.
+    """
     from psycopg_pool import ConnectionPool
 
     url = pg_url()
     if not url:
         raise RuntimeError("DEV_AGENT_PG_URL is not set")
-    pool = ConnectionPool(
+    with _pools_lock:
+        pool = _pools.get(url)
+        if pool is None or pool.closed:
+            pool = _pools[url] = _open(ConnectionPool, url)
+        return pool
+
+
+def _open(pool_class, url: str):
+    pool = pool_class(
         url,
         min_size=1,
         max_size=10,

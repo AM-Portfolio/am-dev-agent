@@ -3,11 +3,14 @@
 Do NOT use `from __future__ import annotations` here.
 """
 
+import asyncio
 import re
+import time
 from typing import Any, Optional
 
 from am_dev_agent.adapters.intake.models import WorkRequest
 from am_dev_agent.features.backends import service as backends_service
+from am_dev_agent.features.metrics import service as metrics_service
 from am_dev_agent.features.sessions import service as sessions_service
 from am_dev_agent.mcp.base import get_deps, mcp
 from am_dev_agent.shared.errors import BadRequestError, NotFoundError
@@ -197,7 +200,7 @@ def dev_agent_approve_session(session_id: str) -> dict[str, Any]:
         if current is not None and deps.coding.awaiting_design(current) is not None:
             return {
                 "ok": False,
-                "error": "design approval needs a person: approve in the API or Cliq, not through MCP",
+                "error": "design approval needs a person: approve in Jarvis or the API as an approver, not through MCP",
             }
         session = deps.coding.resume_session(session_id)
     except (NotFoundError, BadRequestError) as exc:
@@ -211,6 +214,29 @@ def dev_agent_approve_session(session_id: str) -> dict[str, Any]:
         detail="via=mcp",
     )
     return {"ok": True, "item": session.to_dict()}
+
+
+@mcp.tool(name="dev_agent_daily_metrics")
+async def dev_agent_daily_metrics(
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
+    repo: Optional[str] = None,
+    include_eval: bool = False,
+) -> dict[str, Any]:
+    """Daily run and work numbers. Dates are YYYY-MM-DD in IST, default today, at most 90 days."""
+    try:
+        result = await asyncio.to_thread(  # it reads all history: keep the loop free
+            metrics_service.daily,
+            get_deps().coding,
+            date_from=date_from,
+            date_to=date_to,
+            repo=repo,
+            include_eval=bool(include_eval),
+            now=time.time(),
+        )
+    except BadRequestError as exc:
+        return {"ok": False, "error": str(exc)}
+    return {"ok": True, **result}
 
 
 @mcp.tool(name="dev_agent_get_controls")

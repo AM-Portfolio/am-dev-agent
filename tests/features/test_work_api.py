@@ -25,7 +25,7 @@ class _FakeAdapter(CodingBackendAdapter):
     def probe(self) -> dict:
         return {"id": self.backend_id, "available": True}
 
-    def start(self, *, task: str, requester: str, repo: str | None = None, store, session_id: str | None = None) -> CodingSession:
+    def start(self, *, task: str, requester: str, repo: str | None = None, store, session_id: str | None = None, **facts) -> CodingSession:
         import time
 
         now = time.time()
@@ -38,6 +38,7 @@ class _FakeAdapter(CodingBackendAdapter):
             created_at=now,
             updated_at=now,
             repo=repo,
+            **facts,
         )
 
 

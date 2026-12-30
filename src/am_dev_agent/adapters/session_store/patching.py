@@ -14,6 +14,25 @@ if TYPE_CHECKING:
     from am_dev_agent.adapters.coding.base import CodingSession
 
 
+FINISHED_STATUSES = frozenset(
+    {"coding_done", "completed", "failed", "cancelled", "checks_failed", "unavailable"}
+)
+
+
+def finished_between(session: CodingSession, start: float, end: float) -> bool:
+    """list_between for one record."""
+    if session.status not in FINISHED_STATUSES:
+        return False
+    at = session.finished_at if session.finished_at is not None else session.updated_at
+    return start <= at < end
+
+
+def stamp_finished(session: CodingSession, now: float) -> None:
+    """Set finished_at the first time a run is stored finished. No source: an old row."""
+    if session.status in FINISHED_STATUSES and session.finished_at is None and session.source:
+        session.finished_at = now
+
+
 @lru_cache(maxsize=1)
 def patchable_keys() -> frozenset[str]:
     from am_dev_agent.adapters.coding.base import CodingSession  # base imports the memory store
@@ -90,6 +109,7 @@ def apply_fields(
     for key in fields:
         setattr(stored, key, getattr(fresh, key))
     stored.logs.extend(str(line) for line in append_logs)  # in place: keeps pump appends
+    stamp_finished(stored, stored.updated_at)
     stored.version += 1
     return stored
 
@@ -99,5 +119,6 @@ def apply_claim(stored: CodingSession | None, from_status: str, to_status: str) 
         return False
     stored.status = to_status
     stored.updated_at = time.time()
+    stamp_finished(stored, stored.updated_at)
     stored.version += 1
     return True

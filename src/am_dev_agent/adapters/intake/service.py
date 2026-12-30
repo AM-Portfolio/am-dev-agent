@@ -10,7 +10,7 @@ from typing import Any
 from am_dev_agent.adapters.coding.registry import CodingBackendRegistry
 from am_dev_agent.adapters.intake.idempotency_factory import build_idempotency
 from am_dev_agent.adapters.intake.idempotency_port import IdempotencyPort
-from am_dev_agent.adapters.intake.models import WorkAcceptResult, WorkRequest
+from am_dev_agent.adapters.intake.models import WorkAcceptResult, WorkRequest, derive_source
 from am_dev_agent.shared.errors import BadRequestError
 from am_dev_agent.shared.logging_setup import get_logger
 
@@ -65,10 +65,11 @@ class WorkIntake:
             if reused is not None:
                 return reused
 
+        requester = req.requester or f"{req.source}:anonymous"
         session = self.coding.start_session(
             backend=backend,
             task=task,
-            requester=req.requester or f"{req.source}:anonymous",
+            requester=requester,
             repo=req.repo,
             host_launchers=False,
             autonomy=req.autonomy,
@@ -80,6 +81,8 @@ class WorkIntake:
             slug=req.slug,
             base_commit=req.base_commit,
             no_push=req.no_push,
+            source=derive_source(req.source, requester, req.no_push),
+            approver=req.approver,
         )
 
         meta = req.to_meta()

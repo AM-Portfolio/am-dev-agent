@@ -17,8 +17,9 @@ from typing import Any
 from am_dev_agent.adapters.checkpoint_store.factory import build_checkpoint_store
 from am_dev_agent.adapters.checkpoint_store.port import CheckpointStorePort
 from am_dev_agent.adapters.coding.base import CodingSession
-from am_dev_agent.adapters.coding.runtime import event_count
+from am_dev_agent.adapters.coding.runtime import event_count, session_events_path
 from am_dev_agent.adapters.coding.write_scope import DOCS
+from am_dev_agent.adapters.session_policy.prompt_files import load_prompt
 from am_dev_agent.shared.logging_setup import get_logger
 
 log = get_logger("coding.checkpoint")
@@ -150,7 +151,7 @@ def build_handoff(session: CodingSession, cp: dict[str, Any] | None) -> str:
     done = cp.get("todoDone") or []
     todo = cp.get("todoOpen") or []
     lines = [
-        "## Resume: continue previous work, do not start over",
+        load_prompt("resume_handoff_header"),
         f"The previous run ({cp.get('backend') or 'unknown'}) stopped: "
         f"{cp.get('reason') or 'unknown'}"
         + (f" ({cp.get('detail')})" if cp.get("detail") else "")

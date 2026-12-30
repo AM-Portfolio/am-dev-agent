@@ -93,7 +93,7 @@ def test_cli_login_volume_is_mounted_only_into_session_jobs(monkeypatch) -> None
         return [v["persistentVolumeClaim"]["claimName"] for v in volumes if "persistentVolumeClaim" in v]
 
     session = session_job_manifest(_session("code-abc123"))
-    assert "cli-home" in claims(session)
+    assert "cli-home-codex" in claims(session)
     mounts = session["spec"]["template"]["spec"]["containers"][0]["volumeMounts"]
     assert {"name": "cli-home", "mountPath": "/home/node"} in mounts
     assert _literal_env(session)["HOME"] == "/home/node"
@@ -101,6 +101,21 @@ def test_cli_login_volume_is_mounted_only_into_session_jobs(monkeypatch) -> None
     assert _literal_env(session)["ENABLE_CLAUDEAI_MCP_SERVERS"] == "false"
     assert "cli-home" not in claims(op_job_manifest("push", "code-abc123"))
     assert "cli-home" not in claims(mirror_job_manifest("am-repo"))
+
+
+def test_each_cli_gets_its_own_login_volume(monkeypatch) -> None:
+    _worker_env(monkeypatch)
+    monkeypatch.setenv("DEV_AGENT_CLI_HOME_PVC", "cli-home")
+
+    def claim(backend):
+        session = _session("code-abc123")
+        session.backend = backend
+        volumes = session_job_manifest(session)["spec"]["template"]["spec"]["volumes"]
+        return next(v["persistentVolumeClaim"]["claimName"] for v in volumes if v["name"] == "cli-home")
+
+    assert claim("claude-code") == "cli-home"
+    assert claim("codex") == "cli-home-codex"
+    assert claim("cursor") == "cli-home-cursor"
 
 
 def test_no_cli_login_volume_unless_configured(monkeypatch) -> None:
@@ -233,6 +248,43 @@ def test_successful_launch_clears_attempts() -> None:
     assert attempts == {"s1": 1}
     assert dispatch_loop.run_once(queue, lease, store, FakeDispatcher(), FakeRepoSource(), attempts=attempts) == 1
     assert attempts == {}
+
+
+class FailingMirrorDispatcher(FakeDispatcher):
+    """The mirror Job cannot produce a mirror (the repo is not on the git remote)."""
+
+    def launch_mirror(self, repo: str) -> None:
+        super().launch_mirror(repo)
+        raise RuntimeError("finished job deleted")
+
+
+def test_missing_repo_stops_mirror_launches_and_pauses_sessions(monkeypatch) -> None:
+    monkeypatch.setenv("DEV_AGENT_DISPATCH_MAX_ATTEMPTS", "2")
+    store, queue, lease = MemorySessionStore(), GlobalSpawnQueue(), MemoryRepoLease()
+    _queued(store, queue, _session("s1", repo="gone"), _session("s2", repo="gone"))
+    disp, source = FailingMirrorDispatcher(), FakeRepoSource({"gone"})
+    attempts: dict[str, int] = {}
+    for _ in range(5):
+        assert dispatch_loop.run_once(queue, lease, store, disp, source, attempts=attempts) == 0
+    assert disp.mirrors == ["gone", "gone"]
+    for sid in ("s1", "s2"):
+        s = store.get(sid)
+        assert s.status == "paused" and s.pause_reason == "dispatch_failed"
+        assert any("no mirror for repo gone" in line for line in s.logs)
+    assert queue.stats()["queued"] == 0 and queue.stats()["running"] == 0
+    assert lease.occupants("gone") == [] and attempts == {}
+
+
+def test_mirror_job_still_running_does_not_count_as_a_failed_attempt(monkeypatch) -> None:
+    monkeypatch.setenv("DEV_AGENT_DISPATCH_MAX_ATTEMPTS", "2")
+    store, queue, lease = MemorySessionStore(), GlobalSpawnQueue(), MemoryRepoLease()
+    _queued(store, queue, _session("s1", repo="am-slow"))
+    attempts: dict[str, int] = {}
+    for _ in range(5):
+        dispatch_loop.run_once(
+            queue, lease, store, FakeDispatcher(), FakeRepoSource({"am-slow"}), attempts=attempts
+        )
+    assert store.get("s1").status == "queued" and attempts == {}
 
 
 def test_repo_source_error_does_not_launch_a_mirror() -> None:

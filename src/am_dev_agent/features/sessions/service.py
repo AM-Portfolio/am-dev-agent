@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from am_dev_agent.adapters.coding.runtime import compose_prompt
 from am_dev_agent.adapters.coding.base import CodingSession
 from am_dev_agent.adapters.coding.registry import CodingBackendRegistry
 from am_dev_agent.shared.errors import NotFoundError
@@ -147,3 +148,20 @@ def events(
     if rows is None:
         raise NotFoundError("not found")
     return rows
+
+
+def prompt_sent(coding: CodingBackendRegistry, session_id: str) -> dict[str, Any]:
+    """The prompt the coding CLI got (last `prompt_sent` event), else a preview.
+
+    `sent` is False for the preview: the session was never spawned (dry run, queued),
+    so this is the text a first spawn would send.
+    """
+    rows = events(coding, session_id)
+    for ev in reversed(rows):
+        if ev.get("type") == "prompt_sent":
+            return {"prompt": ev.get("prompt", ""), "chars": ev.get("chars", 0), "sent": True}
+    session = coding.get_session(session_id)
+    if session is None:
+        raise NotFoundError("not found")
+    text = compose_prompt(session, None)
+    return {"prompt": text, "chars": len(text), "sent": False}

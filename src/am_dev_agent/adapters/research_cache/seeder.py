@@ -13,6 +13,7 @@ from am_dev_agent.shared.config import (
     chat_memory_seed_enabled,
 )
 from am_dev_agent.adapters.session_policy.output_contract import contract_text
+from am_dev_agent.adapters.session_policy.prompt_files import load_prompt
 from am_dev_agent.shared.logging_setup import get_logger
 
 log = get_logger("research_seed")
@@ -78,10 +79,7 @@ class SessionContextSeeder:
             parts.append("## Work")
             parts.append(f"slug: {slug or '-'}")
             parts.append(f"branch: {branch or '-'}")
-            parts.append(
-                "Work only on this branch in this worktree. If you are already in a linked "
-                "worktree, do not create another (superpowers:using-git-worktrees step 0)."
-            )
+            parts.append(load_prompt("work_rules"))
             parts.append("")
         if suggested_skills:
             parts.append("## suggestedSkills")
@@ -172,11 +170,7 @@ class SessionContextSeeder:
         if contract:
             parts.append(contract.rstrip())
             parts.append("")
-        parts.append(
-            "## Observability\n"
-            "Langfuse traces: Jarvis LangfusePort (session start/cache hit "
-            "emitted as session logs; prompt keys stay catalog-side)."
-        )
+        parts.append(load_prompt("observability"))
         seed = "\n".join(parts).strip() + "\n"
         log.info(
             "seed done repo=%s hits=%s notes=%s seed_chars=%s",

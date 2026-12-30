@@ -23,6 +23,17 @@ class SessionStorePort(Protocol):
 
     def list(self, *, limit: int = 50) -> list[CodingSession]: ...
 
+    def list_between(self, start: float, end: float) -> list[CodingSession]:
+        """Every run in a finished status whose finished_at (updated_at when it has
+        none) is in [start, end). Not capped.
+        Read-only records: a store may leave out the large fields (pg does)."""
+        ...
+
+    def list_live(self) -> list[CodingSession]:
+        """Every run whose status is not finished, "review" included. Not capped.
+        Read-only records, like list_between."""
+        ...
+
     def patch(
         self,
         session_id: str,

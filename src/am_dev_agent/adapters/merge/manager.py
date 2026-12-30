@@ -266,6 +266,7 @@ class MergeManager:
             raise BadRequestError("repo required to enter merge queue")
         if session.status == "cancelled":
             raise BadRequestError("cancelled session cannot enter merge queue")
+        stored_updated_at = session.updated_at  # before anything below moves it
         log.info(
             "merge enqueue start session_id=%s repo=%s branch=%s worktree=%s "
             "phase=%s flags=%s",
@@ -326,7 +327,7 @@ class MergeManager:
         # Saved before the PR opens, so a peer entering meanwhile sees this one queued.
         session = replace(self._update(session.id, claim))
         try:
-            return self._open_queued(session, loaded)
+            return self._open_queued(session, loaded, stored_updated_at)
         except Exception:
             self._update(
                 session.id,
@@ -334,7 +335,9 @@ class MergeManager:
             )
             raise
 
-    def _open_queued(self, session: CodingSession, loaded: dict[str, list[str]]) -> CodingSession:
+    def _open_queued(
+        self, session: CodingSession, loaded: dict[str, list[str]], stored_updated_at: float
+    ) -> CodingSession:
         """Block on peers or open the PR for a session that holds its merge_queued slot."""
         session_id = session.id
         notes: list[str] = []
@@ -416,6 +419,9 @@ class MergeManager:
             body=body,
             base="develop",
         )
+        opened_at = session.pr_opened_at
+        if not session.pr_url:  # one it already had is not new, even with no date
+            opened_at = opened_at or time.time()
         log.info(
             "github PR opened (human merge only) session_id=%s repo=%s "
             "branch=%s base=develop url=%s",
@@ -425,8 +431,11 @@ class MergeManager:
             url,
         )
         notes.append(f"PR opened (human merge): {url}")
+        extra: dict[str, Any] = {"pr_opened_at": opened_at}
+        if session.source is None:  # an old row is dated by updated_at: do not move it to today
+            extra["updated_at"] = stored_updated_at
         session = self._save_queue_state(
-            session, loaded, notes, merge_state="awaiting_human_merge", pr_url=url
+            session, loaded, notes, merge_state="awaiting_human_merge", pr_url=url, **extra
         )
         notify_event(
             "pr_raised",

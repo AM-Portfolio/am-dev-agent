@@ -18,6 +18,7 @@ from am_dev_agent.adapters.session_policy.required_skills import (
     gate_enabled,
     not_installed,
     required_for,
+    unproven_allowed,
 )
 from am_dev_agent.adapters.coding.prompt import build_prompt
 from am_dev_agent.adapters.coding.stream_detail import (
@@ -33,6 +34,8 @@ from am_dev_agent.adapters.coding.ask_bridge import parse_ask_payload
 from am_dev_agent.adapters.coding.base import CodingSession, which_any
 from am_dev_agent.adapters.coding.limits import detect_limit
 from am_dev_agent.adapters.coding.proc_group import popen_group_kwargs
+from am_dev_agent.adapters.coding.run_facts import add_facts, result_facts
+from am_dev_agent.adapters.coding.vault_mcp_token import fetch_vault_mcp_token
 from am_dev_agent.adapters.event_log import EventLogPort, build_event_log
 from am_dev_agent.adapters.event_log.factory import build_live_events
 from am_dev_agent.adapters.event_log.live import LiveEvents
@@ -41,6 +44,20 @@ from am_dev_agent.shared.config import cache_dir, file_log_enabled, hub_sse_url
 from am_dev_agent.shared.logging_setup import get_logger
 
 log = get_logger("coding.runtime")
+
+
+def compose_prompt(session: CodingSession, resume_prompt: str | None) -> str:
+    """The text a first spawn hands to the coding CLI (before gate lines are added).
+
+    Same rule as `spawn`: only Claude Code gets the skill routing, work rules and
+    output contract in its prompt; the other CLIs get the task and read the seed
+    from the environment. A resume brief is sent as is.
+    """
+    if resume_prompt:
+        return resume_prompt
+    if session.backend == "claude-code":
+        return build_prompt(session, session.task)
+    return session.task
 
 
 def session_events_path(session_id: str) -> Path:
@@ -93,7 +110,7 @@ def event_count(session_id: str) -> int:
     return _default_log().count(session_id)
 
 
-_SPAWNABLE = frozenset({"claude-code", "codex", "antigravity"})
+_SPAWNABLE = frozenset({"claude-code", "codex", "antigravity", "cursor"})
 _MIRROR_MAX = 400
 
 
@@ -145,6 +162,12 @@ def stream_json_session_id(line: str) -> str | None:
     return str(sid) if sid else None
 
 
+def _skip_permissions(cli: str) -> bool:
+    """On unless DEV_AGENT_<CLI>_SKIP_PERMISSIONS turns it off."""
+    flag = os.environ.get(f"DEV_AGENT_{cli}_SKIP_PERMISSIONS", "1").strip().lower()
+    return flag not in {"0", "false", "no", "off"}
+
+
 @dataclass
 class SpawnHandle:
     session_id: str
@@ -152,11 +175,12 @@ class SpawnHandle:
     process: subprocess.Popen[str] | None = None
     thread: threading.Thread | None = None
     exit_code: int | None = None
+    awaiting_result: bool = False  # stream-json run whose cost is not read yet
 
 
 @dataclass
 class CodingRuntime:
-    """Spawns Claude/Codex/Antigravity in the session worktree when dry-run is off."""
+    """Spawns Claude/Codex/Antigravity/Cursor in the session worktree when dry-run is off."""
 
     _handles: dict[str, SpawnHandle] = field(default_factory=dict)
     _lock: threading.Lock = field(default_factory=threading.Lock)
@@ -183,7 +207,11 @@ class CodingRuntime:
             )
         if backend == "antigravity":
             return os.environ.get("DEV_AGENT_ANTIGRAVITY_BIN", "").strip() or which_any(
-                "gemini", "antigravity"
+                "agy", "gemini", "antigravity"
+            )
+        if backend == "cursor":
+            return os.environ.get("DEV_AGENT_CURSOR_BIN", "").strip() or which_any(
+                "cursor-agent"
             )
         return None
 
@@ -203,10 +231,15 @@ class CodingRuntime:
         required = (
             required_for(session.session_policy.phase, session.task) if gate_enabled() else []
         )
+        unproven: list[str] = []
         if required and session.backend != "claude-code":
-            return self._refuse(
-                session, f"{session.backend} cannot be gated; this stage needs {', '.join(required)}"
-            )
+            if unproven_allowed(session.session_policy.phase):
+                unproven, required = required, []
+                session.used_skills = None  # no proof is expected from this CLI
+            else:
+                return self._refuse(
+                    session, f"{session.backend} cannot be gated; this stage needs {', '.join(required)}"
+                )
         # Only Claude Code: the other launchers cannot take a multi-line prompt on Windows.
         if session.backend == "claude-code" and not resume_id:  # a native resume has the brief
             task = build_prompt(session, task)
@@ -246,8 +279,14 @@ class CodingRuntime:
         env = os.environ.copy()
         if hub_sse_url():  # prod has no Hub: do not hand the CLI a URL
             env["AM_MCP_HUB_SSE"] = hub_sse_url()
+            mcp_tok = fetch_vault_mcp_token()
+            if mcp_tok:
+                env["AM_MCP_HUB_TOKEN"] = mcp_tok
+            else:
+                env.pop("AM_MCP_HUB_TOKEN", None)
         else:
             env.pop("AM_MCP_HUB_SSE", None)
+            env.pop("AM_MCP_HUB_TOKEN", None)
         env["DEV_AGENT_SESSION_ID"] = session.id
         if session.context_seed:
             env["DEV_AGENT_CONTEXT_SEED"] = session.context_seed[:12000]
@@ -265,6 +304,12 @@ class CodingRuntime:
                     f"Before anything else, load with the Skill tool: {', '.join(required)}. "
                     f"Other tools are blocked until then.\n\n{task}"
                 )
+
+        if unproven:
+            names = ", ".join(unproven)
+            task = f"Before anything else, read and follow these installed skills: {names}.\n\n{task}"
+            session.logs.append(f"skills not proven: {names}")
+            append_event(session.id, {"type": "skills_not_proven", "skills": unproven})
 
         stream_json = False
         stdin_prompt: str | None = None
@@ -294,7 +339,8 @@ class CodingRuntime:
         elif session.backend == "antigravity":
             if Path(binary).stem.lower() == "agy":
                 # Antigravity's own CLI: -p takes the prompt; headless cannot approve tools.
-                cmd = [binary, "--output-format", "text"]
+                # --no-server: a run must not attach to a server recorded on the shared volume
+                cmd = [binary, "--output-format", "text", "--no-server"]
                 skip = os.environ.get(
                     "DEV_AGENT_ANTIGRAVITY_SKIP_PERMISSIONS", "1"
                 ).strip().lower()
@@ -304,6 +350,18 @@ class CodingRuntime:
             else:
                 # gemini CLI; --skip-trust for headless worktrees
                 cmd = [binary, "-p", task, "-o", "text", "--skip-trust"]
+                if _skip_permissions("ANTIGRAVITY"):  # headless cannot answer prompts
+                    cmd += ["--approval-mode", "yolo"]
+        elif session.backend == "codex":
+            cmd = [binary, "exec", "--skip-git-repo-check"]
+            if _skip_permissions("CODEX"):  # the worker pod is the sandbox
+                cmd.append("--dangerously-bypass-approvals-and-sandbox")
+            cmd.append(task)
+        elif session.backend == "cursor":
+            cmd = [binary, "-p", "--trust", "--output-format", "text"]
+            if _skip_permissions("CURSOR"):
+                cmd.append("--force")
+            cmd.append(task)
         else:
             cmd = [binary, task]
         started_at = time.time()
@@ -318,6 +376,10 @@ class CodingRuntime:
             session_events_path(session.id),
             stream_json,
             started_at,
+        )
+        append_event(
+            session.id,
+            {"type": "prompt_sent", "chars": len(task), "prompt": task},
         )
         append_event(
             session.id,
@@ -365,8 +427,16 @@ class CodingRuntime:
                 target=_send_prompt, args=(proc, stdin_prompt), daemon=True
             ).start()
 
-        handle = SpawnHandle(session_id=session.id, pid=proc.pid, process=proc)
+        handle = SpawnHandle(
+            session_id=session.id, pid=proc.pid, process=proc, awaiting_result=stream_json
+        )
+        # An unmeasured run, or a resume of a row written before cost was recorded.
+        if not stream_json or (
+            session.source is None and session.resume_count > 0 and session.cost_usd is None
+        ):
+            session.cost_partial = True  # the total is not complete
         session.status = "running"
+        session.started_at = session.started_at or time.time()
         session.logs.append(f"spawned {session.backend} pid={proc.pid} cwd={cwd}")
         log.info(
             "spawned session_id=%s backend=%s pid=%s",
@@ -432,6 +502,11 @@ class CodingRuntime:
                     parsed = parse_stream_json_line(text) if stream_json else None
                     if stream_json:
                         tracing.observe(session.id, text)
+                        facts = result_facts(text)
+                        if facts is not None:
+                            add_facts(session, facts)
+                            if facts["cost_usd"] is not None:
+                                handle.awaiting_result = False
                         sid = stream_json_session_id(text)
                         if sid and sid != session.vendor_session_id:
                             session.vendor_session_id = sid
@@ -456,6 +531,8 @@ class CodingRuntime:
             finally:
                 code = proc.wait()
                 handle.exit_code = code
+                if handle.awaiting_result:  # killed or died: this run's cost is unknown
+                    session.cost_partial = True
                 ended_at = time.time()
                 duration = ended_at - started_at
                 if stream_json and code != 0 and not parsed_any:
@@ -527,7 +604,8 @@ class CodingRuntime:
     def _gate_problem(self, required: list[str], env: dict[str, str], cwd: str) -> str | None:
         settings = disarming_settings(cwd)
         if settings:
-            return f"{settings} sets env vars, which could switch the skill gate off; remove them"
+            return (f"skill_gate_disarmed: {settings} sets env vars, "
+                    "which could switch the skill gate off; remove them")
         missing = not_installed(required, env)
         return f"required skill or rules not installed: {', '.join(missing)}" if missing else None
 

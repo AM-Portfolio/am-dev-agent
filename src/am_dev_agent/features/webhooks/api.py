@@ -306,6 +306,7 @@ async def webhook_github_failure(
         sess.pause_reason = "awaiting_approval"
         sess.docs_only = True  # it plans first; the fix runs after approval
         sess.priority = priority
+        sess.source, sess.stage = "webhook", "plan"
         sess.session_policy = default_session_policy(autonomy="autonomous", phase="plan")
         sess.updated_at = _time.time()
         wi = get_or_create_work_item(

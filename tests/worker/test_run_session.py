@@ -7,6 +7,7 @@ prove the worker persists the final state itself.
 
 from __future__ import annotations
 
+import os
 import time
 from pathlib import Path
 
@@ -1502,7 +1503,7 @@ def test_worker_job_does_not_mount_a_service_account_token():
 
     from am_dev_agent.adapters.dispatch.job_manifest import session_job_manifest
 
-    job = session_job_manifest(SimpleNamespace(id=SID, resume_count=0))
+    job = session_job_manifest(SimpleNamespace(id=SID, resume_count=0, backend="codex"))
     assert job["spec"]["template"]["spec"]["automountServiceAccountToken"] is False
 
 
@@ -1570,9 +1571,9 @@ def test_worker_uses_its_owner_on_acquire_renew_release(tmp_path, clock):
 def test_worker_owner_falls_back_to_the_session_worker_id(tmp_path, clock):
     lease = OwnerLease()
     deps = make_deps(tmp_path, clock, lease=lease,
-                     session=queued_session(worker_id="dev-agent-code-w1-r2"))
+                     session=queued_session(worker_id="dev-agent-codex-code-w1-r2"))
     assert run_session(SID, deps=deps) == EXIT_DONE
-    assert {owner for _, owner in lease.calls} == {"dev-agent-code-w1-r2"}
+    assert {owner for _, owner in lease.calls} == {"dev-agent-codex-code-w1-r2"}
 
 
 class NewOwnerTakesOver(FakeCli):
@@ -1628,10 +1629,10 @@ def test_job_manifest_sets_worker_id_once_from_the_session(monkeypatch):
 
     assert "DEV_AGENT_WORKER_ID" in WORKER_ENV_ALLOWLIST
     monkeypatch.setenv("DEV_AGENT_WORKER_ID", "api-own-value")  # never leaks into a Job
-    m = session_job_manifest(queued_session(resume_count=2, worker_id="dev-agent-code-w1-r2"))
+    m = session_job_manifest(queued_session(resume_count=2, worker_id="dev-agent-codex-code-w1-r2"))
     env = m["spec"]["template"]["spec"]["containers"][0]["env"]
     ids = [e["value"] for e in env if e["name"] == "DEV_AGENT_WORKER_ID"]
-    assert ids == ["dev-agent-code-w1-r2"] == [m["metadata"]["name"]]
+    assert ids == ["dev-agent-codex-code-w1-r2"] == [m["metadata"]["name"]]
 
 
 def test_late_job_of_an_earlier_run_does_not_claim(tmp_path, clock):
@@ -1715,6 +1716,54 @@ def test_a_run_that_ends_on_a_question_waits_for_the_answer(tmp_path, clock):
     assert got.pending_prompt.question == "Delete it?"
 
 
+def test_the_finished_run_keeps_its_stage_verdict(tmp_path, clock):
+    from am_dev_agent.adapters.session_policy.policy import default_session_policy
+    from am_dev_agent.adapters.work_store.memory import MemoryWorkItemStore
+    from am_dev_agent.adapters.workflow.engine import WorkflowEngine
+    from am_dev_agent.adapters.workflow.stages import default_specs
+    from am_dev_agent.adapters.workflow.service import get_or_create_work_item
+
+    works = MemoryWorkItemStore()
+    item = get_or_create_work_item(works, WorkflowEngine(default_specs()), repo=REPO, slug="the-thing", branch=BRANCH)
+    session = queued_session(work_id=item.id, session_policy=default_session_policy(phase="plan"))
+    deps = make_deps(tmp_path, clock, session=session, work_store=works)
+    assert run_session(SID, deps=deps) == EXIT_DONE  # exit 0, but the stage failed
+    plan = works.get(item.id).stages["plan"]
+    assert plan.status == "failed"
+    got = deps.store.get(SID)
+    assert (got.status, got.verdict) == ("coding_done", "failed")
+    assert got.failure_codes == [f.code for f in plan.failures]
+    (retry,) = [s for s in deps.store.list(limit=10) if s.id != SID]
+    assert (retry.verdict, retry.failure_codes) == ("not_judged", [])
+
+
+def test_a_run_handed_over_during_the_advance_stores_no_verdict(tmp_path, clock, monkeypatch):
+    from am_dev_agent.adapters.session_policy.policy import default_session_policy
+    from am_dev_agent.adapters.work_store.memory import MemoryWorkItemStore
+    from am_dev_agent.adapters.workflow.engine import WorkflowEngine
+    from am_dev_agent.adapters.workflow.stages import default_specs
+    from am_dev_agent.adapters.workflow.service import get_or_create_work_item
+    from am_dev_agent.worker import run_session as worker
+
+    works = MemoryWorkItemStore()
+    item = get_or_create_work_item(works, WorkflowEngine(default_specs()), repo=REPO, slug="the-thing", branch=BRANCH)
+    session = queued_session(work_id=item.id, worker_id="w1",
+                             session_policy=default_session_policy(phase="plan"))
+    deps = make_deps(tmp_path, clock, session=session, work_store=works, lease=OwnerLease())
+    advance = worker.advance_work_item
+
+    def advance_then_hand_over(*args, **kw):
+        action = advance(*args, **kw)
+        deps.store.patch(SID, {"worker_id": "w2"})
+        return action
+
+    monkeypatch.setattr(worker, "advance_work_item", advance_then_hand_over)
+    run_session(SID, deps=deps)
+    assert works.get(item.id).stages["plan"].status == "failed"
+    got = deps.store.get(SID)
+    assert (got.worker_id, got.verdict, got.failure_codes) == ("w2", "not_judged", [])
+
+
 def test_a_follow_up_session_keeps_the_pin_and_never_pushes(tmp_path, clock):
     from am_dev_agent.adapters.session_policy.policy import default_session_policy
     from am_dev_agent.adapters.work_store.memory import MemoryWorkItemStore
@@ -1724,7 +1773,7 @@ def test_a_follow_up_session_keeps_the_pin_and_never_pushes(tmp_path, clock):
 
     works = MemoryWorkItemStore()
     item = get_or_create_work_item(works, WorkflowEngine(default_specs()), repo=REPO, slug="the-thing", branch=BRANCH)
-    session = queued_session(work_id=item.id, no_push=True, start_commit="a" * 40,
+    session = queued_session(work_id=item.id, no_push=True, start_commit="a" * 40, source="eval",
                              session_policy=default_session_policy(phase="plan"))
 
     class Worktrees(FakeWorktrees):
@@ -1736,6 +1785,8 @@ def test_a_follow_up_session_keeps_the_pin_and_never_pushes(tmp_path, clock):
     run_session(SID, deps=deps)
     (follow,) = [s for s in deps.store.list(limit=10) if s.id != SID]
     assert follow.no_push is True and follow.start_commit == "a" * 40
+    assert (follow.source, follow.follow_up, follow.rerun_asked) == ("eval", True, False)
+    assert follow.stage == follow.session_policy.phase
 
 
 def test_a_pinned_session_is_pinned_again_while_its_branch_is_not_on_the_remote(tmp_path, clock):
@@ -1753,3 +1804,152 @@ def test_a_pinned_session_is_pinned_again_while_its_branch_is_not_on_the_remote(
         prepare_workspace(session, repo_source=ProbingRepoSource(missing_branch=missing),
                           worktrees=Worktrees(tmp_path / "ws"), root=tmp_path / str(missing))
     assert pins == ["a" * 40, None]
+
+
+# ---------------------------------------------------------------- cost, turns, duration
+
+
+def test_the_worker_stores_the_cost_of_a_real_run(tmp_path, monkeypatch):
+    monkeypatch.delenv("DEV_AGENT_CLAUDE_STREAM_JSON", raising=False)
+    out = tmp_path / "out.txt"
+    out.write_text('{"type":"result","total_cost_usd":0.5,"num_turns":3,"duration_ms":1000}\n',
+                   encoding="utf-8")
+    if os.name == "nt":
+        stub = tmp_path / "claude.cmd"
+        stub.write_text(f'@echo off\ntype "{out}"\n', encoding="utf-8")
+    else:
+        stub = tmp_path / "claude.sh"
+        stub.write_text(f'#!/bin/sh\ncat "{out}"\n', encoding="utf-8")
+        stub.chmod(0o755)
+    monkeypatch.setenv("DEV_AGENT_CLAUDE_BIN", str(stub))
+    earlier = queued_session(backend="claude-code", repo=None, branch=None,
+                             cost_usd=1.0, turns=2, duration_ms=500)
+    deps = make_deps(tmp_path, FakeClock(), session=earlier, runtime=CodingRuntime(), tick_sec=0.05)
+    _real_time(deps)
+
+    assert run_session(SID, deps=deps) == EXIT_DONE
+
+    saved = deps.store.get(SID)
+    assert (saved.cost_usd, saved.turns, saved.duration_ms, saved.cost_partial) == (1.5, 5, 1500, False)
+
+
+class StuckPump(FakeCli):
+    """The CLI exits but its output pump never finishes, so no result line was read."""
+
+    def spawn(self, session, **kw):
+        handle = super().spawn(session, **kw)
+        handle.awaiting_result = True
+        handle.thread.is_alive = lambda: True
+        return handle
+
+
+def test_an_abandoned_pump_leaves_the_cost_partial(tmp_path, clock):
+    deps = make_deps(tmp_path, clock, runtime=StuckPump(clock))
+
+    run_session(SID, deps=deps)
+
+    saved = deps.store.get(SID)
+    assert saved.cost_usd is None and saved.cost_partial is True
+
+
+class CrashThenPumpEnds(FakeCli):
+    """The supervise loop fails; the pump records the cost only while it is drained."""
+
+    crashed = False
+
+    def tick(self):
+        if not self.crashed:
+            self.crashed = True
+            raise RuntimeError("boom")
+
+    def spawn(self, session, **kw):
+        handle = super().spawn(session, **kw)
+
+        def drained():
+            session.cost_usd = 0.5
+            return False
+
+        handle.thread.is_alive = drained
+        return handle
+
+
+def test_a_crashed_worker_still_stores_what_the_pump_read(tmp_path, clock):
+    deps = make_deps(tmp_path, clock, runtime=CrashThenPumpEnds(clock))
+
+    run_session(SID, deps=deps)
+
+    saved = deps.store.get(SID)
+    assert (saved.status, saved.cost_usd) == ("failed", 0.5)
+
+
+class CancelledAtExit(FakeCli):
+    """Cancelled as the CLI ends: no beat sees it, only the stored status says so."""
+
+    def __init__(self, clock, store) -> None:
+        super().__init__(clock, duration=5)
+        self.store = store
+
+    def _end(self, code: int) -> None:
+        self.store.patch(SID, {"status": "cancelled"})
+        super()._end(1)
+
+
+@pytest.mark.parametrize("make_cli", [
+    lambda clock, store: CancelledMidRun(clock, store, at=30),
+    CancelledAtExit,
+], ids=["seen_by_heartbeat", "seen_in_store_only"])
+def test_a_cancelled_run_is_not_judged(tmp_path, clock, make_cli):
+    from am_dev_agent.adapters.session_policy.policy import default_session_policy
+    from am_dev_agent.adapters.work_store.memory import MemoryWorkItemStore
+    from am_dev_agent.adapters.workflow.engine import WorkflowEngine
+    from am_dev_agent.adapters.workflow.stages import default_specs
+    from am_dev_agent.adapters.workflow.service import get_or_create_work_item
+
+    works = MemoryWorkItemStore()
+    item = get_or_create_work_item(works, WorkflowEngine(default_specs()), repo=REPO, slug="the-thing", branch=BRANCH)
+    session = queued_session(work_id=item.id, session_policy=default_session_policy(phase="plan"))
+    store = MemorySessionStore()
+    deps = make_deps(tmp_path, clock, store=store, session=session, work_store=works,
+                     runtime=make_cli(clock, store))
+    assert run_session(SID, deps=deps) == EXIT_DONE
+    plan = works.get(item.id).stages["plan"]
+    assert (plan.session_ids, plan.failures) == ([], [])
+    got = store.get(SID)
+    assert (got.status, got.verdict, got.failure_codes) == ("cancelled", "not_judged", [])
+    assert [s.id for s in store.list(limit=10)] == [SID]  # no retry launched
+
+
+class ReadFailsAfterPersist(MemorySessionStore):
+    """The first read after the final status is written fails."""
+
+    armed = failed = False
+
+    def patch(self, session_id, fields, **kw):
+        out = super().patch(session_id, fields, **kw)
+        if fields.get("status") == "coding_done":
+            self.armed = True
+        return out
+
+    def get(self, session_id):
+        if self.armed and not self.failed:
+            self.failed = True
+            raise ConnectionError("store blip")
+        return super().get(session_id)
+
+
+def test_a_failed_status_read_still_advances_the_stage(tmp_path, clock):
+    from am_dev_agent.adapters.session_policy.policy import default_session_policy
+    from am_dev_agent.adapters.work_store.memory import MemoryWorkItemStore
+    from am_dev_agent.adapters.workflow.engine import WorkflowEngine
+    from am_dev_agent.adapters.workflow.stages import default_specs
+    from am_dev_agent.adapters.workflow.service import get_or_create_work_item
+
+    works = MemoryWorkItemStore()
+    item = get_or_create_work_item(works, WorkflowEngine(default_specs()), repo=REPO, slug="the-thing", branch=BRANCH)
+    session = queued_session(work_id=item.id, session_policy=default_session_policy(phase="plan"))
+    store = ReadFailsAfterPersist()
+    deps = make_deps(tmp_path, clock, store=store, session=session, work_store=works)
+    assert run_session(SID, deps=deps) == EXIT_DONE
+    assert store.failed
+    assert works.get(item.id).stages["plan"].session_ids == [SID]
+    assert store.get(SID).verdict == "failed"
