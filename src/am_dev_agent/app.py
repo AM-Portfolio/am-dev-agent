@@ -20,6 +20,7 @@ from am_dev_agent.features import (
     coordination,
     health,
     merge,
+    metrics,
     ownership,
     sessions,
     webhooks,
@@ -117,6 +118,7 @@ def create_app(
         ownership,
         webhooks,
         work,
+        metrics,
     ):
         app.include_router(feature.router)
     from am_dev_agent.mcp import maybe_mount_mcp

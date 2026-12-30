@@ -16,7 +16,15 @@ from am_dev_agent.features.sessions.models import (
     StartCodingSessionBody,
     SubmitAskBody,
 )
-from am_dev_agent.shared.auth import UserContext, caller_identity, require_mutate, require_read
+from am_dev_agent.shared.auth import (
+    UserContext,
+    caller_identity,
+    is_approver,
+    require_approve,
+    require_mutate,
+    require_read,
+    require_user,
+)
 from am_dev_agent.shared.config import sse_idle_sec, sse_keepalive_sec
 from am_dev_agent.shared.deps import AppDeps
 from am_dev_agent.shared.errors import (
@@ -38,6 +46,9 @@ class RecordFindingBody(BaseModel):
     body: str
     query: str | None = None
     meta: dict[str, Any] | None = None
+
+
+_DESIGN_NEEDS_APPROVER = "A design needs an approver: sign in to Jarvis to approve it."
 
 
 def _deps(request: Request) -> AppDeps:
@@ -83,6 +94,7 @@ def start_session(
         no_push=body.noPush,
         priority=body.priority if body.priority is not None else 50,
         idempotency_key=(idem or "").strip() or None,
+        approver=is_approver(_user),
     )
     try:
         result = _deps(request).intake.accept(req)
@@ -177,15 +189,20 @@ def cancel_session(
 def approve_session(
     session_id: str,
     request: Request,
-    _user: UserContext = Depends(require_mutate),
+    _user: UserContext = Depends(require_user),
 ) -> dict[str, Any]:
-    """Approve an awaiting_approval session so it is queued/launched."""
+    """Approve an awaiting_approval session so it is queued/launched.
+
+    A waiting design needs an approver role; any other paused session, a mutate role.
+    """
     coding = _deps(request).coding
     try:
         current = coding.get_session(session_id)
         if current is not None and coding.awaiting_design(current) is not None:
+            require_approve(_user)
             item = coding.approve_work_plan(current, by=caller_identity(_user))
             return {"item": current.to_dict(), "workId": item.id, "approvedBy": _user.user_id}
+        require_mutate(_user)
         session = coding.resume_session(session_id)
     except GuardrailBlockedError as exc:
         raise HTTPException(
@@ -243,10 +260,17 @@ def cliq_session_review_page(
         if repo_name and cur.branch
         else (f"https://github.com/{full_repo}" if repo_name else "")
     )
-    tok_app = sign_action_token(session_id, "approve")
+    design_waiting = _deps(request).coding.awaiting_design(cur) is not None
+    tok_app = "" if design_waiting else sign_action_token(session_id, "approve")
     tok_rej = sign_action_token(session_id, "reject")
     logs_html = "".join(f"<li><code>{escape(line)}</code></li>" for line in (cur.logs or [])[-8:])
     files_html = "".join(f"<li><code>{escape(f)}</code></li>" for f in (cur.changed_files or [])[:20])
+    approve_html = (
+        f"<p>{escape(_DESIGN_NEEDS_APPROVER)}</p>"
+        if design_waiting
+        else f'''<form method="post" action="/api/v1/dev-agent/sessions/{escape(session_id)}/action?decision=approve&token={escape(tok_app)}" onsubmit="return confirm('Confirm Approve & Run for {escape(repo_name)} ({escape(cur.branch or '-')})?');">
+<button type="submit" class="btn approve">Approve & Run</button></form>'''
+    )
     gh_link_html = (
         f'<a class="gh" href="{escape(gh_url)}" target="_blank" rel="noopener">Open on GitHub →</a>'
         if gh_url
@@ -277,8 +301,7 @@ ul{{margin:6px 0 0 18px;padding:0}}
 {f'<div class="box"><b>Recent Activity</b><ul>{logs_html}</ul></div>' if logs_html else ''}
 <div class="actions">
 {gh_link_html}
-<form method="post" action="/api/v1/dev-agent/sessions/{escape(session_id)}/action?decision=approve&token={escape(tok_app)}" onsubmit="return confirm('Confirm Approve & Run for {escape(repo_name)} ({escape(cur.branch or '-')})?');">
-<button type="submit" class="btn approve">Approve & Run</button></form>
+{approve_html}
 <form method="post" action="/api/v1/dev-agent/sessions/{escape(session_id)}/action?decision=reject&token={escape(tok_rej)}" onsubmit="return confirm('Confirm Reject & Cancel this task?');">
 <button type="submit" class="btn reject">Reject</button></form>
 </div></div></body></html>"""
@@ -363,17 +386,11 @@ def cliq_session_action_execute(
     if cur is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="session not found")
     if coding.awaiting_design(cur) is not None:
-        try:
-            coding.approve_work_plan(cur, by="human:cliq")
-        except (BadRequestError, ConflictError, GuardrailBlockedError) as exc:
-            return HTMLResponse(
-                f"<html><body style='font-family:system-ui;padding:32px'><h3>Cannot Approve</h3>"
-                f"<p>{escape(str(exc))}</p></body></html>",
-                status_code=status.HTTP_409_CONFLICT,
-            )
+        # The link names nobody, so it carries no role.
         return HTMLResponse(
-            f"<html><body style='font-family:system-ui;padding:32px'><h3>Design approved</h3>"
-            f"<p>Implementation is starting for <b>{escape(cur.repo or '-')}</b> ({escape(cur.branch or '-')}).</p></body></html>"
+            f"<html><body style='font-family:system-ui;padding:32px'><h3>Cannot Approve</h3>"
+            f"<p>{escape(_DESIGN_NEEDS_APPROVER)}</p></body></html>",
+            status_code=status.HTTP_403_FORBIDDEN,
         )
     if cur.status in {"queued", "running"}:
         return HTMLResponse(

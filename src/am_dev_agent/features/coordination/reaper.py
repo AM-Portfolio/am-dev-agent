@@ -96,7 +96,7 @@ def _reap(s: Any, store: Any, queue: Any, registry: Any, max_resumes: int) -> bo
     try:
         paused = store.patch(
             s.id,
-            {"status": "paused", "pause_reason": REASON, "error": None},
+            {"status": "paused", "pause_reason": REASON, "error": None, "cost_partial": True},
             expect_status=_WORKER_ALIVE,
             # the run this pass saw: a resumed (newer) run is not paused on a stale read
             expect_fields={"resume_count": s.resume_count},

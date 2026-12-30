@@ -34,6 +34,7 @@ from am_dev_agent.adapters.coding.ask_bridge import parse_ask_payload
 from am_dev_agent.adapters.coding.base import CodingSession, which_any
 from am_dev_agent.adapters.coding.limits import detect_limit
 from am_dev_agent.adapters.coding.proc_group import popen_group_kwargs
+from am_dev_agent.adapters.coding.run_facts import add_facts, result_facts
 from am_dev_agent.adapters.event_log import EventLogPort, build_event_log
 from am_dev_agent.adapters.event_log.factory import build_live_events
 from am_dev_agent.adapters.event_log.live import LiveEvents
@@ -159,6 +160,7 @@ class SpawnHandle:
     process: subprocess.Popen[str] | None = None
     thread: threading.Thread | None = None
     exit_code: int | None = None
+    awaiting_result: bool = False  # stream-json run whose cost is not read yet
 
 
 @dataclass
@@ -400,8 +402,16 @@ class CodingRuntime:
                 target=_send_prompt, args=(proc, stdin_prompt), daemon=True
             ).start()
 
-        handle = SpawnHandle(session_id=session.id, pid=proc.pid, process=proc)
+        handle = SpawnHandle(
+            session_id=session.id, pid=proc.pid, process=proc, awaiting_result=stream_json
+        )
+        # An unmeasured run, or a resume of a row written before cost was recorded.
+        if not stream_json or (
+            session.source is None and session.resume_count > 0 and session.cost_usd is None
+        ):
+            session.cost_partial = True  # the total is not complete
         session.status = "running"
+        session.started_at = session.started_at or time.time()
         session.logs.append(f"spawned {session.backend} pid={proc.pid} cwd={cwd}")
         log.info(
             "spawned session_id=%s backend=%s pid=%s",
@@ -467,6 +477,11 @@ class CodingRuntime:
                     parsed = parse_stream_json_line(text) if stream_json else None
                     if stream_json:
                         tracing.observe(session.id, text)
+                        facts = result_facts(text)
+                        if facts is not None:
+                            add_facts(session, facts)
+                            if facts["cost_usd"] is not None:
+                                handle.awaiting_result = False
                         sid = stream_json_session_id(text)
                         if sid and sid != session.vendor_session_id:
                             session.vendor_session_id = sid
@@ -491,6 +506,8 @@ class CodingRuntime:
             finally:
                 code = proc.wait()
                 handle.exit_code = code
+                if handle.awaiting_result:  # killed or died: this run's cost is unknown
+                    session.cost_partial = True
                 ended_at = time.time()
                 duration = ended_at - started_at
                 if stream_json and code != 0 and not parsed_any:
@@ -562,7 +579,8 @@ class CodingRuntime:
     def _gate_problem(self, required: list[str], env: dict[str, str], cwd: str) -> str | None:
         settings = disarming_settings(cwd)
         if settings:
-            return f"{settings} sets env vars, which could switch the skill gate off; remove them"
+            return (f"skill_gate_disarmed: {settings} sets env vars, "
+                    "which could switch the skill gate off; remove them")
         missing = not_installed(required, env)
         return f"required skill or rules not installed: {', '.join(missing)}" if missing else None
 

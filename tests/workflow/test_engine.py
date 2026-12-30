@@ -227,3 +227,48 @@ def test_engine_rejects_duplicate_or_empty_specs():
     spec = default_specs()[0]
     with pytest.raises(ValueError):
         WorkflowEngine([spec, spec])
+
+
+ALL_STAGES = ("plan", "implement", "test", "review", "pr", "deploy")
+
+
+def test_finishing_the_last_stage_stamps_finished_at_once(engine, item):
+    item = pass_through(engine, item, *ALL_STAGES[:-1])
+    assert item.finished_at is None
+    item = engine.record(item, "deploy", GOOD, session_id="s-deploy")
+    assert item.stages["deploy"].status == "skipped"  # no deploy command configured
+    assert item.finished_at == item.updated_at
+    assert engine.record(item, "deploy", GOOD, session_id="late").finished_at == item.finished_at
+
+
+def test_skipping_the_last_stage_stamps_finished_at(engine, item):
+    item = pass_through(engine, item, *ALL_STAGES[:-1])
+    out = engine.skip(item, "deploy", reason="no target", by="human:alice")
+    assert out.finished_at == out.updated_at
+
+
+def test_an_already_finished_item_keeps_an_empty_finished_at(engine, item):
+    for st in item.stages.values():
+        st.status = "passed"
+    assert engine.record(item, "pr", GOOD, session_id="late").finished_at is None
+
+
+def test_a_stored_finished_at_never_moves(engine, item):
+    item = pass_through(engine, item, *ALL_STAGES[:-1])
+    out = engine.record(replace(item, finished_at=5.0), "deploy", GOOD, session_id="s-deploy")
+    assert out.finished_at == 5.0
+
+
+def test_first_pr_url_stamps_pr_opened_at_once(engine, item):
+    item = engine.record(item, "plan", replace(GOOD, pr_url=None), session_id="s1")
+    assert item.pr_opened_at is None
+    item = engine.approve_plan(item, by="human:test")
+    item = engine.record(item, "implement", GOOD, session_id="s2")
+    first = item.pr_opened_at
+    assert first is not None
+    assert engine.record(item, "test", GOOD, session_id="s3").pr_opened_at == first
+
+
+def test_a_pr_the_item_already_had_is_not_dated_now(engine, item):
+    old = replace(item, pr_url="u")  # opened before dates were recorded
+    assert engine.record(old, "plan", GOOD, session_id="s1").pr_opened_at is None

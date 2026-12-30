@@ -182,4 +182,7 @@ def test_a_slug_typed_with_spaces_finds_its_work_item():
     item.stages["plan"] = StageState(status="passed")
     reg.work_store.put(item)
     with pytest.raises(BadRequestError):  # waiting for approval, not a new piece of work
-        reg._needs_design(task="add it", repo="r", slug="My Feature", work_id=None)
+        reg._needs_design(
+            reg._existing_work(task="add it", repo="r", slug="My Feature", work_id=None),
+            may_write=False,
+        )

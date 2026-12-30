@@ -59,6 +59,7 @@ from am_dev_agent.adapters.workflow.service import (
     build_stage_task,
     format_failure_addendum,
 )
+from am_dev_agent.adapters.workflow.verdict import keep_verdict
 from am_dev_agent.shared.errors import ConflictError
 from am_dev_agent.shared.logging_setup import get_logger
 from am_dev_agent.worker.cli_env import hide_process_from_cli, scrub_cli_env
@@ -468,8 +469,12 @@ class _SessionRun:
         persisted = self._persist()
         if self._foreign:  # handed to another run: its slot and lease, not ours
             return self._lost()
-        if persisted and self.d.work_store is not None and work.work_id and work.status not in {"cancelled", "paused"}:
+        if (persisted and self.d.work_store is not None and work.work_id
+                and work.status not in {"cancelled", "paused"} and not self._stopped_under_us()):
             self._advance_work()
+            keep_verdict(
+                work, store=self.d.store, work_store=self.d.work_store, expect_fields=self._guard
+            )
         # Read while the lease is ours: a retry cannot run, so the stage status is this run's.
         passed = tracing.stage_result(work, self.d.work_store)
         self._free_slot()
@@ -477,6 +482,17 @@ class _SessionRun:
         self._trace(passed)  # last: a slow Langfuse must not hold the slot
         log.info("worker done session_id=%s status=%s persisted=%s", self.sid, work.status, persisted)
         return EXIT_DONE if persisted else EXIT_STORE_UNAVAILABLE
+
+    def _stopped_under_us(self) -> bool:
+        """Cancelled or paused by someone else: the stored status was kept, so judge nothing."""
+        if self.hb is not None and self.hb.cancelled.is_set():
+            return True
+        try:
+            stored = self.d.store.get(self.sid)
+        except Exception:  # noqa: BLE001 - nothing retries: a skipped stage would stay stuck
+            log.warning("status not read, stage judged anyway session_id=%s", self.sid, exc_info=True)
+            return False
+        return stored is not None and stored.status in {"cancelled", "paused"}
 
     def _hold_for_answer(self) -> None:
         """A run that ended on a question is paused until a person answers: the stage is not judged."""
@@ -548,6 +564,7 @@ class _SessionRun:
                 skills=dict(work.session_policy.skills),
             )
             nxt.priority = work.priority
+            nxt.stage, nxt.source, nxt.follow_up = action.stage, work.source or "api", True
             nxt.no_push, nxt.start_commit = work.no_push, work.start_commit
             nxt.docs_only = limited_to_docs(action.stage, item.repo, item)
             self.d.store.put(nxt)
@@ -585,6 +602,7 @@ class _SessionRun:
     def _crash(self, exc: Exception) -> int:
         self._fence()
         self._kill_cli()
+        self._drain_pump()  # the pump may still be adding the run's cost
         if not self._lease_ours():
             return self._lost()
         self._unfence()
@@ -725,6 +743,8 @@ class _SessionRun:
             thread.join(timeout=2)
         if thread.is_alive():
             log.warning("CLI output pump abandoned session_id=%s", self.sid)
+            if getattr(self.handle, "awaiting_result", False):
+                self.work.cost_partial = True
             if self.work.status == "running" and proc is not None:
                 rc = proc.poll()
                 self.work.status = "coding_done" if rc == 0 else "failed"

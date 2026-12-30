@@ -46,6 +46,7 @@ def test_spawn_stub_writes_events(tmp_path, monkeypatch) -> None:
     handle = runtime.spawn(session)
     assert handle is not None
     assert session.status == "running"
+    assert session.started_at is not None
     deadline = time.time() + 5
     while time.time() < deadline:
         ev = read_events(session.id)
@@ -194,3 +195,83 @@ def test_antigravity_agy_command_line(tmp_path, monkeypatch) -> None:
     assert "-p hello" in joined
     assert "--dangerously-skip-permissions" in joined
     assert "--skip-trust" not in joined
+
+
+def _claude_run(tmp_path, monkeypatch, line: str) -> CodingSession:
+    monkeypatch.setenv("DEV_AGENT_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("DEV_AGENT_SKILL_GATE", "0")
+    monkeypatch.delenv("DEV_AGENT_CLAUDE_STREAM_JSON", raising=False)
+    for name in ("LANGFUSE_HOST", "LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    out = tmp_path / "out.txt"
+    out.write_text(line + "\n", encoding="utf-8")
+    stub = tmp_path / ("claude.cmd" if os.name == "nt" else "claude.sh")
+    if os.name == "nt":
+        stub.write_text(f'@echo off\ntype "{out}"\n', encoding="utf-8")
+    else:
+        stub.write_text(f'#!/bin/sh\ncat "{out}"\n', encoding="utf-8")
+        stub.chmod(0o755)
+    monkeypatch.setenv("DEV_AGENT_CLAUDE_BIN", str(stub))
+    return CodingSession(
+        id="code-cost1", backend="claude-code", task="t", status="queued", requester="t",
+        created_at=time.time(), updated_at=time.time(), worktree_path=str(tmp_path),
+    )
+
+
+def _run_to_exit(session: CodingSession) -> None:
+    handle = CodingRuntime().spawn(session)
+    assert handle is not None and handle.thread is not None
+    handle.thread.join(timeout=10)
+    assert not handle.thread.is_alive()
+
+
+def test_spawn_records_cost_without_langfuse(tmp_path, monkeypatch) -> None:
+    session = _claude_run(
+        tmp_path, monkeypatch,
+        '{"type":"result","total_cost_usd":0.5,"num_turns":3,"duration_ms":1000}',
+    )
+    _run_to_exit(session)
+    assert (session.cost_usd, session.turns, session.duration_ms) == (0.5, 3, 1000)
+    assert session.cost_partial is False
+    _run_to_exit(session)  # a resume adds its segment
+    assert (session.cost_usd, session.turns, session.duration_ms) == (1.0, 6, 2000)
+
+
+def test_spawn_without_a_result_line_is_partial(tmp_path, monkeypatch) -> None:
+    session = _claude_run(tmp_path, monkeypatch, '{"type":"system"}')
+    _run_to_exit(session)
+    assert session.cost_usd is None and session.cost_partial is True
+
+
+def test_spawn_without_a_stream_is_partial(tmp_path, monkeypatch) -> None:
+    session = _claude_run(tmp_path, monkeypatch, "plain text")
+    monkeypatch.setenv("DEV_AGENT_CLAUDE_STREAM_JSON", "0")
+    _run_to_exit(session)
+    assert session.cost_usd is None and session.cost_partial is True
+
+
+@pytest.mark.parametrize("source, resumes, partial", [
+    (None, 1, True),  # written before run metrics: the earlier segments were never measured
+    (None, 0, False),
+    ("api", 1, False),
+])
+def test_a_resume_of_an_old_row_is_partial(tmp_path, monkeypatch, source, resumes, partial) -> None:
+    session = _claude_run(tmp_path, monkeypatch, '{"type":"result","total_cost_usd":0.5}')
+    session.source, session.resume_count = source, resumes
+    _run_to_exit(session)
+    assert session.cost_usd == 0.5 and session.cost_partial is partial
+
+
+def test_a_result_line_without_a_cost_is_partial(tmp_path, monkeypatch) -> None:
+    session = _claude_run(tmp_path, monkeypatch, '{"type":"result","num_turns":3}')
+    _run_to_exit(session)
+    assert session.cost_usd is None and session.turns == 3
+    assert session.cost_partial is True
+
+
+def test_an_unmeasured_run_after_a_measured_one_is_partial(tmp_path, monkeypatch) -> None:
+    session = _claude_run(tmp_path, monkeypatch, "plain text")
+    monkeypatch.setenv("DEV_AGENT_CLAUDE_STREAM_JSON", "0")
+    session.cost_usd = 1.0  # an earlier segment
+    _run_to_exit(session)
+    assert session.cost_usd == 1.0 and session.cost_partial is True
