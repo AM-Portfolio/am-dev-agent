@@ -133,6 +133,20 @@ def test_a_backend_that_cannot_be_gated_may_not_run_a_gated_stage(gated, tmp_pat
     assert _spawn(_session(tmp_path, backend="codex", phase="analysis"))
 
 
+def test_a_plan_stage_runs_on_another_cli_and_is_marked_unproven(gated, tmp_path, monkeypatch):
+    _, calls = gated
+    monkeypatch.setenv("DEV_AGENT_CODEX_BIN", "/opt/codex")
+    s = _session(tmp_path, backend="codex", phase="plan")
+    assert _spawn(s) is not None
+    assert calls[0][1] == "exec" and "am-requirement" in calls[0][-1]
+    assert "skills not proven: am-requirement" in s.logs
+    assert missing_after(s) == ()
+
+    monkeypatch.setenv("DEV_AGENT_SKILL_UNPROVEN_PHASES", "")
+    refused = _session(tmp_path, backend="codex", phase="plan")
+    assert _spawn(refused) is None and "cannot be gated" in refused.error
+
+
 def test_a_gated_stage_cannot_resume_on_a_backend_without_the_gate(gated, tmp_path):
     reg = CodingBackendRegistry(store=MemorySessionStore(), work_store=MemoryWorkItemStore())
     s = _session(tmp_path)

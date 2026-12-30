@@ -7,7 +7,7 @@ from pydantic import BaseModel, Field
 
 class StartCodingSessionBody(BaseModel):
     backend: str = Field(
-        ..., description="claude-code|codex|antigravity|openhands|hermes"
+        ..., description="claude-code|codex|antigravity|openhands|hermes|cursor"
     )
     task: str = Field(..., min_length=1)
     repo: str | None = None

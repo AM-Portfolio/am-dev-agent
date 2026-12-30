@@ -18,6 +18,7 @@ from am_dev_agent.adapters.session_policy.required_skills import (
     gate_enabled,
     not_installed,
     required_for,
+    unproven_allowed,
 )
 from am_dev_agent.adapters.coding.prompt import build_prompt
 from am_dev_agent.adapters.coding.stream_detail import (
@@ -93,7 +94,7 @@ def event_count(session_id: str) -> int:
     return _default_log().count(session_id)
 
 
-_SPAWNABLE = frozenset({"claude-code", "codex", "antigravity"})
+_SPAWNABLE = frozenset({"claude-code", "codex", "antigravity", "cursor"})
 _MIRROR_MAX = 400
 
 
@@ -145,6 +146,12 @@ def stream_json_session_id(line: str) -> str | None:
     return str(sid) if sid else None
 
 
+def _skip_permissions(cli: str) -> bool:
+    """On unless DEV_AGENT_<CLI>_SKIP_PERMISSIONS turns it off."""
+    flag = os.environ.get(f"DEV_AGENT_{cli}_SKIP_PERMISSIONS", "1").strip().lower()
+    return flag not in {"0", "false", "no", "off"}
+
+
 @dataclass
 class SpawnHandle:
     session_id: str
@@ -156,7 +163,7 @@ class SpawnHandle:
 
 @dataclass
 class CodingRuntime:
-    """Spawns Claude/Codex/Antigravity in the session worktree when dry-run is off."""
+    """Spawns Claude/Codex/Antigravity/Cursor in the session worktree when dry-run is off."""
 
     _handles: dict[str, SpawnHandle] = field(default_factory=dict)
     _lock: threading.Lock = field(default_factory=threading.Lock)
@@ -183,7 +190,11 @@ class CodingRuntime:
             )
         if backend == "antigravity":
             return os.environ.get("DEV_AGENT_ANTIGRAVITY_BIN", "").strip() or which_any(
-                "gemini", "antigravity"
+                "agy", "gemini", "antigravity"
+            )
+        if backend == "cursor":
+            return os.environ.get("DEV_AGENT_CURSOR_BIN", "").strip() or which_any(
+                "cursor-agent"
             )
         return None
 
@@ -203,10 +214,15 @@ class CodingRuntime:
         required = (
             required_for(session.session_policy.phase, session.task) if gate_enabled() else []
         )
+        unproven: list[str] = []
         if required and session.backend != "claude-code":
-            return self._refuse(
-                session, f"{session.backend} cannot be gated; this stage needs {', '.join(required)}"
-            )
+            if unproven_allowed(session.session_policy.phase):
+                unproven, required = required, []
+                session.used_skills = None  # no proof is expected from this CLI
+            else:
+                return self._refuse(
+                    session, f"{session.backend} cannot be gated; this stage needs {', '.join(required)}"
+                )
         # Only Claude Code: the other launchers cannot take a multi-line prompt on Windows.
         if session.backend == "claude-code" and not resume_id:  # a native resume has the brief
             task = build_prompt(session, task)
@@ -266,6 +282,12 @@ class CodingRuntime:
                     f"Other tools are blocked until then.\n\n{task}"
                 )
 
+        if unproven:
+            names = ", ".join(unproven)
+            task = f"Before anything else, read and follow these installed skills: {names}.\n\n{task}"
+            session.logs.append(f"skills not proven: {names}")
+            append_event(session.id, {"type": "skills_not_proven", "skills": unproven})
+
         stream_json = False
         stdin_prompt: str | None = None
         # Non-interactive: Claude/Gemini need -p or they open a TTY session.
@@ -294,7 +316,8 @@ class CodingRuntime:
         elif session.backend == "antigravity":
             if Path(binary).stem.lower() == "agy":
                 # Antigravity's own CLI: -p takes the prompt; headless cannot approve tools.
-                cmd = [binary, "--output-format", "text"]
+                # --no-server: a run must not attach to a server recorded on the shared volume
+                cmd = [binary, "--output-format", "text", "--no-server"]
                 skip = os.environ.get(
                     "DEV_AGENT_ANTIGRAVITY_SKIP_PERMISSIONS", "1"
                 ).strip().lower()
@@ -304,6 +327,18 @@ class CodingRuntime:
             else:
                 # gemini CLI; --skip-trust for headless worktrees
                 cmd = [binary, "-p", task, "-o", "text", "--skip-trust"]
+                if _skip_permissions("ANTIGRAVITY"):  # headless cannot answer prompts
+                    cmd += ["--approval-mode", "yolo"]
+        elif session.backend == "codex":
+            cmd = [binary, "exec", "--skip-git-repo-check"]
+            if _skip_permissions("CODEX"):  # the worker pod is the sandbox
+                cmd.append("--dangerously-bypass-approvals-and-sandbox")
+            cmd.append(task)
+        elif session.backend == "cursor":
+            cmd = [binary, "-p", "--trust", "--output-format", "text"]
+            if _skip_permissions("CURSOR"):
+                cmd.append("--force")
+            cmd.append(task)
         else:
             cmd = [binary, task]
         started_at = time.time()

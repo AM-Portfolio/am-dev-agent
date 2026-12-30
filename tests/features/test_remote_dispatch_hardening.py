@@ -93,7 +93,7 @@ def test_cli_login_volume_is_mounted_only_into_session_jobs(monkeypatch) -> None
         return [v["persistentVolumeClaim"]["claimName"] for v in volumes if "persistentVolumeClaim" in v]
 
     session = session_job_manifest(_session("code-abc123"))
-    assert "cli-home" in claims(session)
+    assert "cli-home-codex" in claims(session)
     mounts = session["spec"]["template"]["spec"]["containers"][0]["volumeMounts"]
     assert {"name": "cli-home", "mountPath": "/home/node"} in mounts
     assert _literal_env(session)["HOME"] == "/home/node"
@@ -101,6 +101,21 @@ def test_cli_login_volume_is_mounted_only_into_session_jobs(monkeypatch) -> None
     assert _literal_env(session)["ENABLE_CLAUDEAI_MCP_SERVERS"] == "false"
     assert "cli-home" not in claims(op_job_manifest("push", "code-abc123"))
     assert "cli-home" not in claims(mirror_job_manifest("am-repo"))
+
+
+def test_each_cli_gets_its_own_login_volume(monkeypatch) -> None:
+    _worker_env(monkeypatch)
+    monkeypatch.setenv("DEV_AGENT_CLI_HOME_PVC", "cli-home")
+
+    def claim(backend):
+        session = _session("code-abc123")
+        session.backend = backend
+        volumes = session_job_manifest(session)["spec"]["template"]["spec"]["volumes"]
+        return next(v["persistentVolumeClaim"]["claimName"] for v in volumes if v["name"] == "cli-home")
+
+    assert claim("claude-code") == "cli-home"
+    assert claim("codex") == "cli-home-codex"
+    assert claim("cursor") == "cli-home-cursor"
 
 
 def test_no_cli_login_volume_unless_configured(monkeypatch) -> None:

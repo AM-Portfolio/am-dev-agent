@@ -7,6 +7,9 @@ Anthropic key) is not touched.
 
 from __future__ import annotations
 
+import ctypes
+import sys
+
 from am_dev_agent.adapters.dispatch.job_manifest import SECRET_KEYS
 
 _NAMES = frozenset(
@@ -44,6 +47,20 @@ def _drop(name: str) -> bool:
     if key in KEEP:
         return False
     return key in _NAMES or key.startswith(_PREFIXES) or key.endswith(_SUFFIXES)
+
+
+_PR_SET_DUMPABLE = 4
+
+
+def hide_process_from_cli() -> bool:
+    """Stop the CLI (same uid) reading this worker's environment or memory through /proc.
+
+    A scrubbed child environment is not enough: the parent still holds the secrets.
+    Linux only; False when it could not be applied.
+    """
+    if not sys.platform.startswith("linux"):
+        return False
+    return ctypes.CDLL(None).prctl(_PR_SET_DUMPABLE, 0, 0, 0, 0) == 0
 
 
 def scrub_cli_env(env: dict[str, str]) -> dict[str, str]:
