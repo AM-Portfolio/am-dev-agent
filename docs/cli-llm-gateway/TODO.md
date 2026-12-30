@@ -106,18 +106,21 @@ Phase A: amctl, dev
 - [x] A2 targeted unit tests (gateway, moved worker code, amctl)
 - [x] Vault and API (2026-12-31, amctl + Vault token from ~/.asrax): `DEV_AGENT_WORKER_IMAGE` set to `…worker:layout-1` (Vault v15; old value `…worker:dev`, rollback = set it back); `DEV_AGENT_CLI_HOME_PVC` = `am-dev-agent-cli-home` verified; `DEV_AGENT_CODING_DRY_RUN` was already 0. API rebuilt from develop + PR #16 (catalog baked in), deployed with amctl as `local-layout-1` (Helm rev 22): start-up says `dry_run=False execution=remote`, health OK
 - [ ] A3 infra stack applied by owner (-target): volumes, RBAC, mirror refresher, login pods at 0
-- [ ] A4 worker image deploys; A5 gateway from its new folder (health, chat on both hosts, 401 without key; gateway now deployed from deploy/gateway with the CI image, 401 checked, chat needs the key) - A4: image `layout-1` built, smoke-tested, pushed; the cluster pull needs the owner to set Vault `DEV_AGENT_WORKER_IMAGE`. A5: both hosts 401 without key; chat with the key not run.
+- [x] A4 worker image deploys (2026-12-31): image `layout-1` pushed; Vault `DEV_AGENT_WORKER_IMAGE` now points to it; a real session Job pulled it (no ImagePullBackOff) and mounted the shared `am-dev-agent-cli-home` at `/home/node` and the mirror at `/mirror`
+- [ ] A5 gateway from its new folder: both hosts 401 without key; chat with the real key not run (owner has the key)
 - [ ] A6 gateway sees only cursor + antigravity logins, no skills/MCP
 - [ ] A7 login pod: `am ai sync` + `check-mcp-skills.sh` per CLI
 - [ ] A8 logins survive restarts
-- [ ] A9 worker session end to end on each CLI; A10 resume and lease
+- [ ] A9 worker session end to end on each CLI. Cursor plan phase DONE (session `code-f801dca0195f`, 2026-12-31): Job ran 87 s, exit 0, Job pod Completed, status `coding_done`, plan PLAN.md + TODO.md pushed to branch `feature/a9-cursor-smoke-throwaway` (throwaway, not merged; delete only with the owner's yes). Not run yet: antigravity, claude, codex; the code phase (needs plan approval). Notes: the mirror was ~3.5 days old and read-only for the worker, so it logged a lock-file permission error and used the stale mirror; the worker image has no `temporalio` (stub warning).
+- [ ] A10 resume and lease (kill a Job mid-run, restart the same session, second session on the same repo)
 - [ ] A11 Vault restore on an empty scratch volume (owner approves first)
 - [ ] A12 dev agent uses gateway and worker together
 Phase B: GitHub workflows, build and push only (no GitHub deploy)
 - [x] Owner: give `am-dev-agent` Write under Manage Actions access on the ghcr packages (done 2026-12-31; CI push works)
 - [x] B1 CI builds and pushes the worker and gateway images (run 52830437442 and gateway run 52834767882; the gateway job now also checks the CLIs). The API image still goes through the shared pipeline and was not run on this branch
 - [x] B2 gateway to dev with amctl from the CI image (revision 12, self-test ok both CLIs, public hosts 401). Not verified: a chat with the real key (owner)
-- [ ] B3 worker CI image: owner sets Vault `DEV_AGENT_WORKER_IMAGE`; one A9 run
+- [ ] B3 worker CI image: Vault `DEV_AGENT_WORKER_IMAGE` is set (laptop-built `layout-1`); still to do: point it at a CI tag (`ci-<sha7>`) and re-run one A9 session
+- [ ] Mirror CronJob `am-dev-agent-mirror-refresh` is still suspended: amctl cannot patch CronJobs and it is not Helm-managed. Owner runs `kubectl patch cronjob am-dev-agent-mirror-refresh -n am-apps-dev -p '{"spec":{"suspend":false}}'`, or approves a reviewed amctl change
 - [ ] B4 login-pod job with amctl checkout (or laptop fallback)
 - [x] B5 no secrets in CI logs (runs 52830437442 and 52834767882: 0 secret-like lines); `direct-deploy.yml` unchanged
 - [ ] B6 owner merges after B1-B5; rerun from `main`
