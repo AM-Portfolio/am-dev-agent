@@ -76,3 +76,17 @@ def test_ci_stops_when_the_changed_file_diff_fails_and_probes_the_amctl_token() 
     assert "exit 1" in text.split("if ! files=")[1].split("fi")[0]
     # the login-image job checks read access to amctl, not just that the secret is set
     assert "gh api repos/AM-Portfolio/amctl --silent" in text
+
+
+def test_session_jobs_start_with_am_and_do_not_repeat_code() -> None:
+    from types import SimpleNamespace
+
+    from am_dev_agent.adapters.dispatch.job_manifest import job_name, session_job_name
+
+    def named(backend: str, sid: str, resumes: int = 0) -> str:
+        return session_job_name(SimpleNamespace(id=sid, backend=backend, resume_count=resumes))
+
+    assert named("cursor", "code-f801dca0195f") == "am-dev-agent-cursor-f801dca0195f"
+    assert named("claude-code", "code-6549b6405348") == "am-dev-agent-claude-code-6549b6405348"
+    assert named("codex", "code-8f3159dace1d", 2) == "am-dev-agent-codex-8f3159dace1d-r2"
+    assert job_name("am-dev-agent-mirror", "am-x") == "am-dev-agent-mirror-am-x"

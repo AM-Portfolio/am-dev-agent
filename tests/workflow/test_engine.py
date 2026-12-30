@@ -272,3 +272,25 @@ def test_first_pr_url_stamps_pr_opened_at_once(engine, item):
 def test_a_pr_the_item_already_had_is_not_dated_now(engine, item):
     old = replace(item, pr_url="u")  # opened before dates were recorded
     assert engine.record(old, "plan", GOOD, session_id="s1").pr_opened_at is None
+
+
+CLI_FAILED = replace(
+    GOOD,
+    plan_result={"source": "fallback", "status": "failed", "plan": {"todo": [], "files": []}},
+)
+
+
+def test_a_cli_that_failed_to_run_is_not_retried(engine, item):
+    # "Not logged in": a second Job would fail the same way, so the stage is blocked after one run
+    item = engine.record(item, "plan", CLI_FAILED, session_id="s-plan-1")
+    st = item.stages["plan"]
+    assert [f.code for f in st.failures] == ["cli_failed"]
+    action = engine.next_action(item)
+    assert isinstance(action, Blocked) and action.stage == "plan" and "cli_failed" in action.reason
+
+
+def test_a_plan_without_tasks_is_still_retried_once(engine, item):
+    empty = replace(GOOD, plan_result={"plan": {"todo": []}})
+    item = engine.record(item, "plan", empty, session_id="s-plan-1")
+    assert [f.code for f in item.stages["plan"].failures] == ["no_todo"]
+    assert isinstance(engine.next_action(item), Launch)

@@ -423,7 +423,7 @@ def test_dispatch_loop_takes_the_lease_with_a_worker_owner(tmp_path) -> None:
     disp = _Dispatcher()
     assert dispatch_loop.run_once(queue, lease, store, disp, _Source()) == 1
     got = store.get("s1")
-    assert got.worker_id == "dev-agent-codex-s1-r1"  # the Job name (starts with the CLI): one owner per run
+    assert got.worker_id == "am-dev-agent-codex-s1-r1"  # the Job name (starts with the CLI): one owner per run
     assert disp.launched[0].worker_id == got.worker_id
     (rec,) = lease.occupants("am-x")
     assert rec.session_id == "s1" and rec.owner == got.worker_id
