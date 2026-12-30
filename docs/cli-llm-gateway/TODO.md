@@ -118,6 +118,6 @@ Phase B: GitHub workflows, build and push only (no GitHub deploy)
 - [x] B2 gateway to dev with amctl from the CI image (revision 12, self-test ok both CLIs, public hosts 401). Not verified: a chat with the real key (owner)
 - [ ] B3 worker CI image: owner sets Vault `DEV_AGENT_WORKER_IMAGE`; one A9 run
 - [ ] B4 login-pod job with amctl checkout (or laptop fallback)
-- [ ] B5 no secrets in CI logs; `direct-deploy.yml` unchanged
+- [x] B5 no secrets in CI logs (runs 52830437442 and 52834767882: 0 secret-like lines); `direct-deploy.yml` unchanged
 - [ ] B6 owner merges after B1-B5; rerun from `main`
 - [ ] REPORT.md only after the rows above are run
