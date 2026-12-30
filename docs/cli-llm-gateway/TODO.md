@@ -111,7 +111,8 @@ Phase A: amctl, dev
 - [ ] A6 gateway sees only cursor + antigravity logins, no skills/MCP
 - [ ] A7 login pod: `am ai sync` + `check-mcp-skills.sh` per CLI
 - [ ] A8 logins survive restarts
-- [ ] A9 worker session end to end on each CLI. Cursor plan phase DONE (session `code-f801dca0195f`, 2026-12-31): Job ran 87 s, exit 0, Job pod Completed, status `coding_done`, plan PLAN.md + TODO.md pushed to branch `feature/a9-cursor-smoke-throwaway` (throwaway, not merged; delete only with the owner's yes). Not run yet: antigravity, claude, codex; the code phase (needs plan approval). Notes: the mirror was ~3.5 days old and read-only for the worker, so it logged a lock-file permission error and used the stale mirror; the worker image has no `temporalio` (stub warning).
+- [ ] A9 worker session end to end on each CLI. Cursor plan phase DONE (session `code-f801dca0195f`, 2026-12-31): Job ran 87 s, exit 0, Job pod Completed, status `coding_done`, plan PLAN.md + TODO.md pushed to branch `feature/a9-cursor-smoke-throwaway` (throwaway, not merged; delete only with the owner's yes). Not run yet: antigravity, claude, codex. Cursor code phase is WAITING for a person to approve the plan in Jarvis or the API as an approver: the MCP approve call is refused on purpose ("design approval needs a person"), so I did not work around it. Notes: the mirror was ~3.5 days old and read-only for the worker, so it logged a lock-file permission error and used the stale mirror; the worker image has no `temporalio` (stub warning).
+- [ ] Owner: approve plan of session `code-f801dca0195f` (Jarvis or API approver), then tell me to run the Cursor code phase and check the one-line README diff
 - [ ] A10 resume and lease (kill a Job mid-run, restart the same session, second session on the same repo)
 - [ ] A11 Vault restore on an empty scratch volume (owner approves first)
 - [ ] A12 dev agent uses gateway and worker together
