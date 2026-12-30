@@ -61,7 +61,7 @@ from am_dev_agent.adapters.workflow.service import (
 )
 from am_dev_agent.shared.errors import ConflictError
 from am_dev_agent.shared.logging_setup import get_logger
-from am_dev_agent.worker.cli_env import scrub_cli_env
+from am_dev_agent.worker.cli_env import hide_process_from_cli, scrub_cli_env
 from am_dev_agent.worker.event_spool import DEFAULT_MAX_PENDING, EventSpool
 from am_dev_agent.worker.heartbeat import Every, Heartbeat, start_daemon, start_thread
 from am_dev_agent.worker.workspace import (
@@ -917,6 +917,8 @@ def main(argv: list[str] | None = None) -> int:
 
     dotenv_load.load_dotenv_once()
     configure_logging("worker")
+    if sys.platform.startswith("linux") and not hide_process_from_cli():
+        log.warning("worker process is readable by the CLI: prctl failed")
     try:
         deps = build_worker_deps()
     except Exception:  # noqa: BLE001

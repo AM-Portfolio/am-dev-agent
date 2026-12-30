@@ -75,7 +75,7 @@ def _session(sid: str = "code-abc123", status: str = "queued") -> CodingSession:
 
 
 _LAUNCHES = {
-    "session": (lambda d: d.launch(_session()), "dev-agent-code-abc123"),
+    "session": (lambda d: d.launch(_session()), "dev-agent-codex-code-abc123"),
     "op": (lambda d: d.launch_op("rebase", "code-abc123", 2), "dev-agent-op-rebase-code-abc123-a2"),
     "mirror": (lambda d: d.launch_mirror("am-x"), "dev-agent-mirror-am-x"),
 }
@@ -116,7 +116,7 @@ def test_failing_delete_is_retryable_and_logs_no_body(caplog) -> None:
     k8s = FakeK8s(delete_fails=True)
     disp = k8s.dispatcher()
     disp.launch(_session())
-    k8s.finish("dev-agent-code-abc123", {"failed": 1})
+    k8s.finish("dev-agent-codex-code-abc123", {"failed": 1})
     caplog.set_level(logging.DEBUG)
     with pytest.raises(JobLaunchError) as info:
         disp.launch(_session())

@@ -13,12 +13,14 @@ from am_dev_agent.adapters.session_policy.required_skills import (
     gate_enabled,
     missing_after,
     required_for,
+    unproven_allowed,
 )
 from am_dev_agent.adapters.change_tracker.tracker import ChangeTracker
 from am_dev_agent.adapters.coding.antigravity import AntigravityAdapter
 from am_dev_agent.adapters.coding.base import CodingBackendAdapter, CodingSession
 from am_dev_agent.adapters.coding.claude_code import ClaudeCodeAdapter
 from am_dev_agent.adapters.coding.codex import CodexAdapter
+from am_dev_agent.adapters.coding.cursor import CursorAdapter
 from am_dev_agent.adapters.coding.hermes import HermesAdapter
 from am_dev_agent.adapters.coding.openhands import OpenHandsAdapter
 from am_dev_agent.adapters.coding.checkpoint import build_handoff, read_checkpoint, wip_commit
@@ -169,6 +171,7 @@ class CodingBackendRegistry:
             AntigravityAdapter(),
             OpenHandsAdapter(),
             HermesAdapter(),
+            CursorAdapter(),
         ]:
             self._adapters[adapter.backend_id] = adapter
 
@@ -1112,7 +1115,7 @@ class CodingBackendRegistry:
         # refuse before switching, or the paused session ends up failed for good
         if target != "claude-code" and gate_enabled() and required_for(
             session.session_policy.phase, session.task
-        ):
+        ) and not unproven_allowed(session.session_policy.phase):
             raise BadRequestError(f"backend {target} cannot be gated; resume on claude-code")
         if (
             execution_mode() != "remote"  # remote: a pod path; the worker re-prepares the branch
