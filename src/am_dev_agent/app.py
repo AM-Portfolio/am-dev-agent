@@ -20,6 +20,7 @@ from am_dev_agent.features import (
     controls,
     coordination,
     health,
+    llm_gateway,
     merge,
     metrics,
     ownership,
@@ -113,6 +114,7 @@ def create_app(
         app.state.dispatch_thread = dispatch_thread  # started/stopped by _lifespan
     for feature in (
         health,
+        llm_gateway,
         backends,
         controls,
         sessions,

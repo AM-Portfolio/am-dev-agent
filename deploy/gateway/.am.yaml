@@ -1,0 +1,17 @@
+name: am-dev-agent-llm-gateway
+release: am-dev-agent-llm-gateway
+image: ghcr.io/am-portfolio/am-dev-agent/am-dev-agent-llm-gateway
+kind: service
+runtime: python
+language: python
+dockerfile: ../llm-gateway.Dockerfile
+context: ../..
+notes: Turns the signed-in coding CLIs (Cursor, Antigravity) into one OpenAI-style endpoint for LiteLLM. Dev only. See docs/cli-llm-gateway/DEPLOY.md.
+github:
+  repo: AM-Portfolio/am-dev-agent
+  deploy_workflow: direct-deploy.yml
+  service: am-dev-agent-llm-gateway
+  ref: master
+deploy:
+  via: helm
+  rebuild: never
