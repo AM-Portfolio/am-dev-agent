@@ -1,7 +1,8 @@
-# Dev CLI login pods, one per CLI, each with its own login volume. A session Job mounts only its CLI's volume
-# (DEV_AGENT_CLI_HOME_PVC for Claude Code, <that name>-<cli> for the others). No secrets here.
+# Dev CLI login pods, one per CLI, all on the one shared login volume (am-dev-agent-cli-home), as in live dev.
+# A session Job mounts that same volume (DEV_AGENT_CLI_HOME_PVC); every run can therefore read every CLI's login,
+# so use accounts made for this. Per-CLI volumes (<name>-<cli>) exist only as an opt-in:
+# DEV_AGENT_CLI_HOME_PER_CLI=1 plus empty volumes with the logins copied over. No secrets here.
 # Sign in: see docs/worker-clis/LOGINS.md
-# Apply only together with an API built from this branch: an older API mounts just am-dev-agent-cli-home.
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
@@ -13,42 +14,6 @@ spec:
   resources:
     requests:
       storage: 5Gi
----
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  name: am-dev-agent-cli-home-codex
-  namespace: am-apps-dev
-spec:
-  accessModes:
-  - ReadWriteOnce
-  resources:
-    requests:
-      storage: 2Gi
----
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  name: am-dev-agent-cli-home-antigravity
-  namespace: am-apps-dev
-spec:
-  accessModes:
-  - ReadWriteOnce
-  resources:
-    requests:
-      storage: 2Gi
----
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  name: am-dev-agent-cli-home-cursor
-  namespace: am-apps-dev
-spec:
-  accessModes:
-  - ReadWriteOnce
-  resources:
-    requests:
-      storage: 2Gi
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -163,7 +128,7 @@ spec:
       volumes:
       - name: home
         persistentVolumeClaim:
-          claimName: am-dev-agent-cli-home-codex
+          claimName: am-dev-agent-cli-home
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -220,7 +185,7 @@ spec:
       volumes:
       - name: home
         persistentVolumeClaim:
-          claimName: am-dev-agent-cli-home-antigravity
+          claimName: am-dev-agent-cli-home
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -277,4 +242,4 @@ spec:
       volumes:
       - name: home
         persistentVolumeClaim:
-          claimName: am-dev-agent-cli-home-cursor
+          claimName: am-dev-agent-cli-home

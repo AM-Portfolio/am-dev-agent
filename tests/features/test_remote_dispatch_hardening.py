@@ -93,7 +93,7 @@ def test_cli_login_volume_is_mounted_only_into_session_jobs(monkeypatch) -> None
         return [v["persistentVolumeClaim"]["claimName"] for v in volumes if "persistentVolumeClaim" in v]
 
     session = session_job_manifest(_session("code-abc123"))
-    assert "cli-home-codex" in claims(session)
+    assert "cli-home" in claims(session)  # one shared volume by default
     mounts = session["spec"]["template"]["spec"]["containers"][0]["volumeMounts"]
     assert {"name": "cli-home", "mountPath": "/home/node"} in mounts
     assert _literal_env(session)["HOME"] == "/home/node"
@@ -103,19 +103,29 @@ def test_cli_login_volume_is_mounted_only_into_session_jobs(monkeypatch) -> None
     assert "cli-home" not in claims(mirror_job_manifest("am-repo"))
 
 
-def test_each_cli_gets_its_own_login_volume(monkeypatch) -> None:
+def _claim(backend):
+    session = _session("code-abc123")
+    session.backend = backend
+    volumes = session_job_manifest(session)["spec"]["template"]["spec"]["volumes"]
+    return next(v["persistentVolumeClaim"]["claimName"] for v in volumes if v["name"] == "cli-home")
+
+
+def test_every_cli_shares_the_login_volume_by_default(monkeypatch) -> None:
     _worker_env(monkeypatch)
     monkeypatch.setenv("DEV_AGENT_CLI_HOME_PVC", "cli-home")
+    monkeypatch.delenv("DEV_AGENT_CLI_HOME_PER_CLI", raising=False)
+    # live dev has the one volume; asking for <name>-<cli> would leave the Job Pending
+    assert {_claim(b) for b in ("claude-code", "codex", "cursor", "antigravity")} == {"cli-home"}
 
-    def claim(backend):
-        session = _session("code-abc123")
-        session.backend = backend
-        volumes = session_job_manifest(session)["spec"]["template"]["spec"]["volumes"]
-        return next(v["persistentVolumeClaim"]["claimName"] for v in volumes if v["name"] == "cli-home")
 
-    assert claim("claude-code") == "cli-home"
-    assert claim("codex") == "cli-home-codex"
-    assert claim("cursor") == "cli-home-cursor"
+def test_each_cli_gets_its_own_login_volume_when_asked(monkeypatch) -> None:
+    _worker_env(monkeypatch)
+    monkeypatch.setenv("DEV_AGENT_CLI_HOME_PVC", "cli-home")
+    monkeypatch.setenv("DEV_AGENT_CLI_HOME_PER_CLI", "1")
+
+    assert _claim("claude-code") == "cli-home"
+    assert _claim("codex") == "cli-home-codex"
+    assert _claim("cursor") == "cli-home-cursor"
 
 
 def test_no_cli_login_volume_unless_configured(monkeypatch) -> None:

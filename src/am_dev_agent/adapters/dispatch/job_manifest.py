@@ -14,6 +14,7 @@ from typing import Any
 
 from am_dev_agent.adapters.coding.op_marker import OP_JOB_DEADLINE_SEC
 from am_dev_agent.shared.config import (
+    cli_home_per_cli,
     env,
     mirror_pvc,
     worker_image,
@@ -174,15 +175,16 @@ def _run_as_cli_user(manifest: dict[str, Any]) -> None:
 
 
 def _mount_cli_home(manifest: dict[str, Any], backend: str) -> None:
-    """The volume holding this CLI's own login (deploy/dev-cli-worker.yaml), when configured.
+    """The volume holding the CLI logins (deploy/dev-cli-worker.yaml), when configured.
 
-    One volume per CLI, so a run cannot read another CLI's login. Claude keeps the
+    One shared volume by default, as in live dev. With DEV_AGENT_CLI_HOME_PER_CLI each CLI
+    gets its own (<name>-<cli>), so a run cannot read another CLI's login; Claude keeps the
     configured name, where its login already is.
     """
     claim = env("DEV_AGENT_CLI_HOME_PVC")
     if not claim:
         return
-    if backend != "claude-code":
+    if cli_home_per_cli() and backend != "claude-code":
         claim = f"{claim}-{backend}"
     spec = manifest["spec"]["template"]["spec"]
     spec["volumes"].append({"name": "cli-home", "persistentVolumeClaim": {"claimName": claim}})
