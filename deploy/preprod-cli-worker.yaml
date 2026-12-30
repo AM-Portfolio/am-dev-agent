@@ -42,6 +42,10 @@ spec:
             - {name: DEV_AGENT_ENABLED_BACKENDS, value: "antigravity"}
             - {name: DEV_AGENT_ANTIGRAVITY_BIN, value: /home/node/.local/bin/agy}
             - {name: DEV_AGENT_MCP_HUB_ENABLED, value: "0"}
+            # Workspace volume (preprod-workspace.yaml). Clone repos into /workspace/repos/<repo> by hand.
+            - {name: DEV_AGENT_WORKSPACE_ROOT, value: /workspace/repos}
+            - {name: DEV_AGENT_CACHE_DIR, value: /workspace/cache}
+            - {name: DEV_AGENT_DISK_WATERMARK_MB, value: "10240"}
           command: ["/bin/sh", "-c"]
           args:
             - |
@@ -58,6 +62,9 @@ spec:
             limits: {cpu: "1", memory: 1Gi}
           volumeMounts:
             - {name: home, mountPath: /home/node}
+            - {name: workspace, mountPath: /workspace}
       volumes:
         - name: home
           persistentVolumeClaim: {claimName: am-dev-agent-cli-home}
+        - name: workspace
+          persistentVolumeClaim: {claimName: am-dev-agent-workspace}

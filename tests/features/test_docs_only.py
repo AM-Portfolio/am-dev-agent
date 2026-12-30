@@ -116,8 +116,8 @@ def test_local_exit_pushes_only_docs(coding, repo):
     ({"phase": "review"}, None, True),
     ({"phase": "plan"}, None, True),
     ({"phase": "plan"}, "human:owner", True),
-    ({"phase": "review"}, "human:owner", False),
-    ({"phase": "implement"}, "human:owner", False),
+    ({"phase": "review", "approver": True}, "human:owner", False),
+    ({"phase": "implement", "approver": True}, "human:owner", False),
 ])
 def test_which_sessions_are_limited_to_docs(coding, kwargs, approved, docs_only):
     reg, work_store = coding

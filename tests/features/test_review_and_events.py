@@ -116,6 +116,28 @@ def test_queue_rejects_when_full(tmp_path) -> None:
         q.admit("b")
 
 
+def test_prompt_endpoint_preview_and_404(tmp_path) -> None:
+    client, _coding = _client(tmp_path)
+    t1 = client.post(
+        "/api/v1/dev-agent/sessions",
+        headers=_hdr("u1", "jarvis-operator"),
+        json={"backend": "claude-code", "task": "review the diff", "repo": "demo-repo", "phase": "review"},
+    ).json()["item"]
+    res = client.get(
+        f"/api/v1/dev-agent/sessions/{t1['id']}/prompt", headers=_hdr("u1", "jarvis-viewer")
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["sent"] is False  # dry run: preview of what a spawn would send
+    assert "## Skill routing (mandatory)" in body["prompt"]
+    assert "## Output contract (review)" in body["prompt"]
+    assert body["prompt"].endswith("## Task\nreview the diff")
+    missing = client.get(
+        "/api/v1/dev-agent/sessions/code-nope/prompt", headers=_hdr("u1", "jarvis-viewer")
+    )
+    assert missing.status_code == 404
+
+
 def test_sse_endpoint_streams_events_and_keepalive_in_fs_mode(tmp_path, monkeypatch) -> None:
     from am_dev_agent.adapters.coding.runtime import append_event, configure_event_log
 

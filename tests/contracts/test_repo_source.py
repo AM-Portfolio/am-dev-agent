@@ -553,6 +553,53 @@ def test_refresher_cli_all_continues_past_failures(remotes, tmp_path, monkeypatc
     assert main(["--repo", "good"]) == 0
 
 
+def _leftover_mirror(root: Path, name: str) -> Path:
+    """An empty bare mirror with no refs, as a failed first refresh used to leave it."""
+    root.mkdir(parents=True, exist_ok=True)
+    _git(root, "init", "-q", "--bare", f"{name}.git")
+    return root / f"{name}.git"
+
+
+def test_failed_first_refresh_leaves_no_mirror(remotes, tmp_path):
+    src = MirrorRepoSource(root=tmp_path / "mirrors", base_url=remotes.as_uri())
+    with pytest.raises(BadRequestError):
+        src.refresh("gone")
+    assert not src.mirror_path("gone").exists()
+
+
+def test_failed_refresh_keeps_a_mirror_that_has_refs(remotes, tmp_path):
+    Upstream(remotes, "demo")
+    src = MirrorRepoSource(root=tmp_path / "mirrors", base_url=remotes.as_uri())
+    src.refresh("demo")
+    (remotes / "demo.git").rename(remotes / "moved.git")
+    with pytest.raises(BadRequestError):
+        src.refresh("demo")
+    assert src.has("demo")
+
+
+def test_refresher_cli_all_removes_leftover_mirror_and_passes(remotes, tmp_path, monkeypatch):
+    from am_dev_agent.mirror.__main__ import main
+
+    Upstream(remotes, "good")
+    leftover = _leftover_mirror(tmp_path / "mirrors", "gone")
+    monkeypatch.setenv("DEV_AGENT_MIRROR_ROOT", str(tmp_path / "mirrors"))
+    monkeypatch.setenv("DEV_AGENT_GIT_BASE_URL", remotes.as_uri())
+    monkeypatch.setenv("DEV_AGENT_MIRROR_REPOS", "good")
+    assert main(["--all"]) == 0
+    assert not leftover.exists()
+
+
+@pytest.mark.parametrize("argv", [["--repo", "gone"], ["--all", "--repo", "gone"], ["--all"]])
+def test_refresher_cli_named_missing_repo_still_fails(remotes, tmp_path, monkeypatch, argv):
+    from am_dev_agent.mirror.__main__ import main
+
+    _leftover_mirror(tmp_path / "mirrors", "gone")
+    monkeypatch.setenv("DEV_AGENT_MIRROR_ROOT", str(tmp_path / "mirrors"))
+    monkeypatch.setenv("DEV_AGENT_GIT_BASE_URL", remotes.as_uri())
+    monkeypatch.setenv("DEV_AGENT_MIRROR_REPOS", "gone" if argv == ["--all"] else "")
+    assert main(argv) == 1
+
+
 def test_refresher_cli_missing_at_file_exits_nonzero(tmp_path, monkeypatch, remotes, caplog):
     from am_dev_agent.mirror.__main__ import main
 

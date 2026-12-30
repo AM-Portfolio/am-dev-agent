@@ -35,6 +35,7 @@ def test_backends_hub_only_policy() -> None:
         "antigravity",
         "openhands",
         "hermes",
+        "cursor",
     }
     for item in r.json()["items"]:
         assert item["policy"]["mcp"] == "hub-only"

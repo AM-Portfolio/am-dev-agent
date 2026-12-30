@@ -115,6 +115,12 @@ def format_failure_addendum(stage: Stage, failures: tuple[Any, ...]) -> str:
     )
 
 
+def _withdrawn(approvals: list[dict]) -> list[dict]:
+    """A copy of `approvals` with every open one dated as withdrawn."""
+    now = time.time()
+    return [a if a["withdrawn_at"] is not None else {**a, "withdrawn_at": now} for a in approvals]
+
+
 def advance_work_item(
     work_id: str,
     finished_session_id: str,
@@ -204,6 +210,7 @@ def retrigger_stage(
             updated_at=time.time(),
             # A new plan is a new design: it needs a new approval.
             plan_approved_by=None if typed_stage == "plan" else item.plan_approved_by,
+            approvals=_withdrawn(item.approvals) if typed_stage == "plan" else item.approvals,
         )
         try:
             saved = work_store.put(candidate)
@@ -267,7 +274,8 @@ def approve_plan(
             launch_stage(saved, action)
         except Exception:
             # Nothing started: take the approval back so the person can approve again.
-            _restore(work_store, work_id, lambda it: replace(it, plan_approved_by=None))
+            _restore(work_store, work_id, lambda it: replace(
+                it, plan_approved_by=None, approvals=_withdrawn(it.approvals)))
             raise
     return saved
 

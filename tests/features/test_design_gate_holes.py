@@ -99,13 +99,13 @@ def test_failed_launch_leaves_the_design_approvable(world, monkeypatch):  # noqa
     assert _phases(reg) == ["implement", "plan"]
 
 
-def test_second_cliq_click_launches_nothing(world):  # noqa: F811
+def test_cliq_click_after_approval_launches_nothing(world):  # noqa: F811
     from am_dev_agent.adapters.notifications import sign_action_token
 
     client, reg, plan, _ = world
     url = (f"/api/v1/dev-agent/sessions/{plan.id}/action?decision=approve"
            f"&token={sign_action_token(plan.id, 'approve')}")
-    client.post(url)
+    client.post(f"/api/v1/dev-agent/sessions/{plan.id}/approve", headers=_auth("alice"))
     for s in reg.store.list(limit=20):
         reg.store.patch(s.id, {"status": "completed"})
     again = client.post(url)
@@ -192,7 +192,8 @@ def test_work_already_past_implement_is_not_stuck(coding, implement):
     _paused(reg, item.id, "test")
     assert reg.resume_session("code-old").status == "queued"
     reg.cancel_session("code-old")
-    assert _start(reg, phase="test", slug="old", work_id=item.id).session_policy.phase == "test"
+    s = _start(reg, phase="test", slug="old", work_id=item.id, approver=True)
+    assert s.session_policy.phase == "test"
 
 
 def test_an_old_approval_link_cannot_approve_a_newer_design(world):  # noqa: F811

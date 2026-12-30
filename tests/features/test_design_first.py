@@ -49,14 +49,15 @@ def test_read_and_plan_requests_are_unchanged(coding, phase):
 def test_approved_work_runs_implement(coding):
     reg, work_store = coding
     item = _item(work_store, "ok", approved="human:owner")
-    s = _start(reg, phase="implement", work_id=item.id, slug="ok")
+    s = _start(reg, phase="implement", work_id=item.id, slug="ok", approver=True)
     assert s.session_policy.phase == "implement"
 
 
 def test_skipped_plan_runs_implement(coding):
     reg, work_store = coding
     _item(work_store, "skipped", plan="skipped")
-    assert _start(reg, phase="implement", slug="skipped").session_policy.phase == "implement"
+    s = _start(reg, phase="implement", slug="skipped", approver=True)
+    assert s.session_policy.phase == "implement"
 
 
 def test_implement_is_refused_while_the_design_waits(coding):

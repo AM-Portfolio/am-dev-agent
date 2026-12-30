@@ -141,6 +141,16 @@ class MirrorRepoSource:
         path = self.mirror_path(repo)
         return (path / "HEAD").is_file() and (path / STAMP).is_file()
 
+    def is_empty(self, repo: str) -> bool:
+        """A mirror on disk that never completed a refresh and holds no refs."""
+        return (self.mirror_path(repo) / "HEAD").is_file() and self._holds_nothing(repo)
+
+    def _holds_nothing(self, repo: str) -> bool:
+        path = self.mirror_path(repo)
+        if (path / STAMP).is_file():
+            return False
+        return not self.git.run(["for-each-ref", "--count=1"], cwd=path, check=False)
+
     def age_sec(self, repo: str) -> float | None:
         try:
             stamp = float((self.mirror_path(repo) / STAMP).read_text(encoding="utf-8").strip())
@@ -182,7 +192,21 @@ class MirrorRepoSource:
         log.info("mirror create path=%s", path)
 
     def _refresh_locked(self, repo: str) -> str:
-        """Refresh; the caller holds mirror_lock for this repo."""
+        """Refresh; the caller holds mirror_lock for this repo. A failure never leaves
+        an empty mirror behind."""
+        try:
+            return self._fetch_locked(repo)
+        except Exception:
+            path = self.mirror_path(repo)
+            try:
+                if path.is_dir() and self._holds_nothing(repo):
+                    remove_tree(path)
+                    log.info("mirror removed empty path=%s", path)
+            except Exception:  # the refresh error is the one to report
+                log.warning("could not remove empty mirror path=%s", path, exc_info=True)
+            raise
+
+    def _fetch_locked(self, repo: str) -> str:
         path = self.mirror_path(repo)
         url = remote_url(self.base_url, repo)
         started = time.monotonic()

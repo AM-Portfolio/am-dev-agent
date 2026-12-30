@@ -58,6 +58,10 @@ def _pending_from_dict(data: dict[str, Any] | None) -> PendingPrompt | None:
     )
 
 
+def _optional(data: dict[str, Any], key: str, kind: type) -> Any:
+    return kind(data[key]) if data.get(key) is not None else None
+
+
 def session_from_dict(data: dict[str, Any]) -> CodingSession:
     from am_dev_agent.adapters.coding.base import CodingSession
 
@@ -117,6 +121,19 @@ def session_from_dict(data: dict[str, Any]) -> CodingSession:
         diff_stats=dict(data.get("diff_stats") or {}),
         work_summary=str(data.get("work_summary") or ""),
         decisions=list(data.get("decisions") or []),
+        stage=data.get("stage"),
+        started_at=_optional(data, "started_at", float),
+        finished_at=_optional(data, "finished_at", float),
+        verdict=str(data.get("verdict") or "not_judged"),
+        failure_codes=list(data.get("failure_codes") or []),
+        cost_usd=_optional(data, "cost_usd", float),
+        turns=_optional(data, "turns", int),
+        duration_ms=_optional(data, "duration_ms", int),
+        cost_partial=bool(data.get("cost_partial")),
+        source=data.get("source"),
+        follow_up=bool(data.get("follow_up")),
+        rerun_asked=bool(data.get("rerun_asked")),
+        pr_opened_at=_optional(data, "pr_opened_at", float),
         version=int(data.get("version") or 0),
     )
 
@@ -184,5 +201,18 @@ def session_to_dict(session: CodingSession) -> dict[str, Any]:
         "diff_stats": dict(session.diff_stats),
         "work_summary": session.work_summary,
         "decisions": list(session.decisions),
+        "stage": session.stage,
+        "started_at": session.started_at,
+        "finished_at": session.finished_at,
+        "verdict": session.verdict,
+        "failure_codes": list(session.failure_codes),
+        "cost_usd": session.cost_usd,
+        "turns": session.turns,
+        "duration_ms": session.duration_ms,
+        "cost_partial": session.cost_partial,
+        "source": session.source,
+        "follow_up": session.follow_up,
+        "rerun_asked": session.rerun_asked,
+        "pr_opened_at": session.pr_opened_at,
         "version": session.version,
     }

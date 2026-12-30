@@ -1,0 +1,9 @@
+# env var -> Vault key (no secret values in git).
+# Bearer key: Vault key LLM_GATEWAY_KEY (random, 32+ chars) at apps/data/dev/services/am-dev-agent.
+# Do not use DEV_AGENT_WORKER_SECRET: that holds a Kubernetes Secret name, not a password.
+vault:
+  enabled: true
+  secretPaths:
+    gateway:
+      mappings:
+        DEV_AGENT_GATEWAY_KEY: "LLM_GATEWAY_KEY"

@@ -68,6 +68,19 @@ class CodingSession:
     diff_stats: dict[str, Any] = field(default_factory=dict)
     work_summary: str = ""
     decisions: list[dict[str, Any]] = field(default_factory=list)  # one per answered question
+    stage: str | None = None
+    started_at: float | None = None  # first CLI start
+    finished_at: float | None = None  # stamped once by the store (patching.stamp_finished)
+    verdict: str = "not_judged"
+    failure_codes: list[str] = field(default_factory=list)
+    cost_usd: float | None = None
+    turns: int | None = None
+    duration_ms: int | None = None
+    cost_partial: bool = False
+    source: str | None = None  # None: a row written before run metrics
+    follow_up: bool = False
+    rerun_asked: bool = False
+    pr_opened_at: float | None = None
     version: int = 0  # bumped by the store on every write (optimistic concurrency)
 
     def to_dict(self) -> dict[str, Any]:
@@ -122,6 +135,15 @@ class CodingSession:
             "diffStats": self.diff_stats,
             "workSummary": self.work_summary,
             "decisions": list(self.decisions),
+            "stage": self.stage,
+            "startedAt": self.started_at,
+            "finishedAt": self.finished_at,
+            "verdict": self.verdict,
+            "failureCodes": list(self.failure_codes),
+            "costUsd": self.cost_usd,
+            "costPartial": self.cost_partial,
+            "turns": self.turns,
+            "durationMs": self.duration_ms,
         }
 
 
@@ -140,6 +162,7 @@ class CodingBackendAdapter(Protocol):
         repo: str | None = None,
         store: MemorySessionStore,
         session_id: str | None = None,
+        **facts: Any,  # stage, source, follow_up, rerun_asked: see start_local_session
     ) -> CodingSession: ...
 
 
@@ -161,6 +184,10 @@ def start_local_session(
     available: bool,
     probe_note: str,
     session_id: str | None = None,
+    stage: str | None = None,
+    source: str | None = None,
+    follow_up: bool = False,
+    rerun_asked: bool = False,
 ) -> CodingSession:
     now = time.time()
     if not available:
@@ -198,5 +225,9 @@ def start_local_session(
         logs=logs,
         available=available,
         error=None if available else "backend_unavailable",
+        stage=stage,
+        source=source,
+        follow_up=follow_up,
+        rerun_asked=rerun_asked,
     )
     return store.put(session)

@@ -75,7 +75,9 @@ def test_submit_ask_waits_then_auto_resolves(reg):
     out = reg.submit_ask(sid, question="q?", options=["x", "y"], recommended="y", phase="review")
     got = reg.store.get(sid)
     for s in (out, got):
-        assert s.status == "waiting_for_user" and s.session_policy.phase == "review"
+        # the ask is a review ask; the run stays what it was started as
+        assert s.status == "waiting_for_user" and s.session_policy.phase == "implement"
+        assert s.pending_prompt.phase == "review"
         assert (s.pending_prompt.options, s.pending_prompt.recommended) == (["x", "y"], "y")
         assert s.logs[-1].startswith("waiting_for_user phase=review")
     reg.store.patch(sid, {"session_policy": {**_policy(got), "autonomy": "autonomous"}})

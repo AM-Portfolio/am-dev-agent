@@ -29,7 +29,7 @@ class _StubAdapter(CodingBackendAdapter):
     def probe(self) -> dict:
         return {"id": self.backend_id, "available": True}
 
-    def start(self, *, task: str, requester: str, repo: str | None = None, store, session_id: str | None = None) -> CodingSession:
+    def start(self, *, task: str, requester: str, repo: str | None = None, store, session_id: str | None = None, **facts) -> CodingSession:
         now = time.time()
         return CodingSession(
             id=session_id or store.new_id(),
@@ -40,6 +40,7 @@ class _StubAdapter(CodingBackendAdapter):
             created_at=now,
             updated_at=now,
             repo=repo,
+            **facts,
         )
 
 

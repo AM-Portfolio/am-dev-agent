@@ -100,3 +100,46 @@ def test_item_stored_without_the_field_still_waits(engine, planned_item):
     data = work_item_to_dict(planned_item)
     data.pop("plan_approved_by")
     assert engine.next_action(work_item_from_dict(data)) == WAITING
+
+
+def test_approval_is_dated_without_touching_the_input(planned_item):
+    engine = WorkflowEngine(default_specs(), now=lambda: 500.0)
+    out = engine.approve_plan(planned_item, by="human:owner")
+    assert out.approvals == [{"by": "human:owner", "at": 500.0, "withdrawn_at": None}]
+    assert planned_item.approvals == []
+
+
+def test_retriggered_plan_withdraws_the_approval(engine, planned_item, store):
+    store.put(engine.approve_plan(store.get(planned_item.id), by="human:owner"))
+    item = store.get(planned_item.id)
+    item.stages["plan"].status = "failed"
+    store.put(item)
+    service.retrigger_stage(planned_item.id, "plan", work_store=store)
+    [entry] = store.get(planned_item.id).approvals
+    assert entry["by"] == "human:owner"
+    assert entry["withdrawn_at"] is not None
+
+
+def test_retriggering_a_later_stage_keeps_the_approval_open(engine, planned_item, store):
+    store.put(engine.approve_plan(store.get(planned_item.id), by="human:owner"))
+    item = store.get(planned_item.id)
+    item.stages["implement"].status = "failed"
+    store.put(item)
+    service.retrigger_stage(planned_item.id, "implement", work_store=store)
+    [entry] = store.get(planned_item.id).approvals
+    assert entry["withdrawn_at"] is None
+
+
+def test_failed_implement_launch_withdraws_the_approval(planned_item, store):
+    def boom(_item, _action):
+        raise RuntimeError("no worker")
+
+    kw = {"by": "human:owner", "work_store": store}
+    with pytest.raises(RuntimeError):
+        service.approve_plan(planned_item.id, launch_stage=boom, **kw)
+    saved = store.get(planned_item.id)
+    assert saved.plan_approved_by is None
+    [first] = saved.approvals
+    assert first["withdrawn_at"] is not None
+    again = service.approve_plan(planned_item.id, **kw).approvals
+    assert again[0] == first and again[1]["withdrawn_at"] is None

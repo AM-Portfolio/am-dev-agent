@@ -19,6 +19,7 @@ import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from am_dev_agent.adapters.session_policy.prompt_files import load_prompt
 from am_dev_agent.shared.logging_setup import get_logger
 
 if TYPE_CHECKING:  # avoid import cycle: coding.base -> ... -> seeder -> this module
@@ -215,25 +216,6 @@ def finalize(session: CodingSession) -> dict[str, Any] | None:
     return session.result
 
 
-_PLAN_CONTRACT = """## Output contract (plan)
-Follow the am-requirement skill. Work in this worktree on the branch above.
-- Pack: docs/{slug}/ with PLAN.md and TODO.md (templates from am-requirement).
-{pack_line}
-- Keep TODO.md checkboxes current as you go; resume from the first unchecked item.
-- Do not implement code until the plan gate in the skill is met.
-- Finish with exactly one line:
-DEV_AGENT_RESULT: {{"plan":{{"packPath":"docs/{slug}","files":["PLAN.md","TODO.md"],"todo":[{{"text":"...","done":false}}],"scores":{{"delivery":0,"design":0,"overall":0}},"agentSatisfied":false}}}}
-"""
-
-_REVIEW_CONTRACT = """## Output contract (review)
-Follow the am-code-review skill on the diff of this branch against its base.
-Report: Verdict (approve | approve-with-nits | request-changes), findings by severity
-(Blocker, Major, Minor, Nit), Checked vs Not verified, test gaps.
-Finish with exactly one line:
-DEV_AGENT_RESULT: {"review":{"verdict":"approve-with-nits","findings":[{"severity":"Minor","file":"path:line","summary":"..."}],"checked":[],"notVerified":[],"testGaps":[]}}
-"""
-
-
 def contract_text(
     phase: str | None, *, slug: str | None, worktree_path: str | None
 ) -> str | None:
@@ -242,7 +224,7 @@ def contract_text(
     if kind is None:
         return None
     if kind == "review":
-        return _REVIEW_CONTRACT
+        return load_prompt("review_contract")
     work_slug = slug or "<slug>"
     pack = (
         Path(worktree_path) / "docs" / work_slug / "PLAN.md" if worktree_path and slug else None
@@ -254,4 +236,4 @@ def contract_text(
         )
     else:
         pack_line = "- No pack yet for this slug: create it from the templates, once."
-    return _PLAN_CONTRACT.format(slug=work_slug, pack_line=pack_line)
+    return load_prompt("plan_contract", slug=work_slug, pack_line=pack_line)

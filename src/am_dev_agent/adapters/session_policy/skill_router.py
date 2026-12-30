@@ -11,24 +11,14 @@ from am_dev_agent.adapters.session_policy.profiles import (
     Profile,
     pick_profile,
 )
+from am_dev_agent.adapters.session_policy.prompt_files import load_prompt
 from am_dev_agent.shared.logging_setup import get_logger
 
 log = get_logger("skill_router")
 
 # Stable instruction injected into context_seed (do not reshuffle wording lightly —
-# provider prompt caches key off this prefix).
-SKILL_ROUTING_INSTRUCTION = """Before planning or executing any engineering task:
-
-1. Inspect available Skills.
-2. Identify Skills relevant to the task.
-3. Read and follow their instructions.
-4. If multiple Skills apply, combine their workflows.
-5. Do not skip a relevant Skill just because the task description is short.
-6. Do not load unrelated Skills.
-7. If a required Skill is unavailable, report it rather than pretending to use it.
-
-Use the suggestedSkills list for this session as the primary set; add others only when the query clearly needs them.
-"""
+# provider prompt caches key off this prefix). Text lives in prompts/skill_routing.md.
+SKILL_ROUTING_INSTRUCTION = load_prompt("skill_routing")
 
 # Phase defaults — baseline packs when the query does not add more.
 _PHASE_SKILLS: dict[str, list[str]] = {

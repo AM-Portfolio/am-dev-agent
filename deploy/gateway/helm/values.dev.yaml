@@ -1,0 +1,37 @@
+environment: dev
+replicaCount: 1
+vault:
+  enabled: true
+  role: "am-backend-role-dev"
+  authPath: "auth/jwt-nonprod"
+  audience: "vault"
+  secretPaths:
+    gateway:
+      path: "apps/data/dev/services/am-dev-agent"
+global:
+  image:
+    imagePullSecrets:
+      - name: ghcr-creds
+      - name: regcred
+# Public HTTPS (Cloudflare tunnel -> Traefik), every /v1/llm call needs the bearer key:
+#   https://am-dev.asrax.in/v1/llm   (shared dev host, works now)
+#   https://llm-dev.asrax.in/v1/llm  (own name; works once its DNS record + tunnel route exist)
+# In-cluster callers can still use http://am-dev-agent-llm-gateway.am-apps-dev.svc.cluster.local:8095/v1/llm
+ingress:
+  enabled: true
+  className: "traefik"
+  annotations:
+    kubernetes.io/ingress.class: "traefik"
+    traefik.ingress.kubernetes.io/router.entrypoints: web,websecure
+  hosts:
+    - host: am-dev.asrax.in
+      paths:
+        - path: /v1/llm
+          pathType: Prefix
+    - host: llm-dev.asrax.in
+      paths:
+        - path: /
+          pathType: Prefix
+# One tiny question per CLI at start-up, logged as "selftest <cli>: ok|login|cap|..." (costs 1 call per CLI per start)
+env:
+  DEV_AGENT_GATEWAY_SELFTEST: "1"

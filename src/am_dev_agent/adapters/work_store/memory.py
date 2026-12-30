@@ -50,3 +50,15 @@ class MemoryWorkItemStore:
         with self._lock:
             rows = sorted(self._rows.values(), key=lambda r: r["created_at"], reverse=True)
             return [work_item_from_dict(r) for r in rows[: max(1, min(limit, 200))]]
+
+    def get_many(self, ids: list[str]) -> list[WorkItem]:
+        with self._lock:
+            return [work_item_from_dict(self._rows[i]) for i in set(ids) if i in self._rows]
+
+    def list_open(self) -> list[WorkItem]:
+        with self._lock:
+            return [work_item_from_dict(r) for r in self._rows.values() if r.get("finished_at") is None]
+
+    def list_updated_since(self, ts: float) -> list[WorkItem]:
+        with self._lock:
+            return [work_item_from_dict(r) for r in self._rows.values() if r["updated_at"] >= ts]

@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 
 from am_dev_agent.adapters.coding.runtime import get_live_events
 from am_dev_agent.adapters.work_store.codec import work_item_to_dict
+from am_dev_agent.adapters.workflow.engine import is_human
 from am_dev_agent.adapters.workflow.model import Launch, WorkItem
 from am_dev_agent.adapters.workflow.progress import build_progress, design_snapshot, work_sessions
 from am_dev_agent.adapters.workflow.service import (
@@ -21,7 +22,13 @@ from am_dev_agent.adapters.workflow.service import (
 from am_dev_agent.adapters.workflow.summary import build_summary, render_markdown
 from am_dev_agent.features.sessions import service
 from am_dev_agent.features.work.stream import work_frames
-from am_dev_agent.shared.auth import UserContext, caller_identity, require_mutate, require_read
+from am_dev_agent.shared.auth import (
+    UserContext,
+    caller_identity,
+    require_approve,
+    require_mutate,
+    require_read,
+)
 from am_dev_agent.shared.deps import AppDeps
 from am_dev_agent.shared.errors import (
     BadRequestError,
@@ -200,6 +207,7 @@ def retrigger_work_stage(
             action.stage,
             requester=user.user_id,
             addendum=format_failure_addendum(action.stage, action.failures),
+            rerun_asked=is_human(caller_identity(user)),
         )
 
     try:
@@ -221,6 +229,9 @@ def skip_work_stage(
     request: Request,
     user: UserContext = Depends(require_mutate),
 ) -> dict[str, Any]:
+    # Without a plan or implement stage, code is written with no approved design.
+    if body.stage in {"plan", "implement"}:
+        require_approve(user)
     coding = _deps(request).coding
     try:
         item = skip_stage(
@@ -253,7 +264,7 @@ def change_design(
     work_id: str,
     body: DesignChangesBody,
     request: Request,
-    user: UserContext = Depends(require_mutate),
+    user: UserContext = Depends(require_approve),
 ) -> dict[str, Any]:
     coding = _deps(request).coding
 
@@ -267,6 +278,7 @@ def change_design(
                 f"\n\nThe reviewer asked for changes to the design:\n{feedback}\n"
                 "Update PLAN.md and TODO.md."
             ),
+            rerun_asked=True,
         )
 
     try:

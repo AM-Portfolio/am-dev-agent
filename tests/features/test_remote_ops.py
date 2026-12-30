@@ -616,6 +616,44 @@ class CopyingStore(MemorySessionStore):
         return copy.deepcopy(found) if found is not None else None
 
 
+def test_enqueue_stores_the_pr_it_opened() -> None:
+    store = CopyingStore()
+    store.put(_session(flags=["review_complete"]))
+    merge = _merge(store)
+    out = merge.enqueue(SID)
+    saved = store.get(SID)
+    assert (saved.pr_url, saved.pr_opened_at) == (out.pr_url, out.pr_opened_at)
+    assert saved.pr_url and saved.pr_opened_at
+    # mark_human_merged does not store "merged", so a stored queue state would never clear.
+    assert saved.merge_state is None
+    merge.enqueue(SID)
+    assert store.get(SID).pr_opened_at == saved.pr_opened_at
+
+
+def test_a_pr_on_an_old_finished_row_does_not_move_it_to_today() -> None:
+    store = CopyingStore()
+    store.put(_session(flags=["review_complete"], created_at=1_000.0, updated_at=2_000.0))
+    _merge(store).enqueue(SID)
+    saved = store.get(SID)
+    assert saved.pr_url and saved.pr_opened_at
+    assert saved.updated_at == 2_000.0  # an old row is dated by updated_at
+
+
+def test_a_pr_on_a_recorded_run_moves_updated_at() -> None:
+    store = CopyingStore()
+    store.put(_session(flags=["review_complete"], source="api", updated_at=2_000.0))
+    _merge(store).enqueue(SID)
+    assert store.get(SID).updated_at > 2_000.0
+
+
+def test_enqueue_does_not_date_a_pr_the_session_already_had() -> None:
+    store = CopyingStore()
+    store.put(_session(flags=["review_complete"], pr_url="https://example.test/pull/1"))
+    _merge(store).enqueue(SID)
+    saved = store.get(SID)
+    assert saved.pr_url and saved.pr_opened_at is None
+
+
 class Clock:
     def __init__(self, t: float) -> None:
         self.t = t

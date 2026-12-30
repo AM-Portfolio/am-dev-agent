@@ -149,3 +149,39 @@ def test_work_store_mode_follows_session_store(monkeypatch):
     assert work_store_mode() == "memory"
     monkeypatch.setenv("DEV_AGENT_WORK_STORE", "pg")
     assert work_store_mode() == "pg"
+
+
+def test_dates_survive_storage(store):
+    approval = {"by": "human:alice", "at": 10.5, "withdrawn_at": None}
+    item = replace(make("dated"), approvals=[approval], pr_opened_at=11.5, finished_at=12.5)
+    stored = store.put(item)
+    got = store.get(item.id)
+    assert (got.approvals, got.pr_opened_at, got.finished_at) == ([approval], 11.5, 12.5)
+    stored.approvals[0]["withdrawn_at"] = 99.0
+    assert store.get(item.id).approvals == [approval]
+
+
+def test_item_stored_without_the_dates_loads():
+    data = work_item_to_dict(make("old"))
+    for key in ("approvals", "pr_opened_at", "finished_at"):
+        data.pop(key)
+    got = work_item_from_dict(data)
+    assert (got.approvals, got.pr_opened_at, got.finished_at) == ([], None, None)
+
+
+def test_get_many_skips_unknown_ids(store):
+    a, b = store.put(make("a")), store.put(make("b"))
+    store.put(make("c"))
+    found = store.get_many([a.id, "work-missing", b.id, a.id])
+    assert sorted(i.slug for i in found) == ["a", "b"]
+    assert store.get_many([]) == []
+    assert a in found
+
+
+def test_list_open_and_updated_since(store):
+    for i in range(205):
+        store.put(make(f"o{i:03d}", created_at=1_000.0 + i))
+    store.put(replace(make("done", created_at=5_000.0), finished_at=5_000.0))
+    assert {i.slug for i in store.list_open()} == {f"o{i:03d}" for i in range(205)}
+    assert len(store.list_updated_since(0)) == 206
+    assert sorted(i.slug for i in store.list_updated_since(1_204.0)) == ["done", "o204"]

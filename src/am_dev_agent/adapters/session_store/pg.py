@@ -13,10 +13,12 @@ from typing import TYPE_CHECKING, Any
 
 from am_dev_agent.adapters.session_store.codec import session_from_dict, session_to_dict
 from am_dev_agent.adapters.session_store.patching import (
+    FINISHED_STATUSES,
     changed_fields,
     codec_defaults,
     prepare_expect_fields,
     prepare_fields,
+    stamp_finished,
 )
 from am_dev_agent.shared.errors import ConflictError, NotFoundError
 
@@ -31,10 +33,18 @@ _CAS = (
     "update sessions set data = %s, status = %s, repo = %s, created_at = %s, updated_at = %s, "
     "version = version + 1 where id = %s and version = %s returning version"
 )
+# patching.stamp_finished in SQL, on the document {doc} with new status {status}.
+_STAMP = (
+    "case when {status} = any(%(fin)s::text[]) and {doc} ->> 'finished_at' is null "
+    "and nullif({doc} ->> 'source', '') is not null "
+    "then jsonb_build_object('finished_at', %(ts)s::double precision) else '{{}}'::jsonb end"
+)
 # One statement: merge only the named keys (never "logs"), append new log lines to the
 # current list, and keep status / repo in step with the merged document.
 _PATCH = (
-    "update sessions set data = jsonb_set(data || %(f)s, '{logs}', "
+    "update sessions set data = jsonb_set(data || %(f)s || "
+    + _STAMP.format(doc="(data || %(f)s)", status="(data || %(f)s) ->> 'status'")
+    + ", '{logs}', "
     "coalesce(data -> 'logs', '[]'::jsonb) || %(l)s), "
     "status = (data || %(f)s) ->> 'status', repo = (data || %(f)s) ->> 'repo', "
     "updated_at = %(ts)s, version = version + 1 "
@@ -50,11 +60,28 @@ _GUARD = (
 )
 _CLAIM = (
     "update sessions set status = %(to)s, updated_at = %(ts)s, version = version + 1, "
-    "data = data || jsonb_build_object('status', %(to)s::text, 'updated_at', %(ts)s::double precision) "
+    "data = data || jsonb_build_object('status', %(to)s::text, 'updated_at', %(ts)s::double precision) || "
+    + _STAMP.format(doc="data", status="%(to)s::text")
+    + " "
     "where id = %(id)s and status = %(from)s"
 )
 _GET = "select data, version from sessions where id = %s"
 _LIST = "select data, version from sessions order by created_at desc limit %s"
+# History reads drop the large fields the metrics rollup does not read. Version -1
+# never matches a row, so such a record cannot be put() back over the full one.
+_SLIM = (
+    "select (data #- '{session_policy,skill_instruction}') || "
+    """'{"task": "", "logs": [], "result": null, "context_seed": null, "work_summary": "", """
+    """"decisions": [], "changed_files": [], "touched_symbols": [], "touched_contracts": [], """
+    """"cache_hits": [], "op_result": null, "last_answer": null}'::jsonb, -1 from sessions """
+)
+# ->> gives SQL null for a missing key and for a JSON null alike.
+_BETWEEN = (
+    _SLIM + "where status = any(%(fin)s::text[]) "
+    "and coalesce((data ->> 'finished_at')::double precision, updated_at) >= %(start)s "
+    "and coalesce((data ->> 'finished_at')::double precision, updated_at) < %(end)s"
+)
+_LIVE = _SLIM + "where status <> all(%(fin)s::text[])"
 
 
 def _load(data: dict[str, Any], version: int) -> CodingSession:
@@ -68,6 +95,7 @@ class PgSessionStore:
     def put(self, session: CodingSession) -> CodingSession:
         from psycopg.types.json import Jsonb
 
+        stamp_finished(session, time.time())
         doc = session_to_dict(session)
         doc.pop("version", None)
         cols = (session.status, session.repo, session.created_at, session.updated_at)
@@ -90,6 +118,17 @@ class PgSessionStore:
             rows = conn.execute(_LIST, (max(1, min(limit, 200)),)).fetchall()
         return [_load(data, version) for data, version in rows]
 
+    def list_between(self, start: float, end: float) -> list[CodingSession]:
+        return self._many(_BETWEEN, {"start": start, "end": end})
+
+    def list_live(self) -> list[CodingSession]:
+        return self._many(_LIVE, {})
+
+    def _many(self, sql: str, params: dict[str, Any]) -> list[CodingSession]:
+        with self._pool.connection() as conn:
+            rows = conn.execute(sql, {**params, "fin": sorted(FINISHED_STATUSES)}).fetchall()
+        return [_load(data, version) for data, version in rows]
+
     def patch(
         self,
         session_id: str,
@@ -108,6 +147,7 @@ class PgSessionStore:
             "l": Jsonb([str(line) for line in append_logs]),
             "ts": float(values["updated_at"]),
             "id": session_id,
+            "fin": sorted(FINISHED_STATUSES),
             "st": sorted(expect_status) if expect_status is not None else None,
         }
         clauses = []
@@ -134,7 +174,8 @@ class PgSessionStore:
         raise ConflictError(f"session fields changed: {wrong}")
 
     def claim(self, session_id: str, *, from_status: str, to_status: str) -> bool:
-        params = {"to": to_status, "ts": time.time(), "id": session_id, "from": from_status}
+        params = {"to": to_status, "ts": time.time(), "id": session_id, "from": from_status,
+                  "fin": sorted(FINISHED_STATUSES)}
         with self._pool.connection() as conn:
             cur = conn.execute(_CLAIM, params)
             return cur.rowcount == 1
