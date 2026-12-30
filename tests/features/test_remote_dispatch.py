@@ -316,7 +316,7 @@ def _secret_refs(manifest: dict) -> dict[str, dict]:
 def test_k8s_job_manifest_has_expected_shape(monkeypatch) -> None:
     _worker_env(monkeypatch)
     m = session_job_manifest(_session("code-abc123"))
-    assert m["kind"] == "Job" and m["metadata"]["name"] == "dev-agent-codex-code-abc123"
+    assert m["kind"] == "Job" and m["metadata"]["name"] == "am-dev-agent-codex-abc123"
     assert m["metadata"]["namespace"] == "am-dev"
     labels = m["metadata"]["labels"]
     assert labels["app"] == "am-dev-agent-worker" and labels["session"] == "code-abc123"
@@ -351,7 +351,7 @@ def test_k8s_job_manifest_has_expected_shape(monkeypatch) -> None:
 def test_resumed_session_gets_its_own_job_name(monkeypatch) -> None:
     _worker_env(monkeypatch)
     m = session_job_manifest(_session("code-abc123", resume_count=2))
-    assert m["metadata"]["name"] == "dev-agent-codex-code-abc123-r2"
+    assert m["metadata"]["name"] == "am-dev-agent-codex-abc123-r2"
     assert m["metadata"]["labels"]["backend"] == "codex"
 
 
@@ -362,7 +362,7 @@ def test_op_and_mirror_manifests(monkeypatch) -> None:
         "python", "-m", "am_dev_agent.worker.run_op", "rebase", "code-abc123", "--seq", "2",
     ]
     assert op["metadata"]["labels"]["op"] == "rebase"
-    assert op["metadata"]["name"] == "dev-agent-op-rebase-code-abc123-a2"
+    assert op["metadata"]["name"] == "am-dev-agent-op-rebase-code-abc123-a2"
     assert _DNS1123.match(op["metadata"]["name"])
     assert op["spec"]["template"]["spec"]["automountServiceAccountToken"] is False
     assert "GIT_TOKEN" in _secret_refs(op) and "GIT_TOKEN" not in _literal_env(op)
@@ -407,7 +407,7 @@ def test_k8s_launch_is_idempotent_on_already_exists(monkeypatch) -> None:
     disp = K8sJobDispatcher(create_job=create, read_job=read, delete_job=lambda ns, name: None)
     disp.launch(_session("code-abc123"))
     disp.launch(_session("code-abc123"))  # another replica got there first: still success
-    assert created == ["dev-agent-codex-code-abc123"]
+    assert created == ["am-dev-agent-codex-abc123"]
 
 
 def test_k8s_launch_raises_other_api_errors(monkeypatch) -> None:
