@@ -28,6 +28,8 @@ def validate_plan(ev: Evidence) -> list[Failure]:
         ))
     if ev.plan_result is None:
         return [*out, Failure("no_plan_file", "no plan result (PLAN.md / TODO.md) was produced")]
+    if ev.plan_result.get("source") == "fallback" and ev.plan_result.get("status") == "failed":
+        return [*out, Failure("cli_failed", "the CLI exited with an error before it wrote a plan; check its login")]
     todo = _inner(ev.plan_result, "plan").get("todo")
     if not isinstance(todo, list) or not todo:
         out.append(Failure("no_todo", "the plan lists no task items"))

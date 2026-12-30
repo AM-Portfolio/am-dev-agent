@@ -12,12 +12,14 @@ import tempfile
 import threading
 import time
 import uuid
+from pathlib import Path
 from typing import Any, Callable
 
 from am_dev_agent.adapters.coding.limits import detect_limit
 from am_dev_agent.features.llm_gateway import settings
 from am_dev_agent.features.llm_gateway.commands import build_call
 from am_dev_agent.features.llm_gateway.jsonfix import extract_json_object
+from am_dev_agent.features.llm_gateway.lean_home import LeanHome
 from am_dev_agent.features.llm_gateway.runner import Runner, subprocess_runner
 from am_dev_agent.features.llm_gateway.state import GatewayState
 from am_dev_agent.shared.logging_setup import get_logger
@@ -80,6 +82,8 @@ class GatewayService:
         self._slots: dict[str, threading.BoundedSemaphore] = {}
         self._slot_lock = threading.Lock()
         self._cwd = tempfile.mkdtemp(prefix="llm-gateway-")  # empty folder: the CLI sees no repo
+        source = settings.login_source()
+        self._lean = LeanHome(source, Path(tempfile.mkdtemp(prefix="llm-gateway-home-"))) if source else None
 
     def models(self) -> list[str]:
         return [AUTO_MODEL] + [f"cli-{b}" for b in settings.backend_order()]
@@ -105,11 +109,22 @@ class GatewayService:
         env = dict(os.environ)
         for secret in ("DEV_AGENT_GATEWAY_KEY", "AM_MCP_HUB_TOKEN", "DEV_AGENT_JWT_SECRET"):
             env.pop(secret, None)
+        if self._lean:  # logins only: no skills, rules or MCP servers to load on every start
+            env["HOME"] = str(self._lean.home)
+            env.pop("XDG_CONFIG_HOME", None)
         return env
 
     def _ask(self, backend: str, binary: str, prompt: str) -> str:
-        call = build_call(backend, binary, prompt)
-        res = self._run_cli(call, timeout=settings.call_timeout_sec(), env=self._child_env(), cwd=self._cwd)
+        call = build_call(backend, binary, prompt, settings.model_for(backend))
+        if self._lean:
+            self._lean.sync_in(backend)
+        started = time.monotonic()
+        try:
+            res = self._run_cli(call, timeout=settings.call_timeout_sec(), env=self._child_env(), cwd=self._cwd)
+        finally:
+            if self._lean:
+                self._lean.sync_back(backend)
+        log.info("cli call backend=%s secs=%.1f", backend, time.monotonic() - started)
         tail = [ln for ln in (res.stderr + "\n" + res.stdout).splitlines() if ln.strip()]
         if res.timed_out:
             raise _Failed("timeout", f"no answer in {settings.call_timeout_sec()}s")
@@ -119,7 +134,7 @@ class GatewayService:
                 raise _Failed("cap", limit)
             if _LOGIN_RE.search("\n".join(tail[-25:])):
                 raise _Failed("login", "login needed")
-            raise _Failed("error", f"exit {res.returncode}: {(tail[-1] if tail else '')[:200]}")
+            raise _Failed("error", f"exit {res.returncode}: {(tail[-1] if tail else '')[:1200]}")
         text = res.stdout.strip()
         if not text:
             raise _Failed("empty", "empty answer")

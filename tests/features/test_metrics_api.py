@@ -46,9 +46,10 @@ def _app() -> tuple[TestClient, CodingBackendRegistry]:
 
 
 def _at(days_ago: int = 0) -> float:
-    """Noon IST, `days_ago` days back."""
-    day = datetime.now(IST).date() - timedelta(days=days_ago)
-    return datetime(day.year, day.month, day.day, 12, tzinfo=IST).timestamp()
+    """Noon IST, `days_ago` days back (never later than now, so a run before noon is not in the future)."""
+    now = datetime.now(IST)
+    day = now.date() - timedelta(days=days_ago)
+    return min(datetime(day.year, day.month, day.day, 12, tzinfo=IST), now).timestamp()
 
 
 def _day(days_ago: int = 0) -> str:

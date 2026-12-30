@@ -23,6 +23,11 @@ class Failure:
     message: str
 
 
+# A failure here ends the stage's attempts at once: another run would fail the same way
+# (the CLI itself did not run, for example "Not logged in"), and only adds a pod.
+TERMINAL_FAILURE_CODES = frozenset({"cli_failed"})
+
+
 @dataclass(frozen=True)
 class Evidence:
     """Facts gathered (by the caller, with I/O) after a stage session ends."""

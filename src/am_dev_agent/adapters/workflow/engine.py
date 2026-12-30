@@ -34,6 +34,7 @@ from am_dev_agent.adapters.workflow.model import (
     Stage,
     StageSpec,
     StageState,
+    TERMINAL_FAILURE_CODES,
     Wait,
     WorkItem,
 )
@@ -174,7 +175,8 @@ class WorkflowEngine:
         if failures:
             state.status, state.failures = "failed", failures
             if not seen:
-                state.attempts += 1
+                terminal = any(f.code in TERMINAL_FAILURE_CODES for f in failures)
+                state.attempts = spec.max_attempts if terminal else state.attempts + 1
         else:
             state.status, state.failures = "passed", []
         extra = {"pr_url": evidence.pr_url} if stage == "pr" and not failures else {}

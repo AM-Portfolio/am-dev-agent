@@ -391,7 +391,7 @@ def cli_home_per_cli() -> bool:
     """One login volume per CLI (<DEV_AGENT_CLI_HOME_PVC>-<cli>) instead of one shared volume.
 
     Off by default: live dev has the one shared volume. Turn it on only after the per-CLI
-    volumes exist and hold the logins (deploy/dev-cli-worker.yaml declares them).
+    volumes exist (empty, then the logins copied over); no manifest in the repo declares them.
     """
     return env("DEV_AGENT_CLI_HOME_PER_CLI").lower() in {"1", "true", "yes", "on"}
 

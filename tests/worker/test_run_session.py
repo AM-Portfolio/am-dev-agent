@@ -1629,10 +1629,10 @@ def test_job_manifest_sets_worker_id_once_from_the_session(monkeypatch):
 
     assert "DEV_AGENT_WORKER_ID" in WORKER_ENV_ALLOWLIST
     monkeypatch.setenv("DEV_AGENT_WORKER_ID", "api-own-value")  # never leaks into a Job
-    m = session_job_manifest(queued_session(resume_count=2, worker_id="dev-agent-codex-code-w1-r2"))
+    m = session_job_manifest(queued_session(resume_count=2, worker_id="am-dev-agent-codex-w1-r2"))
     env = m["spec"]["template"]["spec"]["containers"][0]["env"]
     ids = [e["value"] for e in env if e["name"] == "DEV_AGENT_WORKER_ID"]
-    assert ids == ["dev-agent-codex-code-w1-r2"] == [m["metadata"]["name"]]
+    assert ids == ["am-dev-agent-codex-w1-r2"] == [m["metadata"]["name"]]
 
 
 def test_late_job_of_an_earlier_run_does_not_claim(tmp_path, clock):

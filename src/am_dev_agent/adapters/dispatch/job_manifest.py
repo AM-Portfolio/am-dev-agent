@@ -198,14 +198,16 @@ def _mount_cli_home(manifest: dict[str, Any], backend: str) -> None:
 def session_job_name(session: Any) -> str:
     """One name per run: a resume gets its own, so a finished Job cannot block it.
 
-    Starts with the CLI that runs it (dev-agent-claude-code-...), so pods are told apart.
+    Starts with the CLI that runs it (am-dev-agent-claude-code-...), so pods are told apart; the "am-"
+    prefix matches the login pods (am-dev-agent-cli-worker-*). The session id's own "code-" is left out of
+    the name, or a Claude run would read "claude-code-code-...".
 
     Also the run's lease owner (DEV_AGENT_WORKER_ID): a worker of an earlier run of the
     same session cannot renew or release the lease of this one.
     """
-    sid = session.id
+    sid = session.id.removeprefix("code-")
     parts = [sid] if not session.resume_count else [sid, f"r{session.resume_count}"]
-    return job_name("dev-agent", session.backend, *parts)
+    return job_name("am-dev-agent", session.backend, *parts)
 
 
 def session_job_manifest(session: Any) -> dict[str, Any]:
@@ -233,7 +235,7 @@ def op_job_manifest(op: str, session_id: str, attempt: int = 0) -> dict[str, Any
     """
     seq = max(0, int(attempt))
     manifest = _job(
-        job_name("dev-agent-op", op, session_id, f"a{seq}"),
+        job_name("am-dev-agent-op", op, session_id, f"a{seq}"),
         {"app": WORKER_APP, "session": session_id, "op": op},
         ["python", "-m", "am_dev_agent.worker.run_op", op, session_id, "--seq", str(seq)],
         mirror_rw=False,
@@ -246,7 +248,7 @@ def op_job_manifest(op: str, session_id: str, attempt: int = 0) -> dict[str, Any
 
 def mirror_job_manifest(repo: str) -> dict[str, Any]:
     return _job(
-        job_name("dev-agent-mirror", repo),
+        job_name("am-dev-agent-mirror", repo),
         {"app": MIRROR_APP, "repo": repo},
         ["python", "-m", "am_dev_agent.mirror", "--repo", repo],
         mirror_rw=True,

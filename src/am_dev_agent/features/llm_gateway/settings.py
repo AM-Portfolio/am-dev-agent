@@ -77,3 +77,14 @@ def state_file() -> Path | None:
 
 def binary_for(backend: str) -> str | None:
     return env(f"DEV_AGENT_GATEWAY_{backend.upper()}_BIN") or which_any(*_BINARIES.get(backend, ()))
+
+
+def login_source() -> Path | None:
+    """The shared CLI-home volume. Set it and the CLIs run in a small HOME holding only the logins."""
+    raw = env("DEV_AGENT_GATEWAY_LOGIN_SRC")
+    return Path(raw).expanduser() if raw else None
+
+
+def model_for(backend: str) -> str:
+    """Model passed to the CLI as --model; empty means the CLI's own default."""
+    return env(f"DEV_AGENT_GATEWAY_{backend.upper()}_MODEL")

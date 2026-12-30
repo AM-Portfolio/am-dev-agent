@@ -114,3 +114,12 @@ The older `local-pool-12251800` exists only on the laptop (no Cursor adapter) an
 - Works now with the owner's key: `https://am-dev.asrax.in/v1/llm/...` and `https://llm-dev.asrax.in/v1/llm/...` (both HTTP 200 on `/chat/completions`). Without a key, or with a wrong one, both answer 401 "invalid gateway key".
 - `llm-dev.asrax.in` resolves now, but the record and tunnel route were not created by the agent (no Cloudflare token). If it has to be recreated: CNAME `llm-dev` -> `d652365f-bdb2-4382-a4e1-28b628bcf5d3.cfargotunnel.com` (proxied), and a public hostname on `asrax-dev-tunnel` -> `http://traefik.infra.svc.cluster.local:80`. The hub's Cloudflare tools are list-only; Terraform (`am-infra-automation/terraform/kind-fleet/dev/edge`, `"llm"` in `https_names`) needs a Cloudflare token.
 - Image now `gw-7` (release revision 9). Start-up self-test is on in dev (`DEV_AGENT_GATEWAY_SELFTEST=1`) and spends about one call per CLI per start.
+
+## GitHub workflows (Phase B, on a feature branch until the runs pass)
+
+- `am-dev-agent.yml` picks the images a change touches (`scripts/ci_changed_images.py`): a YAML edit under `deploy/gateway/` rebuilds nothing; `src/**` rebuilds all three.
+- API image: unchanged, through the shared pipeline. Worker and gateway images: small build-and-push jobs, tag `ci-<sha7>` only, never `:latest`. Pull requests build but do not push.
+- The gateway builds on the **worker image built in the same job** (it has the four CLIs). `worker:latest` predates the CLIs and the laptop-built `…-cli:local-amctl-rules` is not in ghcr, so neither can be a base. The job checks `cursor-agent` and `agy` are in the image before it pushes. Lesson (2026-12-31): the first CI gateway image used `worker:latest`, was deployed to dev, its startup self-test said "CLI not found", and it was rolled back to `gw-7`.
+- Login-pod image: manual run only (`build_login_image`), amctl checked out with the secret `AM_GITHUB_PAT`; if the secret is missing the job stops with a clear message and the laptop build stays the fallback.
+- Dev deploys are always `am deploy --env dev --via helm --skip-build --tag <tag>` from amctl; `direct-deploy.yml` is not extended. A CI-built image reaches dev only when someone deploys its tag this way. The worker is a Job image, switched by the Vault value `DEV_AGENT_WORKER_IMAGE`.
+- Not verified until run: pushing to the existing ghcr packages with the workflow token (a package made by a laptop push may need the repo added under the package's access settings).
