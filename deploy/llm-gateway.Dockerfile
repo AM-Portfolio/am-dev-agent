@@ -4,7 +4,8 @@
 #     --build-arg BASE=ghcr.io/am-portfolio/am-dev-agent/am-dev-agent-cli:local-amctl-rules \
 #     -t ghcr.io/am-portfolio/am-dev-agent/am-dev-agent-llm-gateway:<tag> .
 # Push with docker's own login, then apply deploy/dev-llm-gateway.yaml. See docs/cli-llm-gateway/DEPLOY.md.
-ARG BASE
+# Default so a build that cannot pass --build-arg (CI) still works; override for another base.
+ARG BASE=ghcr.io/am-portfolio/am-dev-agent/am-dev-agent-cli:local-amctl-rules
 FROM ${BASE}
 
 USER root

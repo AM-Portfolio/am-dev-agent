@@ -387,6 +387,15 @@ def worker_secret_name() -> str:
     )
 
 
+def cli_home_per_cli() -> bool:
+    """One login volume per CLI (<DEV_AGENT_CLI_HOME_PVC>-<cli>) instead of one shared volume.
+
+    Off by default: live dev has the one shared volume. Turn it on only after the per-CLI
+    volumes exist and hold the logins (deploy/dev-cli-worker.yaml declares them).
+    """
+    return env("DEV_AGENT_CLI_HOME_PER_CLI").lower() in {"1", "true", "yes", "on"}
+
+
 def mirror_pvc() -> str:
     """PVC holding the repo mirrors, mounted into worker and mirror Jobs; "" = none."""
     return env("DEV_AGENT_MIRROR_PVC")
