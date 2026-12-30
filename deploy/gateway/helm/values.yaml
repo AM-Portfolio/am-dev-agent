@@ -17,6 +17,9 @@ env:
   DEV_AGENT_GATEWAY_CAP_DEFAULT: "50"                # calls per CLI per day; keeps quota for people
   DEV_AGENT_GATEWAY_CALL_TIMEOUT_SEC: "120"
   DEV_AGENT_GATEWAY_STATE_FILE: /home/node/.llm-gateway/state.json
+  # The CLIs run in a small HOME holding only the logins copied from this volume (no skills, rules or MCP config to
+  # load on every call). Unset it to run them in the volume itself, as before.
+  DEV_AGENT_GATEWAY_LOGIN_SRC: /home/node
 # Same login volume the CLI login pods use, so the one-time sign-ins are reused.
 extraVolumes:
   - name: cli-home
