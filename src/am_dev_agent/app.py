@@ -15,6 +15,7 @@ from am_dev_agent.features import (
     backends,
     coordination,
     health,
+    llm_gateway,
     merge,
     ownership,
     sessions,
@@ -78,6 +79,7 @@ def create_app(
     app.state.deps = deps
     for feature in (
         health,
+        llm_gateway,
         backends,
         sessions,
         coordination,
