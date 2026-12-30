@@ -119,6 +119,7 @@ Phase A: amctl, dev
 Phase B: GitHub workflows, build and push only (no GitHub deploy)
 - [x] Owner: give `am-dev-agent` Write under Manage Actions access on the ghcr packages (done 2026-12-31; CI push works)
 - [x] B1 CI builds and pushes the worker and gateway images (run 52830437442 and gateway run 52834767882; the gateway job now also checks the CLIs). The API image still goes through the shared pipeline and was not run on this branch
+- [ ] API image through the shared pipeline fails at the ghcr login ("denied", run 52843698133 on this branch; develop and other branches failed the same day, so it is not from these PRs). Owner: check the ghcr token the pipeline uses (`GHCR_TOKEN`) and the Manage Actions access of the `am-dev-agent` package. Dev still gets its API image from the laptop build + amctl, so nothing is blocked
 - [x] B2 gateway to dev with amctl from the CI image (revision 12, self-test ok both CLIs, public hosts 401). Not verified: a chat with the real key (owner)
 - [ ] B3 worker CI image: Vault `DEV_AGENT_WORKER_IMAGE` is set (laptop-built `layout-1`); still to do: point it at a CI tag (`ci-<sha7>`) and re-run one A9 session
 - [ ] Mirror CronJob `am-dev-agent-mirror-refresh` is still suspended: amctl cannot patch CronJobs and it is not Helm-managed. Owner runs `kubectl patch cronjob am-dev-agent-mirror-refresh -n am-apps-dev -p '{"spec":{"suspend":false}}'`, or approves a reviewed amctl change
