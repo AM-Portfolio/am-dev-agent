@@ -250,6 +250,43 @@ def test_successful_launch_clears_attempts() -> None:
     assert attempts == {}
 
 
+class FailingMirrorDispatcher(FakeDispatcher):
+    """The mirror Job cannot produce a mirror (the repo is not on the git remote)."""
+
+    def launch_mirror(self, repo: str) -> None:
+        super().launch_mirror(repo)
+        raise RuntimeError("finished job deleted")
+
+
+def test_missing_repo_stops_mirror_launches_and_pauses_sessions(monkeypatch) -> None:
+    monkeypatch.setenv("DEV_AGENT_DISPATCH_MAX_ATTEMPTS", "2")
+    store, queue, lease = MemorySessionStore(), GlobalSpawnQueue(), MemoryRepoLease()
+    _queued(store, queue, _session("s1", repo="gone"), _session("s2", repo="gone"))
+    disp, source = FailingMirrorDispatcher(), FakeRepoSource({"gone"})
+    attempts: dict[str, int] = {}
+    for _ in range(5):
+        assert dispatch_loop.run_once(queue, lease, store, disp, source, attempts=attempts) == 0
+    assert disp.mirrors == ["gone", "gone"]
+    for sid in ("s1", "s2"):
+        s = store.get(sid)
+        assert s.status == "paused" and s.pause_reason == "dispatch_failed"
+        assert any("no mirror for repo gone" in line for line in s.logs)
+    assert queue.stats()["queued"] == 0 and queue.stats()["running"] == 0
+    assert lease.occupants("gone") == [] and attempts == {}
+
+
+def test_mirror_job_still_running_does_not_count_as_a_failed_attempt(monkeypatch) -> None:
+    monkeypatch.setenv("DEV_AGENT_DISPATCH_MAX_ATTEMPTS", "2")
+    store, queue, lease = MemorySessionStore(), GlobalSpawnQueue(), MemoryRepoLease()
+    _queued(store, queue, _session("s1", repo="am-slow"))
+    attempts: dict[str, int] = {}
+    for _ in range(5):
+        dispatch_loop.run_once(
+            queue, lease, store, FakeDispatcher(), FakeRepoSource({"am-slow"}), attempts=attempts
+        )
+    assert store.get("s1").status == "queued" and attempts == {}
+
+
 def test_repo_source_error_does_not_launch_a_mirror() -> None:
     class Broken:
         def has(self, repo: str) -> bool:
