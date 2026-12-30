@@ -8,6 +8,11 @@ that fails), so nothing is lost and nothing is launched twice. A session whose l
 keeps failing is paused (dispatch_failed) after DEV_AGENT_DISPATCH_MAX_ATTEMPTS tries,
 counted in the caller-owned `attempts` dict (per process, reset on success).
 
+A repo with no mirror gets a mirror launch each pass. Launches that raise (the Job
+finished without producing a mirror, or could not be created) are counted in the same
+dict under "mirror:<repo>"; after the same limit no more are launched and the repo's
+queued sessions are paused (dispatch_failed). A Job that is still running is not counted.
+
 The lease is taken with owner = the run's Job name, recorded on the session as
 `worker_id` (the Job passes it to the worker as DEV_AGENT_WORKER_ID), so a worker of an
 earlier run of the same session cannot renew or release this run's lease.
@@ -57,10 +62,17 @@ def run_once(
     cap = repo_parallel_max()
     attempts = {} if attempts is None else attempts
     mirrored: dict[str, bool | None] = {}  # None: the check itself failed
+    given_up: set[str] = set()  # repos whose mirror launches are used up
 
     def repo_occupant_ok(repo: str) -> bool:
         if repo not in mirrored:
             mirrored[repo] = _has(repo_source, repo)
+            if mirrored[repo]:
+                attempts.pop(_mirror_key(repo), None)
+            elif mirrored[repo] is False and _exhausted(attempts, repo):
+                given_up.add(repo)
+        if repo in given_up:
+            return True  # dequeued only to be paused
         return bool(mirrored[repo]) and len(leases.occupants(repo)) < cap
 
     launched = 0
@@ -70,6 +82,9 @@ def run_once(
     deferred: list[QueueItem] = []
     try:
         while (item := queue.dequeue_ready(repo_occupant_ok=repo_occupant_ok)) is not None:
+            if item.repo in given_up:
+                _give_up(item, queue, store)
+                continue
             outcome = _launch(item, queue, leases, store, dispatcher, attempts)
             if outcome is _Outcome.LAUNCHED:
                 launched += 1
@@ -81,12 +96,37 @@ def run_once(
         for item in deferred:
             _requeue(item, queue, store)
     # Side effects outside dequeue_ready (it may hold a lock while asking about repos).
-    for repo in sorted(r for r, ok in mirrored.items() if ok is False):
+    for repo in sorted(r for r, ok in mirrored.items() if ok is False and r not in given_up):
+        if _exhausted(attempts, repo):  # its sessions were not reached this pass
+            continue
         try:
             dispatcher.launch_mirror(repo)
-        except Exception:
-            log.exception("mirror launch failed repo=%s; retrying next pass", repo)
+        except Exception as exc:
+            key = _mirror_key(repo)
+            attempts[key] = attempts.get(key, 0) + 1
+            log.warning("mirror launch failed repo=%s attempt=%s: %s", repo, attempts[key], exc)
+    for repo in given_up:  # a resume starts with fresh attempts
+        attempts.pop(_mirror_key(repo), None)
     return launched
+
+
+def _mirror_key(repo: str) -> str:
+    return f"mirror:{repo}"  # cannot collide with a session id in `attempts`
+
+
+def _exhausted(attempts: dict[str, int], repo: str) -> bool:
+    return attempts.get(_mirror_key(repo), 0) >= dispatch_max_attempts()
+
+
+def _give_up(item: QueueItem, queue: Any, store: Any) -> None:
+    log.error("dispatch gives up session_id=%s: no mirror for repo=%s", item.session_id, item.repo)
+    queue.mark_done(item.session_id)
+    _pause(
+        store,
+        item.session_id,
+        f"dispatch: no mirror for repo {item.repo} after {dispatch_max_attempts()} attempts "
+        "(check that it exists on the git remote); paused (resume to retry)",
+    )
 
 
 def _has(repo_source: Any, repo: str) -> bool | None:
@@ -203,4 +243,4 @@ def _pause(store: Any, sid: str, note: str) -> None:
             append_logs=[note],
         )
     except Exception:
-        log.exception("could not pause session_id=%s after failed requeue", sid)
+        log.exception("could not pause session_id=%s", sid)

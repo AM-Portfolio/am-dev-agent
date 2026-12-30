@@ -44,6 +44,18 @@ def check_branch_name(branch: str) -> str:
     return name
 
 
+# GitHub/http, ssh and file:// wording for a remote that is not there.
+_MISSING_REPO_RE = re.compile(
+    r"repository not found|repository '[^']*' not found|does not appear to be a git repository",
+    re.IGNORECASE,
+)
+
+
+def is_missing_repo(exc: BaseException) -> bool:
+    """Whether a failed git call says the remote repository does not exist (or is hidden)."""
+    return bool(_MISSING_REPO_RE.search(str(exc)))
+
+
 def remote_url(base_url: str, repo: str) -> str:
     base = (base_url or "").rstrip("/")
     if not base:
