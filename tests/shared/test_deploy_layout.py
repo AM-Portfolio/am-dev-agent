@@ -67,3 +67,12 @@ def test_changed_images_only_rebuilds_what_a_path_touches() -> None:
     assert changed(["helm/values.yaml"]) == {"api": True, "worker": False, "gateway": False}
     assert changed(["src\\am_dev_agent\\app.py"]) == {"api": True, "worker": True, "gateway": True}
     assert changed([]) == {"api": False, "worker": False, "gateway": False}
+
+
+def test_ci_stops_when_the_changed_file_diff_fails_and_probes_the_amctl_token() -> None:
+    text = (ROOT / ".github/workflows/am-dev-agent.yml").read_text(encoding="utf-8")
+    # a failed diff must not turn into "no image changed" (green run, nothing built)
+    assert 'if ! files=$(git diff --name-only "$base" "$GITHUB_SHA")' in text
+    assert "exit 1" in text.split("if ! files=")[1].split("fi")[0]
+    # the login-image job checks read access to amctl, not just that the secret is set
+    assert "gh api repos/AM-Portfolio/amctl --silent" in text

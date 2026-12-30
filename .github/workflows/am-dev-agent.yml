@@ -103,7 +103,13 @@ jobs:
           if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ]; then
             base=$(git merge-base origin/develop HEAD 2>/dev/null || git rev-list --max-parents=0 HEAD | tail -1)
           fi
-          git diff --name-only "$base" "$GITHUB_SHA" | python scripts/ci_changed_images.py | tee -a "$GITHUB_OUTPUT"
+          # A diff that fails (for example after a force-push the old commit is gone) must stop the run:
+          # an empty list would print all "false" and the run would go green with no image built.
+          if ! files=$(git diff --name-only "$base" "$GITHUB_SHA"); then
+            echo "::error::Cannot diff against $base. Re-run with 'Run workflow' (workflow_dispatch) to pick the images by hand."
+            exit 1
+          fi
+          printf '%s\n' "$files" | python scripts/ci_changed_images.py | tee -a "$GITHUB_OUTPUT"
 
   publish:
     name: Publish AM Dev Agent
@@ -180,12 +186,16 @@ jobs:
       contents: read
       packages: write
     steps:
-      - name: Check the amctl token is set
+      - name: Check the amctl token can read amctl
         env:
-          TOKEN: ${{ secrets.AM_GITHUB_PAT }}
+          GH_TOKEN: ${{ secrets.AM_GITHUB_PAT }}
         run: |
-          if [ -z "$TOKEN" ]; then
+          if [ -z "$GH_TOKEN" ]; then
             echo "::error::Secret AM_GITHUB_PAT is not set, so amctl cannot be checked out. Build this image on the laptop instead (deploy/cli-login/README.md)."
+            exit 1
+          fi
+          if ! gh api repos/AM-Portfolio/amctl --silent; then
+            echo "::error::AM_GITHUB_PAT cannot read AM-Portfolio/amctl. Give that token read access to amctl, or build this image on the laptop instead (deploy/cli-login/README.md)."
             exit 1
           fi
       - uses: actions/checkout@v4

@@ -1,7 +1,7 @@
 # Dev CLI login pods, one per CLI, all on the one shared login volume (am-dev-agent-cli-home), as in live dev.
 # A session Job mounts that same volume (DEV_AGENT_CLI_HOME_PVC); every run can therefore read every CLI's login,
 # so use accounts made for this. Per-CLI volumes (<name>-<cli>) exist only as an opt-in:
-# DEV_AGENT_CLI_HOME_PER_CLI=1 plus empty volumes with the logins copied over. No secrets here.
+# DEV_AGENT_CLI_HOME_PER_CLI=1 plus per-CLI volumes you create (empty) and copy the logins into; none is declared here. No secrets here.
 # Sign in: see docs/worker-clis/LOGINS.md
 apiVersion: v1
 kind: PersistentVolumeClaim
