@@ -171,6 +171,22 @@ def session_logs(
     return {"items": logs, "sessionId": session_id, "userId": _user.user_id}
 
 
+@router.get("/api/v1/dev-agent/sessions/{session_id}/prompt")
+def session_prompt(
+    session_id: str,
+    request: Request,
+    _user: UserContext = Depends(require_read),
+) -> dict[str, Any]:
+    """Exact prompt text the coding CLI received (skill routing, rules, contract, task)."""
+    try:
+        sent = service.prompt_sent(_deps(request).coding, session_id)
+    except NotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)
+        ) from exc
+    return {"sessionId": session_id, "userId": _user.user_id, **sent}
+
+
 @router.get("/api/v1/dev-agent/sessions/{session_id}/events")
 async def session_events(
     session_id: str,

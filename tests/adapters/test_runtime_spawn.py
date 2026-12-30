@@ -194,3 +194,69 @@ def test_antigravity_agy_command_line(tmp_path, monkeypatch) -> None:
     assert "-p hello" in joined
     assert "--dangerously-skip-permissions" in joined
     assert "--skip-trust" not in joined
+
+
+def _seeded_session(tmp_path, sid: str, seed: str | None, task: str = "do the thing") -> CodingSession:
+    return CodingSession(
+        id=sid, backend="codex", task=task, status="queued", requester="t",
+        created_at=time.time(), updated_at=time.time(), worktree_path=str(tmp_path),
+        context_seed=seed,
+    )
+
+
+def test_compose_prompt_contains_seed_and_task(tmp_path) -> None:
+    from am_dev_agent.adapters.coding.runtime import compose_prompt
+
+    s = _seeded_session(tmp_path, "c1", "# seed\n## Skill routing (mandatory)\nuse skills\n")
+    out = compose_prompt(s, None)
+    assert "## Skill routing (mandatory)" in out
+    assert out.endswith("## Task\ndo the thing")
+
+
+def test_compose_prompt_resume_is_unchanged(tmp_path) -> None:
+    from am_dev_agent.adapters.coding.runtime import compose_prompt
+
+    s = _seeded_session(tmp_path, "c2", "# seed\n")
+    assert compose_prompt(s, "Continue where you stopped.") == "Continue where you stopped."
+
+
+def test_compose_prompt_no_seed_is_task(tmp_path) -> None:
+    from am_dev_agent.adapters.coding.runtime import compose_prompt
+
+    assert compose_prompt(_seeded_session(tmp_path, "c3", None), None) == "do the thing"
+    assert compose_prompt(_seeded_session(tmp_path, "c4", "  \n"), None) == "do the thing"
+
+
+def test_compose_prompt_trim_keeps_contract(tmp_path) -> None:
+    from am_dev_agent.adapters.coding.runtime import SEED_MAX_CHARS, compose_prompt
+
+    seed = (
+        "# seed\n## Skill routing (mandatory)\nroute\n"
+        "## Prior analysis\n" + ("x" * 20000) + "\n"
+        "## Output contract (review)\nDEV_AGENT_RESULT: {}\n"
+    )
+    out = compose_prompt(_seeded_session(tmp_path, "c5", seed), None)
+    assert "## Skill routing (mandatory)" in out
+    assert "## Output contract (review)" in out
+    assert "## Prior analysis" not in out
+    assert len(out) <= SEED_MAX_CHARS + len("\n\n## Task\ndo the thing")
+
+
+def test_spawn_passes_seed_to_cli_and_logs_prompt(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("DEV_AGENT_CACHE_DIR", str(tmp_path / "cache"))
+    stub = tmp_path / ("echoargs.cmd" if os.name == "nt" else "echoargs.sh")
+    if os.name == "nt":
+        stub.write_text("@echo off\necho ARGS %1\n", encoding="utf-8")
+    else:
+        stub.write_text('#!/bin/sh\necho "ARGS $1"\n', encoding="utf-8")
+        stub.chmod(0o755)
+    monkeypatch.setenv("DEV_AGENT_CODEX_BIN", str(stub))
+    s = _seeded_session(tmp_path, "code-seed1", "# seed\n## Skill routing (mandatory)\nuse skills\n")
+    handle = CodingRuntime().spawn(s)
+    assert handle is not None and handle.thread is not None
+    handle.thread.join(timeout=5)
+    sent = [e for e in read_events(s.id) if e.get("type") == "prompt_sent"]
+    assert len(sent) == 1
+    assert "## Skill routing (mandatory)" in sent[0]["prompt"]
+    assert sent[0]["prompt"].endswith("## Task\ndo the thing")
+    assert sent[0]["chars"] == len(sent[0]["prompt"])

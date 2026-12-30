@@ -1,0 +1,1 @@
+Work only on this branch in this worktree. If you are already in a linked worktree, do not create another (superpowers-using-git-worktrees step 0).

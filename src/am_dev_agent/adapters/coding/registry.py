@@ -40,6 +40,7 @@ from am_dev_agent.adapters.session_policy.policy import (
     resolve_ask,
 )
 from am_dev_agent.adapters.session_policy.catalog import list_available_skills
+from am_dev_agent.adapters.session_policy.prompt_files import load_prompt
 from am_dev_agent.adapters.session_policy.skill_router import suggest_skills
 from am_dev_agent.adapters.session_store.factory import build_session_store
 from am_dev_agent.adapters.session_store.memory import MemorySessionStore
@@ -627,11 +628,8 @@ class CodingBackendRegistry:
             and bool(session.vendor_session_id)
         )
         brief = build_handoff(session, cp)
-        prompt = (
-            "Continue where you stopped. Do not redo finished work.\n\n" + brief
-            if not same_native
-            else "Continue where you stopped. Do not redo finished work."
-        )
+        resume_short = load_prompt("resume_short")
+        prompt = resume_short + "\n\n" + brief if not same_native else resume_short
         session.backend = target
         session.status = "running"
         session.pause_reason = None
