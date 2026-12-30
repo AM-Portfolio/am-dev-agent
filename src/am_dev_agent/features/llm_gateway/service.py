@@ -134,7 +134,7 @@ class GatewayService:
                 raise _Failed("cap", limit)
             if _LOGIN_RE.search("\n".join(tail[-25:])):
                 raise _Failed("login", "login needed")
-            raise _Failed("error", f"exit {res.returncode}: {(tail[-1] if tail else '')[:200]}")
+            raise _Failed("error", f"exit {res.returncode}: {(tail[-1] if tail else '')[:1200]}")
         text = res.stdout.strip()
         if not text:
             raise _Failed("empty", "empty answer")
