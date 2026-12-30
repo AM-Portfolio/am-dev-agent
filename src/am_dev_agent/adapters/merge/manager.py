@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Protocol
 
 from am_dev_agent.worker.cli_env import scrub_cli_env
@@ -277,9 +277,11 @@ class MergeManager:
             session.flags,
         )
 
+        # A store may hand out copies (Postgres): every change below goes through patch.
+        before = session.status
         # Review + requiredChecks gate (Phase D)
         if "checks_failed" in session.flags:
-            session.status = "checks_failed"
+            self._refuse(session.id, before, "checks_failed")
             log.warning("merge enqueue blocked checks_failed session_id=%s", session_id)
             raise BadRequestError(
                 "requiredChecks failed — fix and clear checks_failed before merge queue"
@@ -290,9 +292,7 @@ class MergeManager:
                 raise BadRequestError(f"work item not found for session: {session.work_id}")
             ok, reason = merge_gate_satisfied(item)
             if not ok:
-                session.status = "review"
-                session.logs.append(f"work_gate: {reason}")
-                session.updated_at = time.time()
+                self._refuse(session.id, before, "review", f"work_gate: {reason}")
                 log.warning("merge enqueue blocked work_gate session_id=%s: %s", session_id, reason)
                 raise BadRequestError(reason or "work item gate not satisfied")
         elif "review_complete" not in session.flags and session.session_policy.phase not in {
@@ -301,11 +301,10 @@ class MergeManager:
         }:
             # Legacy sessions without a work_id: soft gate unless review_complete/phase=review.
             if "skip_review_gate" not in session.flags:
-                session.status = "review"
-                session.logs.append(
-                    "review_gate: set phase=review or flag review_complete before PR"
+                self._refuse(
+                    session.id, before, "review",
+                    "review_gate: set phase=review or flag review_complete before PR",
                 )
-                session.updated_at = time.time()
                 log.warning(
                     "merge enqueue blocked review_gate session_id=%s phase=%s",
                     session_id,
@@ -316,10 +315,29 @@ class MergeManager:
                     "or set phase=review before merge queue"
                 )
 
-        session.status = "coding_done"
-        session.merge_state = "merge_queued"
-        session.updated_at = time.time()
-        session.logs.append("entered merge queue")
+        previous = session.merge_state
+        loaded = self._change_sets(session)
+
+        def claim(current: CodingSession) -> tuple[dict[str, Any], list[str]]:
+            if current.status != before:
+                raise BadRequestError(f"session is now {current.status}: retry")
+            return {"status": "coding_done", "merge_state": "merge_queued"}, ["entered merge queue"]
+
+        # Saved before the PR opens, so a peer entering meanwhile sees this one queued.
+        session = replace(self._update(session.id, claim))
+        try:
+            return self._open_queued(session, loaded)
+        except Exception:
+            self._update(
+                session.id,
+                lambda c: ({"merge_state": previous} if c.merge_state == "merge_queued" else {}, []),
+            )
+            raise
+
+    def _open_queued(self, session: CodingSession, loaded: dict[str, list[str]]) -> CodingSession:
+        """Block on peers or open the PR for a session that holds its merge_queued slot."""
+        session_id = session.id
+        notes: list[str] = []
 
         overlaps = self.overlap_vs_peers(session)
         hard = [o for o in overlaps if o["overlap"] == OverlapClass.hard_conflict.value]
@@ -337,10 +355,9 @@ class MergeManager:
             if peer is None:
                 continue
             if "rebase_required" not in peer.flags:
-                peer.flags.append("rebase_required")
-                peer.updated_at = time.time()
-                peer.logs.append(
-                    f"rebase_required: peer {session.id} entered merge queue with hard conflict"
+                peer = self._require_rebase(
+                    peer,
+                    f"rebase_required: peer {session.id} entered merge queue with hard conflict",
                 )
                 log.info(
                     "peer_rebase_required peer=%s from_session=%s overlap=%s",
@@ -369,15 +386,16 @@ class MergeManager:
                 and p.created_at < session.created_at
             ]
             if blockers:
-                session.merge_state = "blocked_on_peers"
-                session.peer_blockers = blockers
-                session.logs.append(f"blocked_on_peers: {blockers}")
+                notes.append(f"blocked_on_peers: {blockers}")
                 log.warning(
                     "merge enqueue blocked_on_peers session_id=%s blockers=%s",
                     session_id,
                     blockers,
                 )
-                return session
+                return self._save_queue_state(
+                    session, loaded, notes,
+                    merge_state="blocked_on_peers", peer_blockers=blockers,
+                )
 
         title = f"[dev-agent] {session.task[:72]}"
         body = (
@@ -398,8 +416,6 @@ class MergeManager:
             body=body,
             base="develop",
         )
-        session.pr_url = url
-        session.merge_state = "awaiting_human_merge"
         log.info(
             "github PR opened (human merge only) session_id=%s repo=%s "
             "branch=%s base=develop url=%s",
@@ -408,8 +424,10 @@ class MergeManager:
             session.branch,
             url,
         )
-        session.logs.append(f"PR opened (human merge): {url}")
-        session.updated_at = time.time()
+        notes.append(f"PR opened (human merge): {url}")
+        session = self._save_queue_state(
+            session, loaded, notes, merge_state="awaiting_human_merge", pr_url=url
+        )
         notify_event(
             "pr_raised",
             {
@@ -421,6 +439,80 @@ class MergeManager:
             },
         )
         return session
+
+    def _update(
+        self,
+        session_id: str,
+        build: Callable[[CodingSession], tuple[dict[str, Any], list[str]]],
+    ) -> CodingSession:
+        """Patch from a fresh read, again if the fields it was built from moved meanwhile."""
+        for attempt in range(5):
+            current = self.store.get(session_id)
+            if current is None:
+                raise NotFoundError("not found")
+            fields, notes = build(current)
+            try:
+                return self.store.patch(
+                    session_id,
+                    fields,
+                    expect_status=frozenset({current.status}),
+                    expect_fields={
+                        "merge_state": current.merge_state,
+                        "flags": list(current.flags),
+                    },
+                    append_logs=notes,
+                )
+            except ConflictError:
+                if attempt == 4:
+                    raise
+        raise AssertionError("unreachable")
+
+    def _refuse(self, session_id: str, before: str, status: str, note: str = "") -> None:
+        self._update(
+            session_id,
+            lambda c: (
+                {"status": status} if c.status == before else {},
+                [note] if note else [],
+            ),
+        )
+
+    @staticmethod
+    def _change_sets(session: CodingSession) -> dict[str, list[str]]:
+        return {
+            "changed_files": list(session.changed_files),
+            "touched_symbols": list(session.touched_symbols),
+            "touched_contracts": list(session.touched_contracts),
+        }
+
+    def _save_queue_state(
+        self,
+        session: CodingSession,
+        loaded: dict[str, list[str]],
+        notes: list[str],
+        **fields: Any,
+    ) -> CodingSession:
+        """Save the queue outcome, unless the session was cancelled or merged while we worked."""
+        # Only what our own scan changed: in remote mode the worker owns these sets.
+        scanned = {k: v for k, v in self._change_sets(session).items() if v != loaded[k]}
+
+        def build(current: CodingSession) -> tuple[dict[str, Any], list[str]]:
+            if current.status != "cancelled" and current.merge_state != "merged":
+                return {**scanned, **fields}, notes
+            # An opened PR exists whatever happened to the session: keep its link.
+            kept = {"pr_url": fields["pr_url"]} if "pr_url" in fields else {}
+            if current.status == "cancelled":
+                kept["merge_state"] = None
+            why = "cancelled" if current.status == "cancelled" else "merged"
+            return kept, [*notes, f"merge state not saved: session {why} meanwhile"]
+
+        return self._update(session.id, build)
+
+    def _require_rebase(self, peer: CodingSession, note: str) -> CodingSession:
+        def build(current: CodingSession) -> tuple[dict[str, Any], list[str]]:
+            flags = [f for f in current.flags if f != "rebase_required"]
+            return {"flags": [*flags, "rebase_required"]}, [note]
+
+        return self._update(peer.id, build)
 
     def _cleanup_worktree_after_merge(self, session: CodingSession) -> None:
         """Delete session wt-* and release lease — never the main clone."""
@@ -482,9 +574,11 @@ class MergeManager:
                     "or pass confirmed=true to force worktree cleanup"
                 )
 
-        session.merge_state = "merged"
-        session.status = "completed"
-        session.updated_at = time.time()
+        session = self.store.patch(
+            session.id,
+            {"merge_state": "merged", "status": "completed"},
+            append_logs=["human merge recorded" + (" (confirmed)" if confirmed else "")],
+        )
         log.info(
             "github human_merged session_id=%s confirmed=%s branch=%s "
             "worktree=%s (agent never auto-merges)",
@@ -492,10 +586,6 @@ class MergeManager:
             confirmed,
             session.branch or "-",
             session.worktree_path or "-",
-        )
-        session.logs.append(
-            "human merge recorded"
-            + (" (confirmed)" if confirmed else "")
         )
 
         for peer in self._active_peers(session):
@@ -512,11 +602,8 @@ class MergeManager:
             kind = classify_overlap(a, b)
             if kind == OverlapClass.independent:
                 continue
-            if "rebase_required" not in peer.flags:
-                peer.flags.append("rebase_required")
-            peer.updated_at = time.time()
-            peer.logs.append(
-                f"base advanced by {session.id} ({kind.value}) — rebase before merge queue"
+            peer = self._require_rebase(
+                peer, f"base advanced by {session.id} ({kind.value}) — rebase before merge queue"
             )
             log.info(
                 "peer_rebase_required peer=%s from_session=%s overlap=%s",
@@ -527,9 +614,11 @@ class MergeManager:
             if self.on_peer_rebase_required:
                 self.on_peer_rebase_required(session, peer)
 
-        self._cleanup_worktree_after_merge(session)
-        session.updated_at = time.time()
-        return session
+        cleaned = replace(session, logs=[])
+        self._cleanup_worktree_after_merge(cleaned)
+        return self.store.patch(
+            session.id, {"worktree_path": cleaned.worktree_path}, append_logs=cleaned.logs
+        )
 
     def rebase_session(self, session_id: str) -> CodingSession:
         session = self.store.get(session_id)
@@ -548,13 +637,21 @@ class MergeManager:
         new_sha = self.worktrees.rebase_onto_base(
             worktree_path=session.worktree_path, repo_root=session.repo_root
         )
-        session.base_sha = new_sha
-        if "rebase_required" in session.flags:
-            session.flags = [f for f in session.flags if f != "rebase_required"]
-        session.updated_at = time.time()
-        session.logs.append(f"rebased onto base; baseSha={new_sha}")
-        self.refresh_changes(session)
-        return session
+        loaded = self._change_sets(session)
+        rebased = replace(session, base_sha=new_sha)
+        self.refresh_changes(rebased)
+        scanned = {k: v for k, v in self._change_sets(rebased).items() if v != loaded[k]}
+        return self._update(
+            session.id,
+            lambda c: (
+                {
+                    "base_sha": new_sha,
+                    "flags": [f for f in c.flags if f != "rebase_required"],
+                    **scanned,
+                },
+                [f"rebased onto base; baseSha={new_sha}"],
+            ),
+        )
 
     def _rebase_remote(self, session: CodingSession) -> CodingSession:
         """Launch the rebase op Job once; while it runs, a repeat request launches nothing.
