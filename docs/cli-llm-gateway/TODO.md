@@ -104,6 +104,7 @@ Nothing below is started. Code stays untouched until the user sends `design appr
 Phase A: amctl, dev
 - [x] A1 doctor + dry-run + values-only check for gateway and worker (doctor OK except the Argo 403, which does not apply to a Helm gateway)
 - [x] A2 targeted unit tests (gateway, moved worker code, amctl)
+- [x] Vault and API (2026-12-31, amctl + Vault token from ~/.asrax): `DEV_AGENT_WORKER_IMAGE` set to `…worker:layout-1` (Vault v15; old value `…worker:dev`, rollback = set it back); `DEV_AGENT_CLI_HOME_PVC` = `am-dev-agent-cli-home` verified; `DEV_AGENT_CODING_DRY_RUN` was already 0. API rebuilt from develop + PR #16 (catalog baked in), deployed with amctl as `local-layout-1` (Helm rev 22): start-up says `dry_run=False execution=remote`, health OK
 - [ ] A3 infra stack applied by owner (-target): volumes, RBAC, mirror refresher, login pods at 0
 - [ ] A4 worker image deploys; A5 gateway from its new folder (health, chat on both hosts, 401 without key; gateway now deployed from deploy/gateway with the CI image, 401 checked, chat needs the key) - A4: image `layout-1` built, smoke-tested, pushed; the cluster pull needs the owner to set Vault `DEV_AGENT_WORKER_IMAGE`. A5: both hosts 401 without key; chat with the key not run.
 - [ ] A6 gateway sees only cursor + antigravity logins, no skills/MCP
