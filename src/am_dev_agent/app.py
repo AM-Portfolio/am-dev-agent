@@ -14,6 +14,7 @@ from am_dev_agent.adapters.coding.registry import CodingBackendRegistry
 from am_dev_agent.adapters.dispatch.remote_config import check_remote_config
 from am_dev_agent.adapters.intake.service import WorkIntake
 from am_dev_agent.adapters.merge.manager import MergeManager, build_pr_opener
+from am_dev_agent.adapters.usage_store.factory import build_usage_store
 from am_dev_agent.features import (
     backends,
     controls,
@@ -23,6 +24,7 @@ from am_dev_agent.features import (
     metrics,
     ownership,
     sessions,
+    usage,
     webhooks,
     work,
 )
@@ -102,6 +104,7 @@ def create_app(
     except Exception:  # noqa: BLE001 - never block startup
         pass
     app.state.deps = deps
+    app.state.usage = build_usage_store()
     app.state.dispatch_thread = None
     if execution_mode() == "remote":
         from am_dev_agent.features.coordination.dispatch_thread import build_dispatch_thread
@@ -119,6 +122,7 @@ def create_app(
         webhooks,
         work,
         metrics,
+        usage,
     ):
         app.include_router(feature.router)
     from am_dev_agent.mcp import maybe_mount_mcp
