@@ -4,8 +4,9 @@
 #     --build-arg BASE=ghcr.io/am-portfolio/am-dev-agent/am-dev-agent-cli:local-amctl-rules \
 #     -t ghcr.io/am-portfolio/am-dev-agent/am-dev-agent-llm-gateway:<tag> .
 # Push with docker's own login, then apply deploy/dev-llm-gateway.yaml. See docs/cli-llm-gateway/DEPLOY.md.
-# Default so a build that cannot pass --build-arg (CI) still works; override for another base.
-ARG BASE=ghcr.io/am-portfolio/am-dev-agent/am-dev-agent-cli:local-amctl-rules
+# Default is the worker image in ghcr (it has cursor-agent, agy, claude and codex); the laptop-built -cli image is not in ghcr.
+# CI does not use the default: it passes the worker tag it just built.
+ARG BASE=ghcr.io/am-portfolio/am-dev-agent/am-dev-agent-worker:latest
 FROM ${BASE}
 
 USER root

@@ -1,4 +1,7 @@
 # Build once and publish (Contabo graph); preprod auto-sync is handled by the shared pipeline.
+# The API image goes through the shared pipeline. The worker and gateway images are not Argo apps, so they
+# use small build-and-push jobs below (no preprod/prod sync, no failure notice). They push only
+# ci-<sha7> tags, never :latest (the live worker value in Vault is the owner's to change).
 name: AM Dev Agent Publish
 
 on:
@@ -8,7 +11,12 @@ on:
       - "src/**"
       - "pyproject.toml"
       - "Dockerfile"
+      - "Dockerfile.worker"
+      - "migrations/**"
       - "helm/**"
+      - "deploy/worker/**"
+      - "deploy/llm-gateway.Dockerfile"
+      - "scripts/ci_changed_images.py"
       - ".github/workflows/am-dev-agent.yml"
   pull_request:
     branches: ["main", "master", "develop"]
@@ -16,9 +24,42 @@ on:
       - "src/**"
       - "pyproject.toml"
       - "Dockerfile"
+      - "Dockerfile.worker"
+      - "migrations/**"
       - "helm/**"
+      - "deploy/worker/**"
+      - "deploy/llm-gateway.Dockerfile"
+      - "scripts/ci_changed_images.py"
       - ".github/workflows/am-dev-agent.yml"
   workflow_dispatch:
+    inputs:
+      build_api:
+        description: "Publish the API image"
+        type: boolean
+        default: true
+      build_worker:
+        description: "Build and push the worker image (ci-<sha7>)"
+        type: boolean
+        default: true
+      build_gateway:
+        description: "Build and push the LLM gateway image (ci-<sha7>)"
+        type: boolean
+        default: true
+      build_login_image:
+        description: "Build and push the login-pod image (needs amctl; off by default)"
+        type: boolean
+        default: false
+      amctl_ref:
+        description: "amctl branch or tag for the login-pod image"
+        type: string
+        default: "main"
+      login_base_image:
+        description: "Worker image the login-pod image is built on"
+        type: string
+        default: "ghcr.io/am-portfolio/am-dev-agent/am-dev-agent-worker:latest"
+
+env:
+  REGISTRY_PATH: ghcr.io/am-portfolio/am-dev-agent
 
 jobs:
   test:
@@ -32,9 +73,42 @@ jobs:
       - run: pip install -e ".[dev,temporal,mcp,pg,redis,k8s]"
       - run: python -m pytest tests -q
 
+  changes:
+    name: Which images changed
+    runs-on: ubuntu-latest
+    outputs:
+      api: ${{ steps.pick.outputs.api }}
+      worker: ${{ steps.pick.outputs.worker }}
+      gateway: ${{ steps.pick.outputs.gateway }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: pick
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          BUILD_API: ${{ inputs.build_api }}
+          BUILD_WORKER: ${{ inputs.build_worker }}
+          BUILD_GATEWAY: ${{ inputs.build_gateway }}
+        run: |
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            { echo "api=$BUILD_API"; echo "worker=$BUILD_WORKER"; echo "gateway=$BUILD_GATEWAY"; } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          base="$BEFORE"
+          [ "$EVENT" = "pull_request" ] && base="$PR_BASE"
+          # A new branch has no "before" commit: compare with develop so the first push still picks the right images.
+          if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ]; then
+            base=$(git merge-base origin/develop HEAD 2>/dev/null || git rev-list --max-parents=0 HEAD | tail -1)
+          fi
+          git diff --name-only "$base" "$GITHUB_SHA" | python scripts/ci_changed_images.py | tee -a "$GITHUB_OUTPUT"
+
   publish:
     name: Publish AM Dev Agent
-    needs: test
+    needs: [test, changes]
+    if: needs.changes.outputs.api == 'true'
     permissions:
       contents: write
       packages: write
@@ -45,3 +119,85 @@ jobs:
       image_name: "am-dev-agent"
       build_context: "."
     secrets: inherit
+
+  build-worker:
+    name: Build worker image
+    needs: [test, changes]
+    if: needs.changes.outputs.worker == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Log in to ghcr
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Build
+        run: |
+          tag="ci-${GITHUB_SHA::7}"
+          docker build -f deploy/worker/Dockerfile --build-arg DEV_AGENT_COMMIT="${GITHUB_SHA::7}" \
+            -t "$REGISTRY_PATH/am-dev-agent-worker:$tag" .
+      - name: Push (not on pull requests)
+        if: github.event_name != 'pull_request'
+        run: docker push "$REGISTRY_PATH/am-dev-agent-worker:ci-${GITHUB_SHA::7}"
+
+  build-gateway:
+    name: Build LLM gateway image
+    needs: [test, changes]
+    if: needs.changes.outputs.gateway == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Log in to ghcr
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Build (base = the worker image, which has the four CLIs)
+        run: |
+          tag="ci-${GITHUB_SHA::7}"
+          docker build -f deploy/llm-gateway.Dockerfile -t "$REGISTRY_PATH/am-dev-agent-llm-gateway:$tag" .
+      - name: Push (not on pull requests)
+        if: github.event_name != 'pull_request'
+        run: docker push "$REGISTRY_PATH/am-dev-agent-llm-gateway:ci-${GITHUB_SHA::7}"
+
+  build-login-image:
+    name: Build login-pod image (on demand)
+    if: github.event_name == 'workflow_dispatch' && inputs.build_login_image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Check the amctl token is set
+        env:
+          TOKEN: ${{ secrets.AM_GITHUB_PAT }}
+        run: |
+          if [ -z "$TOKEN" ]; then
+            echo "::error::Secret AM_GITHUB_PAT is not set, so amctl cannot be checked out. Build this image on the laptop instead (deploy/cli-login/README.md)."
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+      - name: Check out amctl
+        uses: actions/checkout@v4
+        with:
+          repository: AM-Portfolio/amctl
+          ref: ${{ inputs.amctl_ref }}
+          token: ${{ secrets.AM_GITHUB_PAT }}
+          path: amctl
+      - name: Log in to ghcr
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Build and push
+        env:
+          BASE: ${{ inputs.login_base_image }}
+        run: |
+          tag="ci-${GITHUB_SHA::7}"
+          docker build -f deploy/cli-login/Dockerfile --build-arg BASE="$BASE" \
+            -t "$REGISTRY_PATH/am-dev-agent-cli:$tag" amctl
+          docker push "$REGISTRY_PATH/am-dev-agent-cli:$tag"

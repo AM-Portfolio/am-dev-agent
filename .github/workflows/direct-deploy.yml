@@ -10,6 +10,7 @@ on:
         type: choice
         options:
           - am-dev-agent
+          - am-dev-agent-llm-gateway
       environment:
         description: "Target environment"
         required: true
@@ -34,13 +35,46 @@ on:
         default: false
         type: boolean
 
+# Not offered: the worker image. It is a one-shot Job image, not a Helm service; the API finds it through the
+# Vault value DEV_AGENT_WORKER_IMAGE (see deploy/worker/README.md).
 jobs:
+  resolve:
+    name: Check service and environment
+    runs-on: ubuntu-latest
+    outputs:
+      working_directory: ${{ steps.pick.outputs.working_directory }}
+    steps:
+      - id: pick
+        env:
+          SERVICE: ${{ github.event.inputs.service }}
+          ENVIRONMENT: ${{ github.event.inputs.environment }}
+        run: |
+          case "$SERVICE" in
+            am-dev-agent)
+              wd="."
+              ;;
+            am-dev-agent-llm-gateway)
+              wd="deploy/gateway"
+              # Only helm/values.dev.yaml exists for the gateway; another environment would deploy it with no ingress or Vault mapping.
+              if [ "$ENVIRONMENT" != "dev" ]; then
+                echo "::error::The LLM gateway is dev only (it has no values file for $ENVIRONMENT)."
+                exit 1
+              fi
+              ;;
+            *)
+              echo "::error::Unknown service '$SERVICE'."
+              exit 1
+              ;;
+          esac
+          echo "working_directory=$wd" >> "$GITHUB_OUTPUT"
+
   deploy:
     name: Deploy ${{ github.event.inputs.service }} to ${{ github.event.inputs.environment }}
+    needs: resolve
     uses: AM-Portfolio/am-pipelines/.github/workflows/central-deploy.yml@main
     with:
       service_name: ${{ github.event.inputs.service }}
-      working_directory: "."
+      working_directory: ${{ needs.resolve.outputs.working_directory }}
       language: "python"
       environment: ${{ github.event.inputs.environment }}
       image_tag: ${{ github.event.inputs.image_tag }}
