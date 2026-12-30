@@ -77,6 +77,10 @@ class WorkItem:
     plan_approved_by: str | None = None
     # Set when the work starts; later stages inherit it.
     autopilot: bool = False
+    # One {"by", "at", "withdrawn_at"} per design approval. Replaced, never edited in place.
+    approvals: list[dict] = field(default_factory=list)
+    pr_opened_at: float | None = None
+    finished_at: float | None = None  # when the last stage became passed or skipped
 
 
 @dataclass(frozen=True)

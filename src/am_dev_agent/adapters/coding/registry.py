@@ -76,6 +76,7 @@ from am_dev_agent.adapters.work_store.port import WorkItemStorePort
 from am_dev_agent.adapters.workflow.engine import WorkflowEngine
 from am_dev_agent.adapters.workflow.evidence import collect_evidence, read_design
 from am_dev_agent.adapters.workflow.model import (
+    FINISHED,
     Action,
     Done,
     Evidence,
@@ -93,6 +94,7 @@ from am_dev_agent.adapters.workflow.service import (
     stage_instruction,
 )
 from am_dev_agent.adapters.workflow.stages import default_specs
+from am_dev_agent.adapters.workflow.verdict import keep_verdict
 from am_dev_agent.shared.config import (
     ask_wait_timeout_sec,
     catalog_policy,
@@ -118,6 +120,11 @@ _CANCEL_TRIES = 3
 # Phases a caller may name without an approved design; every other one needs it.
 _NO_DESIGN_PHASES = frozenset({"plan", "analysis", "review"})
 _DESIGN_FIRST_NOTE = "no approved design: the {phase} request runs as plan first"
+
+
+def _asked(task: str) -> str:
+    """The caller's own words, without the stage instructions added to them."""
+    return task.split("\n\nStage requirements (", 1)[0].strip()
 
 
 def _decide(session: CodingSession, *, stage: str, question: str, options: list[str],
@@ -185,9 +192,19 @@ class CodingBackendRegistry:
             self._commit_and_push_phase(session)
         self._attach_design(session)
         self._hold_for_answer(session)
-        stored = self._store.put(session)
+        try:
+            stored = self._store.put(session)
+        except ConflictError:  # cancelled or answered meanwhile: the cost must not be lost
+            self._store.patch(session.id, {
+                k: getattr(session, k)
+                for k in ("cost_usd", "turns", "duration_ms", "cost_partial")
+            })
+            raise
         if stored.work_id and stored.status not in {"cancelled", "paused"}:
-            self._advance_on_finish(stored)
+            try:
+                self._advance_on_finish(stored)
+            finally:  # the stage may be judged even when launching the next one fails
+                keep_verdict(stored, store=self._store, work_store=self.work_store)
         tracing.send(stored, stage_passed=tracing.stage_result(stored, self.work_store))
 
     def _hold_for_answer(self, session: CodingSession) -> None:
@@ -381,24 +398,23 @@ class CodingBackendRegistry:
         requester: str,
         backend: str | None = None,
         addendum: str = "",
+        rerun_asked: bool = False,
     ) -> CodingSession:
         chosen_backend = backend or next(iter(self._adapters), "claude_code")
         orig_task = ""
         prior_priority = 50
         no_push, pin = False, None
-        for st in item.stages.values():
-            if st.session_ids:
-                prior = self._store.get(st.session_ids[0])
-                if prior is not None:
-                    prior_priority = prior.priority
-                    if prior.no_push and stage != "plan" and execution_mode() == "remote":
-                        raise BadRequestError("a no-push run keeps no branch for a later stage")
-                    no_push = prior.no_push
-                    # Local runs reuse the branch; only a remote worker pins it again.
-                    pin = prior.start_commit if execution_mode() == "remote" else None
-                    if prior.task:
-                        orig_task = prior.task.split("\n\nStage requirements (", 1)[0]
-                    break
+        source = "api"
+        prior = self._first_run(item)
+        if prior is not None:
+            prior_priority = prior.priority
+            source = prior.source or source
+            if prior.no_push and stage != "plan" and execution_mode() == "remote":
+                raise BadRequestError("a no-push run keeps no branch for a later stage")
+            no_push = prior.no_push
+            # Local runs reuse the branch; only a remote worker pins it again.
+            pin = prior.start_commit if execution_mode() == "remote" else None
+            orig_task = _asked(prior.task or "")
         task = build_stage_task(
             stage, item.slug, original_task=orig_task, addendum=addendum
         )
@@ -418,6 +434,9 @@ class CodingBackendRegistry:
             branch=item.branch,
             no_push=no_push,
             base_commit=pin,
+            source=source,
+            follow_up=True,
+            rerun_asked=rerun_asked,
         )
 
     def _on_cli_ask(self, session_id: str, ask: dict[str, Any]) -> None:
@@ -465,6 +484,10 @@ class CodingBackendRegistry:
         branch: str | None = None,
         base_commit: str | None = None,
         no_push: bool = False,
+        source: str = "api",
+        follow_up: bool = False,
+        rerun_asked: bool = False,
+        approver: bool = False,  # the caller could approve a design themselves
     ) -> CodingSession:
         if host_launchers:
             raise BadRequestError(
@@ -503,8 +526,15 @@ class CodingBackendRegistry:
         # Only a phase the caller named can skip the design check: task keywords are not a promise,
         # and an unknown phase name would otherwise turn into implement.
         explicit = (phase or "").strip().lower()
-        design_needed = explicit not in _NO_DESIGN_PHASES and self._needs_design(
+        item = self._existing_work(
             task=task_clean, repo=(repo or "").strip(), slug=slug, work_id=work_id
+        )
+        # An approval is for one task: the engine's stages, a retry of it, or an approver.
+        may_write = follow_up or approver or self._retries_approved_task(item, task_clean)
+        design_needed = (
+            explicit not in _NO_DESIGN_PHASES
+            and bool((repo or "").strip())
+            and self._needs_design(item, may_write=may_write)
         )
         interaction = default_session_policy(
             autonomy=autonomy or default_autonomy(),
@@ -579,6 +609,8 @@ class CodingBackendRegistry:
                 session.branch = branch
             session.start_commit = base_commit
             session.no_push = no_push
+            session.stage, session.source = interaction.phase, source
+            session.follow_up, session.rerun_asked = follow_up, rerun_asked
             session.work_id = work_id or (
                 get_or_create_work_item(
                     self.work_store,
@@ -593,7 +625,7 @@ class CodingBackendRegistry:
             )
             if design_needed:
                 session.logs.append(_DESIGN_FIRST_NOTE.format(phase=requested_phase))
-            self._limit_writes(session, interaction.phase)
+            self._limit_writes(session, interaction.phase, may_write=may_write)
             return self._queue_remote(session, task_clean, interaction, priority)
 
         # Phase F: admit into global FIFO first (fail closed on disk/queue max).
@@ -624,6 +656,12 @@ class CodingBackendRegistry:
         else:
             wt = None
 
+        facts = {
+            "stage": interaction.phase,
+            "source": source,
+            "follow_up": follow_up,
+            "rerun_asked": rerun_asked,
+        }
         try:
             session = adapter.start(
                 task=task_clean,
@@ -631,6 +669,7 @@ class CodingBackendRegistry:
                 repo=repo_name,
                 store=self._store,
                 session_id=session_id,
+                **facts,
             )
         except TypeError:
             # Older adapter signature without session_id
@@ -639,6 +678,7 @@ class CodingBackendRegistry:
                 requester=requester,
                 repo=repo_name,
                 store=self._store,
+                **facts,
             )
             # Re-key if adapter minted its own id
             if session.id != session_id and repo_name:
@@ -696,7 +736,7 @@ class CodingBackendRegistry:
             ).id
         if design_needed:
             session.logs.append(_DESIGN_FIRST_NOTE.format(phase=requested_phase))
-        self._limit_writes(session, interaction.phase)
+        self._limit_writes(session, interaction.phase, may_write=may_write)
         self._seed_and_start_workflow(session, task_clean, interaction)
         if (
             not coding_dry_run()
@@ -792,8 +832,8 @@ class CodingBackendRegistry:
 
     def _require_design_to_resume(self, session: CodingSession) -> None:
         """A code session paused before the gate existed must not slip past it."""
-        phase = (session.session_policy.phase or "").strip().lower()
-        if phase in _NO_DESIGN_PHASES or not session.repo or not session.work_id:
+        # docs_only is fixed when the run is created; its phase can change later.
+        if session.docs_only or not session.repo or not session.work_id:
             return
         item = self.work_store.get(session.work_id)
         if item is None:
@@ -802,23 +842,47 @@ class CodingBackendRegistry:
             return
         raise BadRequestError(f"cannot resume: the design for work {item.id} is not approved")
 
-    def _limit_writes(self, session: CodingSession, phase: str) -> None:
-        item = self.work_store.get(session.work_id) if session.work_id else None
+    def _limit_writes(self, session: CodingSession, phase: str, *, may_write: bool) -> None:
+        item = self.work_store.get(session.work_id) if session.work_id and may_write else None
         session.docs_only = limited_to_docs(phase, session.repo, item)
 
-    def _needs_design(
+    def _existing_work(
         self, *, task: str, repo: str, slug: str | None, work_id: str | None
-    ) -> bool:
-        """True when a code-writing request must be turned into a plan first.
-
-        Raises while a design is waiting for approval: a second plan would be ignored.
-        """
+    ) -> WorkItem | None:
+        """The work item this request would join, if it is already stored."""
         if not repo:
-            return False
+            return None
         item = self.work_store.get(work_id) if work_id else None
         if item is None:
             key = derive_slug(task, slug, kind=kind_for(task))
             item = self.work_store.get_by_key(repo, key)
+        return item
+
+    def _first_run(self, item: WorkItem) -> CodingSession | None:
+        """The run whose task the engine reuses for every later stage."""
+        for st in item.stages.values():
+            if st.session_ids:
+                prior = self._store.get(st.session_ids[0])
+                if prior is not None:
+                    return prior
+        return None
+
+    def _retries_approved_task(self, item: WorkItem | None, task: str) -> bool:
+        """The same words as the approved design's task, which is not implemented yet."""
+        if item is None or not item.plan_approved_by:
+            return False
+        implement = item.stages.get("implement")
+        if implement is not None and implement.status in FINISHED:
+            return False
+        first = self._first_run(item)
+        return first is not None and _asked(first.task) == _asked(task)
+
+    def _needs_design(self, item: WorkItem | None, *, may_write: bool) -> bool:
+        """True when a code-writing request must be turned into a plan first.
+
+        Raises while a design is waiting for approval (a second plan would be ignored),
+        and for another task on work whose design is already settled.
+        """
         if item is None:
             return True
         if isinstance(self.workflow_engine.next_action(item), Done):
@@ -828,6 +892,11 @@ class CodingBackendRegistry:
         plan = item.stages.get("plan")
         status = plan.status if plan is not None else "pending"
         if past_design(item):
+            if not may_write:
+                raise BadRequestError(
+                    f"the design for work {item.id} covers its own task only: start new work "
+                    "with a new slug, or ask an approver to start this run"
+                )
             return False
         if status == "passed":
             raise BadRequestError(
@@ -1026,7 +1095,10 @@ class CodingBackendRegistry:
                 f"ask_auto_resolved phase={ph} choice={choice!r} "
                 f"reason={resolution.reason}"
             )
-        session.session_policy.phase = ph  # type: ignore[assignment]
+        # A caller's claim cannot move a code run to a design-free phase: the phase decides
+        # which stage its result is recorded against.
+        if ph not in _NO_DESIGN_PHASES or session.session_policy.phase in _NO_DESIGN_PHASES:
+            session.session_policy.phase = ph  # type: ignore[assignment]
         session.updated_at = time.time()
         return self._patch_delta(session_id, snap, session, frozenset({snap["status"]}))
 
@@ -1233,6 +1305,7 @@ class CodingBackendRegistry:
         for s in self._store.list(limit=500):
             if s.status == "running" and not self.runtime.is_alive(s.id):
                 pause_session(s, reason="worker_lost", detail="no live process after restart")
+                s.cost_partial = True  # the lost run's cost was never read
                 self._store.put(s)
                 self.spawn_queue.mark_done(s.id)
                 paused.append(s.id)

@@ -310,3 +310,94 @@ def test_duplicate_first_put_conflicts_on_pg(store, request):
         return
     with pytest.raises(ConflictError):
         store.put(dup)
+
+
+def test_finishing_stamps_once(store):
+    s = store.put(make_session("s1", status="running", source="api"))
+    done = store.patch(s.id, {"status": "coding_done"})
+    first = done.finished_at
+    assert first is not None
+    assert store.patch(s.id, {"status": "completed"}).finished_at == first
+
+
+def test_an_old_row_is_never_stamped(store):
+    s = store.put(make_session("s2", status="coding_done", source=None))
+    assert store.patch(s.id, {"status": "completed"}).finished_at is None
+    assert store.claim(s.id, from_status="completed", to_status="failed")
+    assert store.get(s.id).finished_at is None
+
+
+def test_claim_to_a_finished_status_stamps(store):
+    s = store.put(make_session("s3", status="queued", source="mcp"))
+    assert store.claim(s.id, from_status="queued", to_status="failed")
+    assert store.get(s.id).finished_at is not None
+
+
+def test_put_of_a_run_that_never_started_stamps(store):
+    s = store.put(make_session("s4", status="failed", source="api"))
+    assert s.finished_at is not None and s.started_at is None
+    assert store.get(s.id).finished_at == s.finished_at
+
+
+def test_list_between_and_list_live_have_no_cap(store):
+    for i in range(250):
+        store.put(make_session(f"code-f{i:03d}", status="completed", created_at=1_000.0 + i))
+        store.put(make_session(f"code-v{i:03d}", created_at=1_000.0 + i))
+    assert {s.id for s in store.list_between(0, 2_000.0)} == {f"code-f{i:03d}" for i in range(250)}
+    assert {s.id for s in store.list_live()} == {f"code-v{i:03d}" for i in range(250)}
+
+
+def test_list_between_is_half_open_on_finished_at(store):
+    for sid, at in (("code-a", 2_000.0), ("code-b", 2_999.5), ("code-c", 3_000.0), ("code-d", 1_999.0)):
+        # updated_at (1000) is outside the window: finished_at is what counts.
+        store.put(make_session(sid, status="failed", created_at=1_000.0, finished_at=at))
+    assert {s.id for s in store.list_between(2_000.0, 3_000.0)} == {"code-a", "code-b"}
+
+
+def test_list_between_falls_back_to_updated_at(store, request):
+    store.put(make_session("code-null", status="completed", created_at=2_500.0))  # JSON null
+    store.put(make_session("code-gone", status="completed", created_at=2_500.0))
+    if "pg" in request.node.callspec.id:  # a row written before the key existed
+        pool = request.getfixturevalue("pg_pool_fixture")
+        with pool.connection() as conn:
+            conn.execute("update sessions set data = data - 'finished_at' where id = 'code-gone'")
+    assert {s.id for s in store.list_between(2_000.0, 3_000.0)} == {"code-null", "code-gone"}
+    assert store.list_between(3_000.0, 4_000.0) == []
+
+
+def test_review_is_live_and_statuses_follow_a_patch(store):
+    store.put(make_session("code-r", status="review", created_at=2_500.0, finished_at=2_500.0))
+    store.put(make_session("code-p", status="running", created_at=2_500.0, source="api"))
+    assert {s.id for s in store.list_live()} == {"code-r", "code-p"}
+    assert store.list_between(0, 3_000.0) == []
+    done = store.patch("code-p", {"status": "coding_done"})
+    assert [s.id for s in store.list_live()] == ["code-r"]
+    found = store.list_between(done.finished_at, done.finished_at + 1)
+    assert [s.id for s in found] == ["code-p"]
+
+
+def test_pg_history_reads_are_stripped_and_cannot_be_written_back(request):
+    pool = request.getfixturevalue("pg_pool_fixture")
+    from am_dev_agent.adapters.session_store.pg import PgSessionStore
+    from am_dev_agent.shared.migrate import migrate
+
+    migrate(pool)
+    store = PgSessionStore(pool)
+    for sid, status in (("code-done", "failed"), ("code-live", "waiting_for_user")):
+        s = rich_session(sid)
+        s.status, s.context_seed = status, "seed"
+        s.session_policy.skill_instruction = "long"
+        store.put(s)
+
+    (done,), (live,) = store.list_between(0, 2_000_000_000), store.list_live()
+    for got in (done, live):
+        assert (got.logs, got.result, got.context_seed, got.task) == ([], None, None, "")
+        assert got.session_policy.skill_instruction == ""
+        assert (got.verdict, got.failure_codes, got.cost_usd, got.session_policy.phase) == (
+            "failed", ["no_tests"], 0.25, "review")
+        assert got.pending_prompt is not None
+        with pytest.raises(ConflictError):
+            store.put(got)
+    kept = store.get("code-done")
+    assert (kept.logs, kept.context_seed, kept.task) == (["a", "b"], "seed", "do it")
+    assert kept.result == rich_session("x").result

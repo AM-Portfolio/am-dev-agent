@@ -323,6 +323,7 @@ def test_repo_settings_that_could_disarm_the_hook_refuse_the_start(gated, tmp_pa
     (tmp_path / ".claude" / name).write_text(body, encoding="utf-8")
     s = _session(tmp_path)
     assert _spawn(s) is None and not calls and name in s.error
+    assert s.error.startswith("skill_gate_disarmed: ")
 
 
 def test_other_repo_settings_are_fine_and_the_shell_prefix_is_pinned(gated, tmp_path):

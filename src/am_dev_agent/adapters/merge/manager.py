@@ -266,6 +266,7 @@ class MergeManager:
             raise BadRequestError("repo required to enter merge queue")
         if session.status == "cancelled":
             raise BadRequestError("cancelled session cannot enter merge queue")
+        stored_updated_at = session.updated_at  # before anything below moves it
         log.info(
             "merge enqueue start session_id=%s repo=%s branch=%s worktree=%s "
             "phase=%s flags=%s",
@@ -398,6 +399,8 @@ class MergeManager:
             body=body,
             base="develop",
         )
+        if not session.pr_url:  # one it already had is not new, even with no date
+            session.pr_opened_at = session.pr_opened_at or time.time()
         session.pr_url = url
         session.merge_state = "awaiting_human_merge"
         log.info(
@@ -410,6 +413,11 @@ class MergeManager:
         )
         session.logs.append(f"PR opened (human merge): {url}")
         session.updated_at = time.time()
+        # Not merge_state: mark_human_merged does not store "merged", so peers would stay blocked.
+        fields = {"pr_url": session.pr_url, "pr_opened_at": session.pr_opened_at}
+        if session.source is None:  # an old row is dated by updated_at: do not move it to today
+            fields["updated_at"] = stored_updated_at
+        self.store.patch(session.id, fields)
         notify_event(
             "pr_raised",
             {

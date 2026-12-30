@@ -464,3 +464,23 @@ def test_dispatch_thread_runs_the_reaper_and_survives_its_errors() -> None:
     assert thread.is_alive() and ticks.is_set()
     thread.stop()
     assert not thread.is_alive()
+
+
+# ---------------------------------------------------------------- lost segments
+
+
+def test_a_reaped_run_has_a_partial_cost(tmp_path) -> None:
+    store, queue, lease, reg = _world(tmp_path)
+    _put(store, _session("s1", cost_usd=1.0, resume_count=2))  # at the cap: no resume
+    reaper.reap_once(store, lease, reg, max_resumes=2)
+    got = store.get("s1")
+    assert got.status == "paused" and got.cost_usd == 1.0 and got.cost_partial is True
+
+
+def test_a_recovered_orphan_has_a_partial_cost(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("DEV_AGENT_EXECUTION", "inprocess")
+    store, queue, lease, reg = _world(tmp_path)
+    _put(store, _session("s1", cost_usd=1.0))
+    assert reg.recover_orphans() == ["s1"]
+    got = store.get("s1")
+    assert got.cost_usd == 1.0 and got.cost_partial is True

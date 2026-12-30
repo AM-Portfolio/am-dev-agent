@@ -44,6 +44,9 @@ def work_item_to_dict(item: WorkItem) -> dict[str, Any]:
         "updated_at": item.updated_at,
         "plan_approved_by": item.plan_approved_by,
         "autopilot": item.autopilot,
+        "approvals": [dict(a) for a in item.approvals],
+        "pr_opened_at": item.pr_opened_at,
+        "finished_at": item.finished_at,
     }
 
 
@@ -60,4 +63,7 @@ def work_item_from_dict(d: dict[str, Any]) -> WorkItem:
         updated_at=float(d.get("updated_at") or 0.0),
         plan_approved_by=d.get("plan_approved_by"),
         autopilot=bool(d.get("autopilot")),
+        approvals=[dict(a) for a in d.get("approvals") or []],
+        pr_opened_at=d.get("pr_opened_at"),
+        finished_at=d.get("finished_at"),
     )

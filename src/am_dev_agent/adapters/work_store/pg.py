@@ -29,6 +29,9 @@ _COLS = "data, version"
 _GET = f"select {_COLS} from work_items where id = %s"
 _GET_BY_KEY = f"select {_COLS} from work_items where repo = %s and slug = %s"
 _LIST = f"select {_COLS} from work_items order by created_at desc limit %s"
+_GET_MANY = f"select {_COLS} from work_items where id = any(%s)"
+_OPEN = f"select {_COLS} from work_items where data ->> 'finished_at' is null"
+_SINCE = f"select {_COLS} from work_items where updated_at >= %s"
 
 
 def _load(data: dict[str, Any], version: int) -> WorkItem:
@@ -78,3 +81,17 @@ class PgWorkItemStore:
         with self._pool.connection() as conn:
             rows = conn.execute(_LIST, (max(1, min(limit, 200)),)).fetchall()
         return [_load(data, version) for data, version in rows]
+
+    def _many(self, sql: str, params: tuple) -> list[WorkItem]:
+        with self._pool.connection() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [_load(data, version) for data, version in rows]
+
+    def get_many(self, ids: list[str]) -> list[WorkItem]:
+        return self._many(_GET_MANY, (list(ids),)) if ids else []
+
+    def list_open(self) -> list[WorkItem]:
+        return self._many(_OPEN, ())
+
+    def list_updated_since(self, ts: float) -> list[WorkItem]:
+        return self._many(_SINCE, (ts,))

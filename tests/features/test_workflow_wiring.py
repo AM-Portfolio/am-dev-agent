@@ -29,7 +29,7 @@ class _StubAdapter(CodingBackendAdapter):
     def probe(self) -> dict:
         return {"id": self.backend_id, "available": True}
 
-    def start(self, *, task: str, requester: str, repo: str | None = None, store, session_id: str | None = None) -> CodingSession:
+    def start(self, *, task: str, requester: str, repo: str | None = None, store, session_id: str | None = None, **facts) -> CodingSession:
         now = time.time()
         return CodingSession(
             id=session_id or store.new_id(),
@@ -40,6 +40,7 @@ class _StubAdapter(CodingBackendAdapter):
             created_at=now,
             updated_at=now,
             repo=repo,
+            **facts,
         )
 
 
@@ -116,6 +117,7 @@ def test_finished_session_with_no_commits_relaunches_implement(monkeypatch) -> N
         phase="implement",
         slug="feat-y",
         work_id=s1.work_id,
+        approver=True,
     )
     reg.store.patch(s_impl.id, {"status": "completed"})
 
@@ -235,3 +237,24 @@ def test_merge_enqueue_blocked_until_test_and_review_pass(tmp_path: Path) -> Non
 
     enqueued = mgr.enqueue("s-mg")
     assert enqueued.merge_state == "awaiting_human_merge"
+
+
+def test_local_exit_keeps_the_verdict_and_a_duplicate_exit_cannot_erase_it(monkeypatch) -> None:
+    reg, work_store = _registry(monkeypatch)
+    first = reg.start_session(
+        backend="claude_code", task="plan feature v", requester="alice", repo="am-x",
+        phase="plan", slug="feat-v",
+    )
+    first.status = "coding_done"
+    reg._on_cli_exit(first)  # no plan result: the stage fails
+    got = reg.store.get(first.id)
+    assert got.verdict == "failed" and got.failure_codes
+
+    (second,) = [s for s in reg.store.list() if s.id != first.id]  # the launched retry
+    second.status, second.result = "coding_done", {"kind": "plan", **_good_plan_ev().plan_result}
+    reg._on_cli_exit(second)
+    assert work_store.get(first.work_id).stages["plan"].status == "passed"
+    assert (reg.store.get(second.id).verdict, reg.store.get(second.id).failure_codes) == ("passed", [])
+
+    reg._on_cli_exit(reg.store.get(first.id))  # late duplicate of the first run
+    assert reg.store.get(first.id).verdict == "failed"

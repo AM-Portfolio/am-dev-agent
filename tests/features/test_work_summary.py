@@ -91,6 +91,10 @@ def test_the_pr_body_carries_the_summary(world, monkeypatch):  # noqa: F811
     body = opener.opened[0]["body"]
     assert "<!-- dev-agent-summary -->" in body and "| plan |" in body
     assert "Human merge only" in body
+    opened_at = reg.store.get(plan.id).pr_opened_at
+    assert opened_at is not None
+    manager.enqueue(plan.id)  # the same PR again keeps its first date
+    assert reg.store.get(plan.id).pr_opened_at == opened_at
 
 
 def test_an_existing_pr_gets_the_new_block_and_keeps_what_people_wrote(monkeypatch):

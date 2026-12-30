@@ -81,7 +81,14 @@ class WorkflowEngine:
     def _with_stage(self, item: WorkItem, stage: Stage, state: StageState, **kw) -> WorkItem:
         stages = copy.deepcopy(item.stages)
         stages[stage] = state
-        return replace(item, stages=stages, updated_at=self._now(), **kw)
+        now = self._now()
+        out = replace(item, stages=stages, updated_at=now, **kw)
+        if item.finished_at is None and not self._finished(item) and self._finished(out):
+            out = replace(out, finished_at=now)
+        return out
+
+    def _finished(self, item: WorkItem) -> bool:
+        return all(self._state(item, name).status in FINISHED for name in self._order)
 
     def _needs_approval(self, item: WorkItem) -> bool:
         # A plan a human skipped has no design to approve.
@@ -142,6 +149,8 @@ class WorkflowEngine:
                 raise BadRequestError(
                     f"cannot record {stage}: earlier stage {earlier} is not passed or skipped"
                 )
+        if (evidence.pr_url or "").strip() and not item.pr_url and item.pr_opened_at is None:
+            item = replace(item, pr_opened_at=self._now())
         state = copy.deepcopy(current)
         seen = session_id in state.session_ids
         if not seen:
@@ -180,7 +189,9 @@ class WorkflowEngine:
             raise BadRequestError(f"there is no design to approve: stage plan is {plan.status}")
         if item.plan_approved_by:
             raise BadRequestError(f"the design is already approved by {item.plan_approved_by}")
-        return replace(item, plan_approved_by=by, updated_at=self._now())
+        now = self._now()
+        approvals = [*item.approvals, {"by": by, "at": now, "withdrawn_at": None}]
+        return replace(item, plan_approved_by=by, approvals=approvals, updated_at=now)
 
     def skip(self, item: WorkItem, stage: Stage, *, reason: str, by: str) -> WorkItem:
         self._spec(stage)

@@ -1,4 +1,4 @@
-"""A person approves a design from the API or Cliq; agents cannot through MCP."""
+"""A person approves a design through the API; a signed link or MCP cannot."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ PLAN_DONE = Evidence(
 
 def _auth(user: str) -> dict[str, str]:
     enc = lambda d: base64.urlsafe_b64encode(json.dumps(d).encode()).rstrip(b"=").decode()
-    token = f'{enc({"alg": "none"})}.{enc({"sub": user, "roles": ["dev-agent-operator"]})}.'
+    token = f'{enc({"alg": "none"})}.{enc({"sub": user, "roles": ["jarvis-approver", "dev-agent-operator"]})}.'
     return {"Authorization": f"Bearer {token}"}
 
 
@@ -75,15 +75,15 @@ def test_approve_endpoint_launches_implement_once(world):
     assert _phases(reg) == ["implement", "plan"]
 
 
-def test_cliq_approve_launches_implement(world):
+def test_cliq_link_cannot_approve_a_design(world):
     from am_dev_agent.adapters.notifications import sign_action_token
 
     client, reg, plan, _ = world
     token = sign_action_token(plan.id, "approve")
     r = client.post(f"/api/v1/dev-agent/sessions/{plan.id}/action?decision=approve&token={token}")
-    assert r.status_code == 200, r.text
-    assert _phases(reg) == ["implement", "plan"]
-    assert reg.work_store.get(plan.work_id).plan_approved_by == "human:cliq"
+    assert r.status_code == 403, r.text
+    assert _phases(reg) == ["plan"]
+    assert reg.work_store.get(plan.work_id).plan_approved_by is None
 
 
 def test_mcp_cannot_approve_a_design(world, monkeypatch):
