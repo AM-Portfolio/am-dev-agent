@@ -21,12 +21,18 @@ def test_cli_login_dockerfile_copy_matches_original() -> None:
     assert copy == _body(ROOT / "deploy/cli-setup.Dockerfile")
 
 
-def test_gateway_dockerfile_has_a_default_base() -> None:
+def test_gateway_dockerfile_has_no_default_base() -> None:
     lines = (ROOT / "deploy/llm-gateway.Dockerfile").read_text(encoding="utf-8").splitlines()
     arg = next(line for line in lines if line.startswith("ARG BASE"))
-    assert arg.startswith("ARG BASE=") and len(arg) > len("ARG BASE=")
-    # The default must be an image CI can pull: laptop-only "local-*" tags are not in ghcr.
-    assert "/am-dev-agent-worker:" in arg and ":local-" not in arg
+    # worker:latest has no CLIs, so any default silently gives a gateway that answers nothing.
+    assert arg.strip() == "ARG BASE"
+
+
+def test_ci_builds_the_gateway_on_the_worker_image_and_checks_the_clis() -> None:
+    text = (ROOT / ".github/workflows/am-dev-agent.yml").read_text(encoding="utf-8")
+    assert "-f deploy/worker/Dockerfile -t gateway-base" in text
+    assert "--build-arg BASE=gateway-base" in text
+    assert "command -v cursor-agent && command -v agy" in text
 
 
 def test_dev_login_pods_use_the_one_shared_volume() -> None:

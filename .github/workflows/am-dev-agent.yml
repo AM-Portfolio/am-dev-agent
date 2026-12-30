@@ -157,10 +157,17 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-      - name: Build (base = the worker image, which has the four CLIs)
+      - name: Build the worker image first (the gateway sits on top of it; it has the four CLIs)
+        run: docker build -f deploy/worker/Dockerfile -t gateway-base .
+      - name: Build the gateway image
         run: |
           tag="ci-${GITHUB_SHA::7}"
-          docker build -f deploy/llm-gateway.Dockerfile -t "$REGISTRY_PATH/am-dev-agent-llm-gateway:$tag" .
+          docker build -f deploy/llm-gateway.Dockerfile --build-arg BASE=gateway-base \
+            -t "$REGISTRY_PATH/am-dev-agent-llm-gateway:$tag" .
+      - name: Check the CLIs are in the image (a gateway without them answers nothing)
+        run: |
+          docker run --rm --user 1000 --entrypoint sh "$REGISTRY_PATH/am-dev-agent-llm-gateway:ci-${GITHUB_SHA::7}" \
+            -c 'command -v cursor-agent && command -v agy'
       - name: Push (not on pull requests)
         if: github.event_name != 'pull_request'
         run: docker push "$REGISTRY_PATH/am-dev-agent-llm-gateway:ci-${GITHUB_SHA::7}"
