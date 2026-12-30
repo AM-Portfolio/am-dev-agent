@@ -624,8 +624,8 @@ def test_enqueue_stores_the_pr_it_opened() -> None:
     saved = store.get(SID)
     assert (saved.pr_url, saved.pr_opened_at) == (out.pr_url, out.pr_opened_at)
     assert saved.pr_url and saved.pr_opened_at
-    # mark_human_merged does not store "merged", so a stored queue state would never clear.
-    assert saved.merge_state is None
+    # The queue state is stored; mark_human_merged stores "merged", so it clears.
+    assert saved.merge_state == "awaiting_human_merge"
     merge.enqueue(SID)
     assert store.get(SID).pr_opened_at == saved.pr_opened_at
 
